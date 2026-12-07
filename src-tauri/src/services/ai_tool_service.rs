@@ -18,13 +18,13 @@ use crate::services::{
     credential_service::CredentialService,
     ftp_service,
     server_info_service::ServerInfoService,
-    sftp_service::{local_path_total_bytes, SftpService, TransferProgressUpdate},
+    sftp_service::{local_path_total_bytes, SftpService},
     ssh_command_service::SshCommandService,
     ssh_container_service::{
         build_container_list_script, enabled_container_options, parse_container_ps_output,
     },
     terminal_manager::TerminalManager,
-    transfer_queue::TransferQueue,
+    transfer_queue::{spawn_managed_transfer, TransferQueue},
 };
 use crate::{
     error::{AppError, AppResult},
@@ -40,7 +40,7 @@ use crate::{
         session::{AuthMode, SavedSession, SavedSessionDraft, SessionGroupDraft, SessionType},
         sftp::{
             TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferEndpointKind,
-            TransferKind, TransferStatus, TransferTask, TransferTaskOrigin,
+            TransferKind, TransferTask, TransferTaskOrigin,
         },
         terminal::{RuntimeSessionInfo, RuntimeSessionKind},
         terminal_profile::TerminalProfileDraft,
@@ -88,6 +88,10 @@ pub trait AiToolCommandWriter: Send + Sync {
 
     fn emit_tool_action(&self, _event: AiToolFrontendActionEvent) -> AppResult<()> {
         Ok(())
+    }
+
+    fn app_handle(&self) -> Option<tauri::AppHandle> {
+        None
     }
 
     fn notify_pending_tools(&self) -> AppResult<()> {
@@ -287,6 +291,10 @@ impl AiToolCommandWriter for RuntimeAiToolWriter {
                 .map_err(|error| AppError::ai(format!("分发前端工具动作失败: {error}")))?;
         }
         Ok(())
+    }
+
+    fn app_handle(&self) -> Option<tauri::AppHandle> {
+        self.app_handle.clone()
     }
 
     fn notify_pending_tools(&self) -> AppResult<()> {
@@ -1606,6 +1614,7 @@ impl AiToolService {
             &destination_endpoint,
         )?;
         spawn_ai_file_transfer(
+            self.writer.app_handle(),
             self.sftp_service()?,
             queue,
             session,
@@ -1907,7 +1916,7 @@ struct ParsedSessionUrl {
 }
 
 fn parse_session_url(value: &str) -> AppResult<ParsedSessionUrl> {
-    let url = reqwest::Url::parse(value.trim())
+    let url = url::Url::parse(value.trim())
         .map_err(|error| AppError::validation(format!("连接 URL 无效: {error}")))?;
     let session_type = match url.scheme().to_ascii_lowercase().as_str() {
         "ssh" => "ssh",
@@ -2581,6 +2590,7 @@ fn strip_terminal_controls(input: &str) -> String {
 }
 
 fn spawn_ai_file_transfer(
+    app: Option<tauri::AppHandle>,
     service: SftpService,
     queue: TransferQueue,
     session: SavedSession,
@@ -2588,126 +2598,77 @@ fn spawn_ai_file_transfer(
     credentials: CredentialService,
     task: TransferTask,
 ) -> AppResult<()> {
-    let control = match queue.register_control(&task.id) {
-        Ok(control) => control,
-        Err(error) => {
-            let error = redact_sensitive(&error.to_string());
-            let _ = queue.mark_failed(&task.id, &error);
-            return Err(AppError::ai(error));
-        }
-    };
-    tauri::async_runtime::spawn(async move {
-        let _execution_slot = match queue.acquire_execution_slot(&control, &[&session]).await {
-            Ok(slot) => slot,
-            Err(_) => {
-                let _ = queue.unregister_control(&task.id);
-                return;
-            }
-        };
-        let running = match queue.mark_running(&task.id) {
-            Ok(task) => task,
-            Err(_) => {
-                let _ = queue.unregister_control(&task.id);
-                return;
-            }
-        };
-        if matches!(
-            running.status,
-            TransferStatus::Cancelled | TransferStatus::Paused
-        ) {
-            let _ = queue.unregister_control(&task.id);
-            return;
-        }
-        let progress_queue = queue.clone();
-        let progress_task_id = task.id.clone();
-        let mut progress = move |update: TransferProgressUpdate| -> AppResult<()> {
-            progress_queue.mark_progress_with_total(
-                &progress_task_id,
-                update.transferred_bytes,
-                update.total_bytes,
-            )?;
-            Ok(())
-        };
-        let result = match (session.session_type, task.direction) {
-            (SessionType::Ftp, TransferDirection::Upload) => {
-                ftp_service::upload_path(
-                    &session,
-                    &credentials,
-                    None,
-                    &task.local_path,
-                    &task.remote_path,
-                    task.kind,
-                    task.conflict_policy,
-                    Some(control.clone()),
-                    &mut progress,
-                )
-                .await
-            }
-            (SessionType::Ftp, TransferDirection::Download) => {
-                ftp_service::download_path(
-                    &session,
-                    &credentials,
-                    None,
-                    &task.remote_path,
-                    &task.local_path,
-                    task.kind,
-                    task.conflict_policy,
-                    Some(control.clone()),
-                    &mut progress,
-                )
-                .await
-            }
-            (_, TransferDirection::Upload) => {
-                service
-                    .upload_path(
-                        &session,
-                        &all_sessions,
+    let session_for_run = session.clone();
+    let task_for_run = task.clone();
+    spawn_managed_transfer(
+        app,
+        queue,
+        task,
+        vec![session],
+        move |control, mut progress| async move {
+            match (session_for_run.session_type, task_for_run.direction) {
+                (SessionType::Ftp, TransferDirection::Upload) => {
+                    ftp_service::upload_path(
+                        &session_for_run,
                         &credentials,
-                        &task.local_path,
-                        &task.remote_path,
-                        task.kind,
-                        task.conflict_policy,
-                        Some(control.clone()),
+                        None,
+                        &task_for_run.local_path,
+                        &task_for_run.remote_path,
+                        task_for_run.kind,
+                        task_for_run.conflict_policy,
+                        Some(control),
                         &mut progress,
                     )
                     .await
-            }
-            (_, TransferDirection::Download) => {
-                service
-                    .download_path(
-                        &session,
-                        &all_sessions,
+                }
+                (SessionType::Ftp, TransferDirection::Download) => {
+                    ftp_service::download_path(
+                        &session_for_run,
                         &credentials,
-                        &task.remote_path,
-                        &task.local_path,
-                        task.kind,
-                        task.conflict_policy,
-                        Some(control.clone()),
+                        None,
+                        &task_for_run.remote_path,
+                        &task_for_run.local_path,
+                        task_for_run.kind,
+                        task_for_run.conflict_policy,
+                        Some(control),
                         &mut progress,
                     )
                     .await
+                }
+                (_, TransferDirection::Upload) => {
+                    service
+                        .upload_path(
+                            &session_for_run,
+                            &all_sessions,
+                            &credentials,
+                            &task_for_run.local_path,
+                            &task_for_run.remote_path,
+                            task_for_run.kind,
+                            task_for_run.conflict_policy,
+                            Some(control),
+                            &mut progress,
+                        )
+                        .await
+                }
+                (_, TransferDirection::Download) => {
+                    service
+                        .download_path(
+                            &session_for_run,
+                            &all_sessions,
+                            &credentials,
+                            &task_for_run.remote_path,
+                            &task_for_run.local_path,
+                            task_for_run.kind,
+                            task_for_run.conflict_policy,
+                            Some(control),
+                            &mut progress,
+                        )
+                        .await
+                }
             }
-        };
-        match queue.get(&task.id) {
-            Ok(current)
-                if current.status == TransferStatus::Cancelled
-                    && result.as_ref().is_err_and(|error| {
-                        !error.to_string().contains("SFTP_PUBLISH_OUTCOME_UNKNOWN")
-                    }) => {}
-            Ok(_) => match result {
-                Ok(()) => {
-                    let _ = queue.mark_done(&task.id);
-                }
-                Err(error) => {
-                    let error = redact_sensitive(&error.to_string());
-                    let _ = queue.mark_failed(&task.id, &error);
-                }
-            },
-            Err(_) => {}
-        }
-        let _ = queue.unregister_control(&task.id);
-    });
-    Ok(())
+        },
+    )
+    .map_err(|error| AppError::ai(error.to_string()))
 }
 
 #[cfg(test)]

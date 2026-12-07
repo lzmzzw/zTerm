@@ -21,8 +21,8 @@ use crate::{
     services::{
         credential_service::CredentialService,
         ssh_command_service::{
-            build_ssh_command_execution, reusable_connection_key_for_execution,
-            SshCommandSecretResolver, SshCommandService,
+            build_ssh_command_execution, reusable_connection_key_for_execution, FingerprintSecrets,
+            SshCommandService,
         },
     },
     storage::{
@@ -76,16 +76,6 @@ impl RefreshPlan {
                 STATIC_TTL,
             ),
         }
-    }
-}
-
-// Building the route fingerprint needs credential references, not secret values.
-// Actual SSH collection continues to resolve credentials through its own service.
-struct FingerprintSecrets;
-
-impl SshCommandSecretResolver for FingerprintSecrets {
-    fn secret_for(&self, _: &str) -> AppResult<String> {
-        Ok(String::new())
     }
 }
 

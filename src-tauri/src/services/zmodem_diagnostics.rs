@@ -1,9 +1,19 @@
 // Author: Liz
-use std::{fs::OpenOptions, io::Write, sync::Mutex, time::SystemTime};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    },
+    time::SystemTime,
+};
 use tauri::{AppHandle, Manager};
 
 static LOG_LOCK: Mutex<usize> = Mutex::new(0);
-static SESSION_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static SESSION_IDS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+static NEXT_SESSION_SEQ: AtomicUsize = AtomicUsize::new(1);
+const MAX_TRACKED_SESSIONS: usize = 128;
 const PREFIX: &[u8] = b"**\x18B";
 
 pub fn record_session(app: &AppHandle, runtime: &str, stage: &str, header: &str) {
@@ -13,15 +23,24 @@ pub fn record_session(app: &AppHandle, runtime: &str, stage: &str, header: &str)
     let Ok(mut sessions) = SESSION_IDS.lock() else {
         return;
     };
-    let index = if let Some(index) = sessions.iter().position(|id| id == runtime) {
-        index
-    } else if sessions.len() < 128 {
-        sessions.push(runtime.to_string());
-        sessions.len() - 1
+    let sequence = if let Some((_, sequence)) = sessions.iter().find(|(id, _)| id == runtime) {
+        *sequence
     } else {
-        return;
+        if sessions.len() >= MAX_TRACKED_SESSIONS {
+            sessions.remove(0);
+        }
+        let sequence = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        sessions.push((runtime.to_string(), sequence));
+        sequence
     };
-    record(app, stage, &format!("session={} {header}", index + 1));
+    drop(sessions);
+    record(app, stage, &format!("session={sequence} {header}"));
+}
+
+pub fn release_session(runtime: &str) {
+    if let Ok(mut sessions) = SESSION_IDS.lock() {
+        sessions.retain(|(id, _)| id != runtime);
+    }
 }
 
 pub fn enabled() -> bool {

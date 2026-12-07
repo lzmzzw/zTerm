@@ -1,7 +1,7 @@
 // Author: Liz
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Condvar, Mutex},
+    sync::{Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -58,11 +58,14 @@ struct PendingOutput {
 }
 
 impl TerminalOutputFlow {
-    pub fn open(&self, runtime_session_id: &str) -> TerminalOutputFlowLease {
-        let mut state = self
-            .state
+    fn lock_state(&self) -> MutexGuard<'_, TerminalOutputFlowState> {
+        self.state
             .lock()
-            .expect("terminal output flow lock was poisoned");
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn open(&self, runtime_session_id: &str) -> TerminalOutputFlowLease {
+        let mut state = self.lock_state();
         let runtime = state
             .runtimes
             .entry(runtime_session_id.to_string())
@@ -90,10 +93,7 @@ impl TerminalOutputFlow {
         runtime_session_id: &str,
         bytes: usize,
     ) -> Option<TerminalOutputReservation> {
-        let mut state = self
-            .state
-            .lock()
-            .expect("terminal output flow lock was poisoned");
+        let mut state = self.lock_state();
         loop {
             let runtime = state
                 .runtimes
@@ -120,7 +120,7 @@ impl TerminalOutputFlow {
                 let (next_state, _) = self
                     .changed
                     .wait_timeout(state, remaining)
-                    .expect("terminal output flow lock was poisoned");
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 state = next_state;
                 continue;
             }
@@ -146,15 +146,12 @@ impl TerminalOutputFlow {
             state = self
                 .changed
                 .wait(state)
-                .expect("terminal output flow lock was poisoned");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 
     pub fn acknowledge(&self, runtime_session_id: &str, generation: u64, sequence: u64) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .expect("terminal output flow lock was poisoned");
+        let mut state = self.lock_state();
         let Some(runtime) = state.runtimes.get_mut(runtime_session_id) else {
             return false;
         };
@@ -179,10 +176,7 @@ impl TerminalOutputFlow {
     }
 
     pub fn close(&self, runtime_session_id: &str, generation: Option<u64>) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("terminal output flow lock was poisoned");
+        let mut state = self.lock_state();
         let runtime = match generation {
             Some(generation) => {
                 let Some(runtime) = state.runtimes.get_mut(runtime_session_id) else {
@@ -208,19 +202,13 @@ impl TerminalOutputFlow {
     }
 
     pub fn remove(&self, runtime_session_id: &str) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("terminal output flow lock was poisoned");
+        let mut state = self.lock_state();
         state.runtimes.remove(runtime_session_id);
         self.changed.notify_all();
     }
 
     pub fn stop_reason(&self, runtime_session_id: &str) -> Option<String> {
-        let state = self
-            .state
-            .lock()
-            .expect("terminal output flow lock was poisoned");
+        let state = self.lock_state();
         state
             .runtimes
             .get(runtime_session_id)

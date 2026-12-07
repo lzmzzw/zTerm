@@ -24,7 +24,7 @@ pub(super) struct Scheduler {
 struct State {
     routes: HashMap<String, (Route, Instant)>,
     active: HashMap<String, u64>,
-    hosts: HashSet<String>,
+    host_lanes: HashSet<(String, &'static str)>,
     failures: HashMap<String, Failure>,
     serial: u64,
 }
@@ -39,8 +39,17 @@ pub(super) struct Probe {
     key: String,
     failure_key: String,
     host: String,
+    lane: &'static str,
     token: u64,
     success: bool,
+}
+
+fn probe_lane(job: &str) -> &'static str {
+    if job.starts_with("path:") || job == "paths" {
+        "paths"
+    } else {
+        "commands"
+    }
 }
 
 impl Scheduler {
@@ -102,9 +111,12 @@ impl Scheduler {
         let mut state = self.state.lock().ok()?;
         let key = format!("{}:{job}", route.generation);
         let failure_key = key.clone();
+        let lane = probe_lane(job);
+        let host_lane = (host.to_string(), lane);
         if !is_current(&state, route)
             || state.active.len() >= MAX_ACTIVE
-            || state.hosts.contains(host)
+            || state.active.contains_key(&key)
+            || state.host_lanes.contains(&host_lane)
             || state
                 .failures
                 .get(&failure_key)
@@ -115,12 +127,13 @@ impl Scheduler {
         state.serial = state.serial.wrapping_add(1);
         let token = state.serial;
         state.active.insert(key.clone(), token);
-        state.hosts.insert(host.into());
+        state.host_lanes.insert(host_lane);
         Some(Probe {
             scheduler: Arc::clone(self),
             key,
             failure_key,
             host: host.into(),
+            lane,
             token,
             success: false,
         })
@@ -149,7 +162,7 @@ impl Drop for Probe {
             return;
         }
         state.active.remove(&self.key);
-        state.hosts.remove(&self.host);
+        state.host_lanes.remove(&(self.host.clone(), self.lane));
         if self.success {
             state.failures.remove(&self.failure_key);
         } else {
@@ -207,7 +220,14 @@ mod tests {
         assert!(scheduler.start(&routes[4], "4", "paths").is_none());
         probes.pop().unwrap().succeeded();
         let mut available = scheduler.start(&routes[4], "4", "paths").unwrap();
-        assert!(scheduler.start(&routes[5], "4", "commands").is_none());
+        // Same host, same lane is still deduplicated without queueing.
+        assert!(scheduler.start(&routes[5], "4", "paths").is_none());
+        // Different lane (commands vs paths) on the same host does not starve path lookups
+        // when global capacity permits.
+        probes.pop().unwrap().succeeded();
+        let mut commands_probe = scheduler.start(&routes[5], "4", "commands").unwrap();
+        commands_probe.succeeded();
+        drop(commands_probe);
         available.succeeded();
         drop(available);
         assert!(scheduler.start(&routes[5], "4", "commands").is_some());
@@ -267,7 +287,7 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(scheduler.state.lock().unwrap().active.is_empty());
-        assert!(scheduler.state.lock().unwrap().hosts.is_empty());
+        assert!(scheduler.state.lock().unwrap().host_lanes.is_empty());
         let new_route = scheduler.bind("session", "new route".into()).unwrap();
         let permit = scheduler.start(&new_route, "host", "paths").unwrap();
         let task = tokio::spawn(async move {
@@ -276,7 +296,7 @@ mod tests {
         });
         assert!(task.await.unwrap_err().is_panic());
         assert!(scheduler.state.lock().unwrap().active.is_empty());
-        assert!(scheduler.state.lock().unwrap().hosts.is_empty());
+        assert!(scheduler.state.lock().unwrap().host_lanes.is_empty());
     }
 
     #[test]
@@ -300,6 +320,6 @@ mod tests {
         assert!(state.routes.len() <= MAX_ENTRIES);
         assert!(state.failures.len() <= MAX_ENTRIES);
         assert!(state.active.is_empty());
-        assert!(state.hosts.is_empty());
+        assert!(state.host_lanes.is_empty());
     }
 }

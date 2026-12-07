@@ -33,7 +33,7 @@ export class TerminalReplayBuffer {
   private inFlight: { data: string; resolve: () => void } | null = null;
   private generation = 0;
   private requiresScreenSnapshot = false;
-  private screenSnapshot = "";
+  private disposed = false;
 
   constructor(cols = DEFAULT_COLS, rows = DEFAULT_ROWS) {
     this.terminal = new Terminal({
@@ -74,22 +74,23 @@ export class TerminalReplayBuffer {
     const nextRows = normalizeDimension(rows, DEFAULT_ROWS);
     if (this.terminal.cols === nextCols && this.terminal.rows === nextRows) return;
     this.terminal.resize(nextCols, nextRows);
-    if (this.hasParsedOutput && this.requiresScreenSnapshot) {
-      this.screenSnapshot = serializeTerminalScreen(this.terminal, this.serializer, this.mouseEncoding);
-    }
   }
 
   replay(rawOutput: string): TerminalReplayResult {
     if (this.writeInProgress || this.pendingWrites.length > 0) {
       return new Promise<void>((resolve) => this.idleWaiters.push(resolve)).then(() => this.replay(rawOutput));
     }
-    if (this.requiresScreenSnapshot && this.hasParsedOutput && this.screenSnapshot) {
-      return { data: this.screenSnapshot, kind: "screen" };
+    if (!this.disposed && this.requiresScreenSnapshot && this.hasParsedOutput) {
+      const snapshot = serializeTerminalScreen(this.terminal, this.serializer, this.mouseEncoding);
+      if (snapshot) {
+        return { data: snapshot, kind: "screen" };
+      }
     }
     return { data: rawOutput, kind: "raw" };
   }
 
   dispose() {
+    this.disposed = true;
     this.generation += 1;
     this.pendingWrites.splice(0).forEach((pending) => pending.resolve());
     this.inFlight?.resolve();
@@ -123,9 +124,6 @@ export class TerminalReplayBuffer {
       this.inFlight = null;
       this.writeInProgress = false;
       this.hasParsedOutput = true;
-      if (this.requiresScreenSnapshot) {
-        this.screenSnapshot = serializeTerminalScreen(this.terminal, this.serializer, this.mouseEncoding);
-      }
       pending.resolve();
       this.drainWrites();
     });

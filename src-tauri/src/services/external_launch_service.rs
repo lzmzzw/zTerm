@@ -1137,7 +1137,7 @@ fn apply_target(
     password: &mut Option<String>,
 ) -> AppResult<()> {
     if value.contains("://") {
-        let url = reqwest::Url::parse(value)
+        let url = url::Url::parse(value)
             .map_err(|error| AppError::validation(format!("连接 URL 无效: {error}")))?;
         if url.scheme() != "ssh" {
             return Err(AppError::validation("外部启动只支持 ssh:// URL"));

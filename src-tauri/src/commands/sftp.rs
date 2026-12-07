@@ -1,30 +1,26 @@
 // Author: Liz
-use std::time::{Duration, Instant};
-
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 
 use crate::{
-    error::{AppError, AppResult},
+    error::AppResult,
     models::{
         session::SessionType,
         sftp::{
             FileEntry, FileTransferViewState, LocalPathInfo, SftpDeleteResult, SftpMkdirResult,
             SftpRenameResult, TransferConflict, TransferConflictCheckItem, TransferConflictPolicy,
-            TransferDirection, TransferDoneEvent, TransferEndpoint, TransferEndpointConflict,
-            TransferEndpointConflictCheckItem, TransferEndpointKind, TransferKind, TransferStatus,
-            TransferTask, TransferTaskOrigin,
+            TransferDirection, TransferEndpoint, TransferEndpointConflict,
+            TransferEndpointConflictCheckItem, TransferEndpointKind, TransferKind, TransferTask,
+            TransferTaskOrigin,
         },
     },
-    security::redaction::redact_sensitive,
     services::{
         external_launch_service::CompositeSshSecretResolver,
         ftp_service,
         sftp_service::{
             default_local_directory, delete_local_path, list_local_directory,
             local_path_total_bytes, local_root_directories, rename_local_path, SftpService,
-            TransferProgressUpdate,
         },
-        transfer_queue::TransferQueue,
+        transfer_queue::{spawn_managed_transfer, TransferQueue},
     },
     state::AppState,
     storage::{
@@ -32,97 +28,6 @@ use crate::{
         sessions::{get_session, list_sessions},
     },
 };
-
-const TRANSFER_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
-
-struct TransferControlRegistration {
-    queue: TransferQueue,
-    task_id: String,
-}
-
-impl TransferControlRegistration {
-    fn new(queue: TransferQueue, task_id: String) -> Self {
-        Self { queue, task_id }
-    }
-}
-
-impl Drop for TransferControlRegistration {
-    fn drop(&mut self) {
-        let _ = self.queue.unregister_control(&self.task_id);
-    }
-}
-
-fn emit_transfer_done(app: &AppHandle, task_id: &str, result: AppResult<TransferTask>) {
-    let event = match result {
-        Ok(task) => TransferDoneEvent {
-            task_id: task_id.to_string(),
-            task: Some(task),
-            error: None,
-        },
-        Err(error) => TransferDoneEvent {
-            task_id: task_id.to_string(),
-            task: None,
-            error: Some(redact_sensitive(&error.to_string())),
-        },
-    };
-    let _ = app.emit("transfer:done", event);
-}
-
-fn fail_and_emit_transfer(app: &AppHandle, queue: &TransferQueue, task_id: &str, error: AppError) {
-    let message = redact_sensitive(&error.to_string());
-    let task = queue
-        .mark_failed(task_id, &message)
-        .or_else(|_| queue.get(task_id));
-    let event = TransferDoneEvent {
-        task_id: task_id.to_string(),
-        task: task.ok(),
-        error: Some(message),
-    };
-    let _ = app.emit("transfer:done", event);
-}
-
-struct TransferProgressGate {
-    known_total_bytes: Option<u64>,
-    last_observed_bytes: Option<u64>,
-    last_emit_at: Option<Instant>,
-}
-
-impl TransferProgressGate {
-    fn new() -> Self {
-        Self {
-            known_total_bytes: None,
-            last_observed_bytes: None,
-            last_emit_at: None,
-        }
-    }
-
-    fn should_emit(&mut self, update: TransferProgressUpdate) -> bool {
-        self.should_emit_at(update, Instant::now())
-    }
-
-    fn should_emit_at(&mut self, update: TransferProgressUpdate, now: Instant) -> bool {
-        let total_changed = update
-            .total_bytes
-            .is_some_and(|total| self.known_total_bytes != Some(total));
-        if let Some(total) = update.total_bytes {
-            self.known_total_bytes = Some(total);
-        }
-
-        let repeated_or_rewound = self
-            .last_observed_bytes
-            .is_some_and(|previous| update.transferred_bytes <= previous);
-        self.last_observed_bytes = Some(update.transferred_bytes);
-
-        let interval_elapsed = self.last_emit_at.is_none_or(|last| {
-            now.saturating_duration_since(last) >= TRANSFER_PROGRESS_EMIT_INTERVAL
-        });
-        let should_emit = total_changed || repeated_or_rewound || interval_elapsed;
-        if should_emit {
-            self.last_emit_at = Some(now);
-        }
-        should_emit
-    }
-}
 
 #[tauri::command]
 pub async fn sftp_list(
@@ -683,111 +588,48 @@ fn spawn_transfer(
     credential_service: CompositeSshSecretResolver,
     task: TransferTask,
 ) {
-    let control = match queue.register_control(&task.id) {
-        Ok(control) => control,
-        Err(error) => {
-            fail_and_emit_transfer(&app, &queue, &task.id, error);
-            return;
-        }
-    };
-    let registration = TransferControlRegistration::new(queue.clone(), task.id.clone());
-    tauri::async_runtime::spawn(async move {
-        let _registration = registration;
-        let _execution_slot = match queue.acquire_execution_slot(&control, &[&session]).await {
-            Ok(slot) => slot,
-            Err(error) => {
-                match queue.get(&task.id) {
-                    Ok(current) if current.status == TransferStatus::Cancelled => {
-                        emit_transfer_done(&app, &task.id, Ok(current));
-                    }
-                    _ => fail_and_emit_transfer(&app, &queue, &task.id, error),
+    let task_for_run = task.clone();
+    let session_for_run = session.clone();
+    let _ = spawn_managed_transfer(
+        Some(app),
+        queue,
+        task,
+        vec![session],
+        move |control, mut progress| async move {
+            match task_for_run.direction {
+                TransferDirection::Upload => {
+                    service
+                        .upload_path(
+                            &session_for_run,
+                            &all_sessions,
+                            &credential_service,
+                            &task_for_run.local_path,
+                            &task_for_run.remote_path,
+                            task_for_run.kind,
+                            task_for_run.conflict_policy,
+                            Some(control),
+                            &mut progress,
+                        )
+                        .await
                 }
-                return;
-            }
-        };
-        let running = match queue.mark_running(&task.id) {
-            Ok(task) => task,
-            Err(error) => {
-                fail_and_emit_transfer(&app, &queue, &task.id, error);
-                return;
-            }
-        };
-        let _ = app.emit("transfer:progress", running.clone());
-
-        let progress_queue = queue.clone();
-        let progress_app = app.clone();
-        let progress_task_id = task.id.clone();
-        let mut progress_gate = TransferProgressGate::new();
-        let mut progress = move |update: TransferProgressUpdate| -> AppResult<()> {
-            if !progress_gate.should_emit(update) {
-                return Ok(());
-            }
-            let updated = progress_queue.mark_progress_with_total(
-                &progress_task_id,
-                update.transferred_bytes,
-                update.total_bytes,
-            )?;
-            let _ = progress_app.emit("transfer:progress", updated);
-            Ok(())
-        };
-
-        let result = match task.direction {
-            TransferDirection::Upload => {
-                service
-                    .upload_path(
-                        &session,
-                        &all_sessions,
-                        &credential_service,
-                        &task.local_path,
-                        &task.remote_path,
-                        task.kind,
-                        task.conflict_policy,
-                        Some(control.clone()),
-                        &mut progress,
-                    )
-                    .await
-            }
-            TransferDirection::Download => {
-                service
-                    .download_path(
-                        &session,
-                        &all_sessions,
-                        &credential_service,
-                        &task.remote_path,
-                        &task.local_path,
-                        task.kind,
-                        task.conflict_policy,
-                        Some(control.clone()),
-                        &mut progress,
-                    )
-                    .await
-            }
-        };
-
-        let done = match result {
-            Ok(()) => match queue.get(&task.id) {
-                Ok(_) => queue.mark_done(&task.id),
-                Err(crate::error::AppError::NotFound(_)) => {
-                    return;
+                TransferDirection::Download => {
+                    service
+                        .download_path(
+                            &session_for_run,
+                            &all_sessions,
+                            &credential_service,
+                            &task_for_run.remote_path,
+                            &task_for_run.local_path,
+                            task_for_run.kind,
+                            task_for_run.conflict_policy,
+                            Some(control),
+                            &mut progress,
+                        )
+                        .await
                 }
-                Err(error) => Err(error),
-            },
-            Err(error) => match queue.get(&task.id) {
-                Ok(current)
-                    if current.status == TransferStatus::Cancelled
-                        && !error.to_string().contains("SFTP_PUBLISH_OUTCOME_UNKNOWN") =>
-                {
-                    Ok(current)
-                }
-                Ok(_) => queue.mark_failed(&task.id, &error.to_string()),
-                Err(crate::error::AppError::NotFound(_)) => {
-                    return;
-                }
-                Err(error) => Err(error),
-            },
-        };
-        emit_transfer_done(&app, &task.id, done);
-    });
+            }
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -803,193 +645,125 @@ fn spawn_file_transfer(
     ftp_credentials: crate::services::credential_service::CredentialService,
     task: TransferTask,
 ) {
-    let control = match queue.register_control(&task.id) {
-        Ok(control) => control,
-        Err(error) => {
-            fail_and_emit_transfer(&app, &queue, &task.id, error);
-            return;
-        }
-    };
-    let registration = TransferControlRegistration::new(queue.clone(), task.id.clone());
-    tauri::async_runtime::spawn(async move {
-        let _registration = registration;
-        let endpoint_sessions = source_session
-            .iter()
-            .chain(destination_session.iter())
-            .collect::<Vec<_>>();
-        let _execution_slot = match queue
-            .acquire_execution_slot(&control, &endpoint_sessions)
-            .await
-        {
-            Ok(slot) => slot,
-            Err(error) => {
-                match queue.get(&task.id) {
-                    Ok(current) if current.status == TransferStatus::Cancelled => {
-                        emit_transfer_done(&app, &task.id, Ok(current));
+    let endpoint_sessions = source_session
+        .iter()
+        .chain(destination_session.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let task_for_run = task.clone();
+    let _ = spawn_managed_transfer(
+        Some(app),
+        queue,
+        task,
+        endpoint_sessions,
+        move |control, mut progress| async move {
+            match (
+                task_for_run.source_endpoint.kind,
+                task_for_run.destination_endpoint.kind,
+            ) {
+                (TransferEndpointKind::Local, TransferEndpointKind::SavedSession) => {
+                    let Some(destination_session) = destination_session.as_ref() else {
+                        return Err(crate::error::AppError::sftp("目标远程会话不存在"));
+                    };
+                    if destination_session.session_type == SessionType::Ftp {
+                        ftp_service::upload_path(
+                            destination_session,
+                            &ftp_credentials,
+                            ftp_secret.as_deref(),
+                            &task_for_run.source_endpoint.path,
+                            &task_for_run.destination_endpoint.path,
+                            task_for_run.kind,
+                            task_for_run.conflict_policy,
+                            Some(control),
+                            &mut progress,
+                        )
+                        .await
+                    } else {
+                        service
+                            .upload_path(
+                                destination_session,
+                                &all_sessions,
+                                &credential_service,
+                                &task_for_run.source_endpoint.path,
+                                &task_for_run.destination_endpoint.path,
+                                task_for_run.kind,
+                                task_for_run.conflict_policy,
+                                Some(control),
+                                &mut progress,
+                            )
+                            .await
                     }
-                    _ => fail_and_emit_transfer(&app, &queue, &task.id, error),
                 }
-                return;
-            }
-        };
-        let running = match queue.mark_running(&task.id) {
-            Ok(task) => task,
-            Err(error) => {
-                fail_and_emit_transfer(&app, &queue, &task.id, error);
-                return;
-            }
-        };
-        let _ = app.emit("transfer:progress", running.clone());
-
-        let progress_queue = queue.clone();
-        let progress_app = app.clone();
-        let progress_task_id = task.id.clone();
-        let mut progress_gate = TransferProgressGate::new();
-        let mut progress = move |update: TransferProgressUpdate| -> AppResult<()> {
-            if !progress_gate.should_emit(update) {
-                return Ok(());
-            }
-            let updated = progress_queue.mark_progress_with_total(
-                &progress_task_id,
-                update.transferred_bytes,
-                update.total_bytes,
-            )?;
-            let _ = progress_app.emit("transfer:progress", updated);
-            Ok(())
-        };
-
-        let result = match (task.source_endpoint.kind, task.destination_endpoint.kind) {
-            (TransferEndpointKind::Local, TransferEndpointKind::SavedSession) => {
-                let Some(destination_session) = destination_session.as_ref() else {
-                    return finish_missing_endpoint(app, queue, &task.id, "目标远程会话不存在");
-                };
-                if destination_session.session_type == SessionType::Ftp {
-                    ftp_service::upload_path(
-                        destination_session,
-                        &ftp_credentials,
-                        ftp_secret.as_deref(),
-                        &task.source_endpoint.path,
-                        &task.destination_endpoint.path,
-                        task.kind,
-                        task.conflict_policy,
-                        Some(control.clone()),
-                        &mut progress,
-                    )
-                    .await
-                } else {
-                    service
-                        .upload_path(
-                            destination_session,
-                            &all_sessions,
-                            &credential_service,
-                            &task.source_endpoint.path,
-                            &task.destination_endpoint.path,
-                            task.kind,
-                            task.conflict_policy,
-                            Some(control.clone()),
-                            &mut progress,
-                        )
-                        .await
-                }
-            }
-            (TransferEndpointKind::SavedSession, TransferEndpointKind::Local) => {
-                let Some(source_session) = source_session.as_ref() else {
-                    return finish_missing_endpoint(app, queue, &task.id, "来源远程会话不存在");
-                };
-                if source_session.session_type == SessionType::Ftp {
-                    ftp_service::download_path(
-                        source_session,
-                        &ftp_credentials,
-                        ftp_secret.as_deref(),
-                        &task.source_endpoint.path,
-                        &task.destination_endpoint.path,
-                        task.kind,
-                        task.conflict_policy,
-                        Some(control.clone()),
-                        &mut progress,
-                    )
-                    .await
-                } else {
-                    service
-                        .download_path(
+                (TransferEndpointKind::SavedSession, TransferEndpointKind::Local) => {
+                    let Some(source_session) = source_session.as_ref() else {
+                        return Err(crate::error::AppError::sftp("来源远程会话不存在"));
+                    };
+                    if source_session.session_type == SessionType::Ftp {
+                        ftp_service::download_path(
                             source_session,
-                            &all_sessions,
-                            &credential_service,
-                            &task.source_endpoint.path,
-                            &task.destination_endpoint.path,
-                            task.kind,
-                            task.conflict_policy,
-                            Some(control.clone()),
+                            &ftp_credentials,
+                            ftp_secret.as_deref(),
+                            &task_for_run.source_endpoint.path,
+                            &task_for_run.destination_endpoint.path,
+                            task_for_run.kind,
+                            task_for_run.conflict_policy,
+                            Some(control),
                             &mut progress,
                         )
                         .await
+                    } else {
+                        service
+                            .download_path(
+                                source_session,
+                                &all_sessions,
+                                &credential_service,
+                                &task_for_run.source_endpoint.path,
+                                &task_for_run.destination_endpoint.path,
+                                task_for_run.kind,
+                                task_for_run.conflict_policy,
+                                Some(control),
+                                &mut progress,
+                            )
+                            .await
+                    }
                 }
+                (TransferEndpointKind::SavedSession, TransferEndpointKind::SavedSession) => {
+                    let Some(source_session) = source_session.as_ref() else {
+                        return Err(crate::error::AppError::sftp("来源远程会话不存在"));
+                    };
+                    let Some(destination_session) = destination_session.as_ref() else {
+                        return Err(crate::error::AppError::sftp("目标远程会话不存在"));
+                    };
+                    if source_session.session_type == SessionType::Ftp
+                        || destination_session.session_type == SessionType::Ftp
+                    {
+                        Err(crate::error::AppError::unsupported(
+                            "FTP 远程端点之间暂不支持直接中转",
+                        ))
+                    } else {
+                        service
+                            .copy_remote_to_remote_path(
+                                source_session,
+                                &all_sessions,
+                                &task_for_run.source_endpoint.path,
+                                destination_session,
+                                &all_sessions,
+                                &credential_service,
+                                &task_for_run.destination_endpoint.path,
+                                task_for_run.kind,
+                                task_for_run.conflict_policy,
+                                Some(control),
+                                &mut progress,
+                            )
+                            .await
+                    }
+                }
+                (TransferEndpointKind::Local, TransferEndpointKind::Local) => Err(
+                    crate::error::AppError::validation("文件传输栏暂不支持本机到本机复制"),
+                ),
             }
-            (TransferEndpointKind::SavedSession, TransferEndpointKind::SavedSession) => {
-                let Some(source_session) = source_session.as_ref() else {
-                    return finish_missing_endpoint(app, queue, &task.id, "来源远程会话不存在");
-                };
-                let Some(destination_session) = destination_session.as_ref() else {
-                    return finish_missing_endpoint(app, queue, &task.id, "目标远程会话不存在");
-                };
-                if source_session.session_type == SessionType::Ftp
-                    || destination_session.session_type == SessionType::Ftp
-                {
-                    Err(crate::error::AppError::unsupported(
-                        "FTP 远程端点之间暂不支持直接中转",
-                    ))
-                } else {
-                    service
-                        .copy_remote_to_remote_path(
-                            source_session,
-                            &all_sessions,
-                            &task.source_endpoint.path,
-                            destination_session,
-                            &all_sessions,
-                            &credential_service,
-                            &task.destination_endpoint.path,
-                            task.kind,
-                            task.conflict_policy,
-                            Some(control.clone()),
-                            &mut progress,
-                        )
-                        .await
-                }
-            }
-            (TransferEndpointKind::Local, TransferEndpointKind::Local) => Err(
-                crate::error::AppError::validation("文件传输栏暂不支持本机到本机复制"),
-            ),
-        };
-
-        let done = match result {
-            Ok(()) => match queue.get(&task.id) {
-                Ok(_) => queue.mark_done(&task.id),
-                Err(crate::error::AppError::NotFound(_)) => {
-                    return;
-                }
-                Err(error) => Err(error),
-            },
-            Err(error) => match queue.get(&task.id) {
-                Ok(current)
-                    if current.status == TransferStatus::Cancelled
-                        && !error.to_string().contains("SFTP_PUBLISH_OUTCOME_UNKNOWN") =>
-                {
-                    Ok(current)
-                }
-                Ok(_) => queue.mark_failed(&task.id, &error.to_string()),
-                Err(crate::error::AppError::NotFound(_)) => {
-                    return;
-                }
-                Err(error) => Err(error),
-            },
-        };
-        emit_transfer_done(&app, &task.id, done);
-    });
-}
-
-fn finish_missing_endpoint(app: AppHandle, queue: TransferQueue, task_id: &str, message: &str) {
-    let done = queue.mark_failed(task_id, message);
-    emit_transfer_done(&app, task_id, done);
+        },
+    );
 }
 
 fn transient_ftp_secret(
@@ -1055,11 +829,11 @@ fn ssh_session_context(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        TransferControlRegistration, TransferProgressGate, TRANSFER_PROGRESS_EMIT_INTERVAL,
-    };
     use crate::services::sftp_service::TransferProgressUpdate;
-    use crate::services::transfer_queue::TransferQueue;
+    use crate::services::transfer_queue::{
+        TransferControlRegistration, TransferProgressGate, TransferQueue,
+        TRANSFER_PROGRESS_EMIT_INTERVAL,
+    };
     use crate::storage::sqlite::SqliteStore;
     use std::sync::Arc;
     use std::time::{Duration, Instant};

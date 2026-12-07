@@ -102,18 +102,49 @@ export interface TerminalSemanticHighlighter {
   clear: () => void;
   dispose: () => void;
   refresh: () => void;
+  setPalettes: (
+    nextPalette: TerminalSemanticPalette,
+    nextLinePalette: TerminalLineHighlightPalette,
+  ) => void;
 }
 
 export function createTerminalSemanticHighlighter(
   terminal: Terminal,
-  palette: TerminalSemanticPalette,
-  linePalette: TerminalLineHighlightPalette = DIGE_BLACK_LINE_HIGHLIGHT_PALETTE,
+  initialPalette: TerminalSemanticPalette,
+  initialLinePalette: TerminalLineHighlightPalette = DIGE_BLACK_LINE_HIGHLIGHT_PALETTE,
   applicationMode = false,
 ): TerminalSemanticHighlighter {
+  let palette = initialPalette;
+  let linePalette = initialLinePalette;
   const highlightedLines = new Map<number, HighlightedTerminalLine>();
-  const writeDisposable = terminal.onWriteParsed(() => refresh());
-  const scrollDisposable = terminal.onScroll(() => refresh());
-  const cursorDisposable = applicationMode ? null : terminal.onCursorMove(() => refresh());
+  let scheduledFrame: number | null = null;
+  let trailingRefreshNeeded = false;
+  let disposed = false;
+
+  const scheduleRefresh = () => {
+    if (disposed) return;
+    if (scheduledFrame !== null) {
+      trailingRefreshNeeded = true;
+      return;
+    }
+    refresh();
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      scheduledFrame = window.requestAnimationFrame(() => {
+        scheduledFrame = null;
+        if (!disposed && trailingRefreshNeeded) {
+          trailingRefreshNeeded = false;
+          refresh();
+        }
+      });
+    }
+  };
+
+  const writeDisposable = terminal.onWriteParsed(() => {
+    trailingRefreshNeeded = false;
+    refresh();
+  });
+  const scrollDisposable = terminal.onScroll(scheduleRefresh);
+  const cursorDisposable = applicationMode ? null : terminal.onCursorMove(scheduleRefresh);
 
   function refresh() {
     // A TUI can move through many intermediate cursor positions within one frame.
@@ -205,12 +236,24 @@ export function createTerminalSemanticHighlighter(
   return {
     clear,
     dispose: () => {
+      disposed = true;
+      trailingRefreshNeeded = false;
+      if (scheduledFrame !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(scheduledFrame);
+        scheduledFrame = null;
+      }
       writeDisposable.dispose();
       scrollDisposable.dispose();
       cursorDisposable?.dispose();
       clear();
     },
     refresh,
+    setPalettes: (nextPalette, nextLinePalette) => {
+      palette = nextPalette;
+      linePalette = nextLinePalette;
+      clear();
+      refresh();
+    },
   };
 }
 

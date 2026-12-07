@@ -7,22 +7,29 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
+use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use super::transfer_resume::TransferResumeContext;
+use super::{sftp_service::TransferProgressUpdate, transfer_resume::TransferResumeContext};
 
 use crate::{
     error::{AppError, AppResult},
     models::sftp::{
-        TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferKind, TransferStatus,
-        TransferTask, TransferTaskOrigin,
+        TransferConflictPolicy, TransferDirection, TransferDoneEvent, TransferEndpoint,
+        TransferKind, TransferStatus, TransferTask, TransferTaskOrigin,
     },
+    security::redaction::redact_sensitive,
     storage::{sqlite::SqliteStore, transfers},
     time::now_ms,
 };
+
+pub(crate) const TRANSFER_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) type TransferProgressCallback =
+    Box<dyn FnMut(TransferProgressUpdate) -> AppResult<()> + Send>;
 
 const MAX_CONCURRENT_TRANSFER_EXECUTIONS: usize = 4;
 const MAX_CONCURRENT_HOST_TRANSFERS: usize = 2;
@@ -252,6 +259,8 @@ impl TransferRunControl {
     pub async fn checkpoint(&self) -> AppResult<()> {
         loop {
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.cancelled.load(Ordering::SeqCst) {
                 return Err(AppError::sftp("传输已取消"));
             }
@@ -962,6 +971,211 @@ fn is_external_session_id(value: &str) -> bool {
     value.starts_with("external:")
 }
 
+pub(crate) struct TransferControlRegistration {
+    queue: TransferQueue,
+    task_id: String,
+}
+
+impl TransferControlRegistration {
+    pub(crate) fn new(queue: TransferQueue, task_id: String) -> Self {
+        Self { queue, task_id }
+    }
+}
+
+impl Drop for TransferControlRegistration {
+    fn drop(&mut self) {
+        let _ = self.queue.unregister_control(&self.task_id);
+    }
+}
+
+pub(crate) struct TransferProgressGate {
+    known_total_bytes: Option<u64>,
+    last_observed_bytes: Option<u64>,
+    last_emit_at: Option<Instant>,
+}
+
+impl TransferProgressGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            known_total_bytes: None,
+            last_observed_bytes: None,
+            last_emit_at: None,
+        }
+    }
+
+    pub(crate) fn should_emit(&mut self, update: TransferProgressUpdate) -> bool {
+        self.should_emit_at(update, Instant::now())
+    }
+
+    pub(crate) fn should_emit_at(&mut self, update: TransferProgressUpdate, now: Instant) -> bool {
+        let total_changed = update
+            .total_bytes
+            .is_some_and(|total| self.known_total_bytes != Some(total));
+        if let Some(total) = update.total_bytes {
+            self.known_total_bytes = Some(total);
+        }
+
+        let repeated_or_rewound = self
+            .last_observed_bytes
+            .is_some_and(|previous| update.transferred_bytes <= previous);
+        self.last_observed_bytes = Some(update.transferred_bytes);
+
+        let interval_elapsed = self.last_emit_at.is_none_or(|last| {
+            now.saturating_duration_since(last) >= TRANSFER_PROGRESS_EMIT_INTERVAL
+        });
+        let should_emit = total_changed || repeated_or_rewound || interval_elapsed;
+        if should_emit {
+            self.last_emit_at = Some(now);
+        }
+        should_emit
+    }
+}
+
+pub(crate) fn emit_transfer_done(
+    app: Option<&AppHandle>,
+    task_id: &str,
+    result: AppResult<TransferTask>,
+) {
+    let Some(app) = app else {
+        return;
+    };
+    let event = match result {
+        Ok(task) => TransferDoneEvent {
+            task_id: task_id.to_string(),
+            task: Some(task),
+            error: None,
+        },
+        Err(error) => TransferDoneEvent {
+            task_id: task_id.to_string(),
+            task: None,
+            error: Some(redact_sensitive(&error.to_string())),
+        },
+    };
+    let _ = app.emit("transfer:done", event);
+}
+
+pub(crate) fn fail_and_emit_transfer(
+    app: Option<&AppHandle>,
+    queue: &TransferQueue,
+    task_id: &str,
+    error: AppError,
+) {
+    let message = redact_sensitive(&error.to_string());
+    let task = queue
+        .mark_failed(task_id, &message)
+        .or_else(|_| queue.get(task_id));
+    if let Some(app) = app {
+        let event = TransferDoneEvent {
+            task_id: task_id.to_string(),
+            task: task.ok(),
+            error: Some(message),
+        };
+        let _ = app.emit("transfer:done", event);
+    }
+}
+
+pub(crate) fn spawn_managed_transfer<F, Fut>(
+    app: Option<AppHandle>,
+    queue: TransferQueue,
+    task: TransferTask,
+    endpoint_sessions: Vec<crate::models::session::SavedSession>,
+    run: F,
+) -> AppResult<()>
+where
+    F: FnOnce(TransferRunControl, TransferProgressCallback) -> Fut + Send + 'static,
+    Fut: Future<Output = AppResult<()>> + Send + 'static,
+{
+    let control = match queue.register_control(&task.id) {
+        Ok(control) => control,
+        Err(error) => {
+            let message = redact_sensitive(&error.to_string());
+            fail_and_emit_transfer(
+                app.as_ref(),
+                &queue,
+                &task.id,
+                AppError::sftp(message.clone()),
+            );
+            return Err(AppError::sftp(message));
+        }
+    };
+    let registration = TransferControlRegistration::new(queue.clone(), task.id.clone());
+    tauri::async_runtime::spawn(async move {
+        let _registration = registration;
+        let session_refs = endpoint_sessions.iter().collect::<Vec<_>>();
+        let _execution_slot = match queue.acquire_execution_slot(&control, &session_refs).await {
+            Ok(slot) => slot,
+            Err(error) => {
+                match queue.get(&task.id) {
+                    Ok(current) if current.status == TransferStatus::Cancelled => {
+                        emit_transfer_done(app.as_ref(), &task.id, Ok(current));
+                    }
+                    _ => fail_and_emit_transfer(app.as_ref(), &queue, &task.id, error),
+                }
+                return;
+            }
+        };
+        let running = match queue.mark_running(&task.id) {
+            Ok(task) => task,
+            Err(error) => {
+                fail_and_emit_transfer(app.as_ref(), &queue, &task.id, error);
+                return;
+            }
+        };
+        if let Some(app) = app.as_ref() {
+            let _ = app.emit("transfer:progress", running.clone());
+        }
+        if matches!(running.status, TransferStatus::Cancelled) {
+            emit_transfer_done(app.as_ref(), &task.id, Ok(running));
+            return;
+        }
+
+        let progress_queue = queue.clone();
+        let progress_app = app.clone();
+        let progress_task_id = task.id.clone();
+        let mut progress_gate = TransferProgressGate::new();
+        let progress: TransferProgressCallback =
+            Box::new(move |update: TransferProgressUpdate| -> AppResult<()> {
+                if !progress_gate.should_emit(update) {
+                    return Ok(());
+                }
+                let updated = progress_queue.mark_progress_with_total(
+                    &progress_task_id,
+                    update.transferred_bytes,
+                    update.total_bytes,
+                )?;
+                if let Some(app) = progress_app.as_ref() {
+                    let _ = app.emit("transfer:progress", updated);
+                }
+                Ok(())
+            });
+
+        let result = run(control.clone(), progress).await;
+        let done = match result {
+            Ok(()) => match queue.get(&task.id) {
+                Ok(_) => queue.mark_done(&task.id),
+                Err(AppError::NotFound(_)) => return,
+                Err(error) => Err(error),
+            },
+            Err(error) => match queue.get(&task.id) {
+                Ok(current)
+                    if current.status == TransferStatus::Cancelled
+                        && !error.to_string().contains("SFTP_PUBLISH_OUTCOME_UNKNOWN") =>
+                {
+                    Ok(current)
+                }
+                Ok(_) => {
+                    let message = redact_sensitive(&error.to_string());
+                    queue.mark_failed(&task.id, &message)
+                }
+                Err(AppError::NotFound(_)) => return,
+                Err(error) => Err(error),
+            },
+        };
+        emit_transfer_done(app.as_ref(), &task.id, done);
+    });
+    Ok(())
+}
+
 fn reject_unknown_publish_retry(task: &TransferTask) -> AppResult<()> {
     if task
         .error_message
@@ -1442,5 +1656,31 @@ mod tests {
             .list(None, 1000)
             .expect("cleared tasks should stay absent after restart")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_does_not_miss_resume_or_cancel_notifications() {
+        for iteration in 0..50 {
+            let control = TransferRunControl::new();
+            control.pause();
+            let waiting_control = control.clone();
+            let waiter = tokio::spawn(async move { waiting_control.checkpoint().await });
+            tokio::task::yield_now().await;
+            if iteration % 2 == 0 {
+                control.resume();
+                let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+                    .await
+                    .expect("checkpoint should wake on resume")
+                    .expect("waiter task should not panic");
+                assert!(result.is_ok());
+            } else {
+                control.request_cancel().expect("cancel should succeed");
+                let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+                    .await
+                    .expect("checkpoint should wake on cancel")
+                    .expect("waiter task should not panic");
+                assert!(result.is_err());
+            }
+        }
     }
 }

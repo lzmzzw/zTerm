@@ -2,7 +2,7 @@
 use tauri::State;
 
 use crate::{
-    error::AppResult,
+    error::{AppError, AppResult},
     models::{
         credential::{CredentialDraft, CredentialRecord, CredentialSecret, CredentialTestResult},
         session::DeleteResult,
@@ -11,57 +11,75 @@ use crate::{
 };
 
 #[tauri::command]
-pub fn credentials_list(state: State<'_, AppState>) -> AppResult<Vec<CredentialRecord>> {
-    state.credential_service().list_credentials()
+pub async fn credentials_list(state: State<'_, AppState>) -> AppResult<Vec<CredentialRecord>> {
+    let credentials = state.credential_service();
+    tokio::task::spawn_blocking(move || credentials.list_credentials())
+        .await
+        .map_err(|error| AppError::credential(format!("读取凭据列表任务失败: {error}")))?
 }
 
 #[tauri::command]
-pub fn credentials_save(
+pub async fn credentials_save(
     state: State<'_, AppState>,
     draft: CredentialDraft,
 ) -> AppResult<CredentialRecord> {
-    let record = state.credential_service().save_credential(draft)?;
-    state
-        .ssh_command_service()
-        .evict_reusable_connections_for_credential(&record.credential_ref);
-    state
-        .sftp_service()
-        .evict_cached_sessions_for_credential(&record.credential_ref);
-    Ok(record)
+    let credentials = state.credential_service();
+    let ssh_commands = state.ssh_command_service();
+    let sftp = state.sftp_service();
+    tokio::task::spawn_blocking(move || {
+        let record = credentials.save_credential(draft)?;
+        ssh_commands.evict_reusable_connections_for_credential(&record.credential_ref);
+        sftp.evict_cached_sessions_for_credential(&record.credential_ref);
+        Ok(record)
+    })
+    .await
+    .map_err(|error| AppError::credential(format!("保存凭据任务失败: {error}")))?
 }
 
 #[tauri::command]
-pub fn credentials_read_secret(
+pub async fn credentials_read_secret(
     state: State<'_, AppState>,
     credential_ref: String,
 ) -> AppResult<CredentialSecret> {
-    state
-        .credential_service()
-        .read_secret(&credential_ref)
-        .map(|secret| CredentialSecret { secret })
+    let credentials = state.credential_service();
+    tokio::task::spawn_blocking(move || {
+        credentials
+            .read_secret(&credential_ref)
+            .map(|secret| CredentialSecret { secret })
+    })
+    .await
+    .map_err(|error| AppError::credential(format!("读取凭据任务失败: {error}")))?
 }
 
 #[tauri::command]
-pub fn credentials_delete(state: State<'_, AppState>, id: String) -> AppResult<DeleteResult> {
-    let credential_ref = state
-        .credential_service()
-        .list_credentials()?
-        .into_iter()
-        .find(|record| record.id == id)
-        .map(|record| record.credential_ref);
-    let result = state.credential_service().delete_credential(&id)?;
-    if let Some(credential_ref) = credential_ref {
-        state
-            .ssh_command_service()
-            .evict_reusable_connections_for_credential(&credential_ref);
-        state
-            .sftp_service()
-            .evict_cached_sessions_for_credential(&credential_ref);
-    }
-    Ok(result)
+pub async fn credentials_delete(state: State<'_, AppState>, id: String) -> AppResult<DeleteResult> {
+    let credentials = state.credential_service();
+    let ssh_commands = state.ssh_command_service();
+    let sftp = state.sftp_service();
+    tokio::task::spawn_blocking(move || {
+        let credential_ref = credentials
+            .list_credentials()?
+            .into_iter()
+            .find(|record| record.id == id)
+            .map(|record| record.credential_ref);
+        let result = credentials.delete_credential(&id)?;
+        if let Some(credential_ref) = credential_ref {
+            ssh_commands.evict_reusable_connections_for_credential(&credential_ref);
+            sftp.evict_cached_sessions_for_credential(&credential_ref);
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|error| AppError::credential(format!("删除凭据任务失败: {error}")))?
 }
 
 #[tauri::command]
-pub fn credentials_test(state: State<'_, AppState>, id: String) -> AppResult<CredentialTestResult> {
-    state.credential_service().test_credential(&id)
+pub async fn credentials_test(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<CredentialTestResult> {
+    let credentials = state.credential_service();
+    tokio::task::spawn_blocking(move || credentials.test_credential(&id))
+        .await
+        .map_err(|error| AppError::credential(format!("验证凭据任务失败: {error}")))?
 }

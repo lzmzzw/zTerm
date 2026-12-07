@@ -23,9 +23,8 @@ use crate::{
         },
         terminal_profile::TerminalProfile,
     },
-    services::credential_service::read_system_secret,
     services::pty_process_guard::PtyMasterGuard,
-    services::ssh_command_service::SshCommandSecretResolver,
+    services::ssh_command_service::{SshCommandSecretResolver, SystemSshSecretResolver},
     services::ssh_terminal_service::{
         spawn_ssh_container_terminal_with_resolver, spawn_ssh_terminal_with_resolver,
         NativeSshControl, SshTerminalRuntime,
@@ -1104,14 +1103,6 @@ fn canonical_local_cwd(path: &Path) -> Option<String> {
             .to_string_lossy()
             .to_string(),
     )
-}
-
-struct SystemSshSecretResolver;
-
-impl SshCommandSecretResolver for SystemSshSecretResolver {
-    fn secret_for(&self, credential_ref: &str) -> AppResult<String> {
-        read_system_secret(credential_ref)
-    }
 }
 
 fn byte_suffix(value: &str, cursor: usize) -> &str {

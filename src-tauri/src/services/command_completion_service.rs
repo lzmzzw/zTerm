@@ -10,6 +10,9 @@ use std::{
 #[path = "completion_refresh.rs"]
 mod refresh;
 
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
 use crate::{
     error::{AppError, AppResult},
     models::{
@@ -17,25 +20,35 @@ use crate::{
             CommandCompletionCandidate, CommandCompletionCwdRequest, CommandCompletionProvider,
             CommandCompletionReplacementRange, CommandCompletionRequest,
         },
-        history::{HistoryScopeKind, HistorySearchOptions},
+        history::HistoryScopeKind,
         session::{SavedSession, SessionType},
         sftp::{FileEntry, FileKind},
         terminal::RuntimeSessionKind,
     },
     services::{
         credential_service::CredentialService,
+        external_launch_service::{CompositeSshSecretResolver, ExternalLaunchService},
         sftp_service::SftpService,
         ssh_command_service::{
-            build_ssh_command_execution, reusable_connection_key_for_execution,
-            SshCommandSecretResolver, SshCommandService,
+            build_ssh_command_execution, reusable_connection_key_for_execution, FingerprintSecrets,
+            SshCommandService,
         },
     },
     storage::{
-        history::{search_command_history, search_command_history_prefix},
+        history::search_command_history_prefix,
         sessions::{get_session, list_sessions},
         sqlite::SqliteStore,
     },
 };
+
+#[derive(Debug, Clone, Serialize)]
+struct TerminalCompletionReadyEvent {
+    saved_session_id: String,
+    kind: &'static str,
+}
+
+const LOCAL_PATH_TTL: Duration = Duration::from_secs(3);
+const MAX_LOCAL_PATH_CACHE_KEYS: usize = 64;
 
 const DEFAULT_LIMIT: usize = 8;
 const MAX_LIMIT: usize = 20;
@@ -46,7 +59,6 @@ const REMOTE_COMMAND_TTL: Duration = Duration::from_secs(300);
 const REMOTE_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const REMOTE_PATH_TTL: Duration = Duration::from_secs(15);
 const REMOTE_PATH_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_PATH_ENTRIES: usize = 200;
 const MAX_LOCAL_PATH_SCAN_ENTRIES: usize = 10_000;
 const MAX_REMOTE_PATH_CACHE_KEYS: usize = 128;
 const MAX_REMOTE_COMMAND_CACHE_KEYS: usize = 128;
@@ -77,8 +89,10 @@ const POSIX_BUILTINS: &[&str] = &[
     "times", "trap", "true", "type", "ulimit", "umask", "unalias", "unset", "wait",
 ];
 const PATH_OPERAND_COMMANDS: &[&str] = &[
-    "cmp", "cp", "diff", "du", "file", "ln", "ls", "mv", "readlink", "realpath", "rm", "stat",
-    "touch", "vi", "vim", "wc",
+    "awk", "bash", "bat", "chmod", "chown", "cmp", "code", "cp", "diff", "du", "fd", "file",
+    "find", "grep", "jq", "ln", "ls", "mv", "node", "python", "python3", "readlink", "realpath",
+    "rg", "rm", "rsync", "scp", "sed", "sftp", "sh", "source", "sqlite3", "stat", "touch", "tree",
+    "vi", "vim", "wc", "yq", "zsh", ".",
 ];
 const FILE_OPERAND_COMMANDS: &[&str] = &["cat", "head", "less", "more", "nano", "tail"];
 const DIRECTORY_OPERAND_COMMANDS: &[&str] = &["cd", "mkdir", "rmdir"];
@@ -91,10 +105,17 @@ pub struct CommandCompletionService {
 #[derive(Default)]
 struct CommandCompletionState {
     local_commands: Mutex<Option<CachedCommands>>,
+    local_paths: Mutex<HashMap<String, CachedLocalPathEntries>>,
     remote_commands: Mutex<HashMap<String, CachedCommands>>,
     remote_paths: Mutex<HashMap<String, CachedPathEntries>>,
     refresh: Arc<refresh::Scheduler>,
     runtimes: Mutex<HashMap<String, RuntimeCompletionContext>>,
+}
+
+#[derive(Clone)]
+struct CachedLocalPathEntries {
+    entries: Vec<FileEntry>,
+    expires_at: Instant,
 }
 
 #[derive(Clone)]
@@ -119,14 +140,6 @@ struct CachedPathEntries {
     expires_at: Instant,
     stale_until: Instant,
     route: Option<refresh::Route>,
-}
-
-struct FingerprintSecrets;
-
-impl SshCommandSecretResolver for FingerprintSecrets {
-    fn secret_for(&self, _: &str) -> AppResult<String> {
-        Ok(String::new())
-    }
 }
 
 fn route_fingerprint(session: &SavedSession, all_sessions: &[SavedSession]) -> AppResult<String> {
@@ -174,6 +187,67 @@ impl CommandCompletionService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn suggest_with_refresh(
+        &self,
+        store: Arc<SqliteStore>,
+        ssh_commands: SshCommandService,
+        sftp: SftpService,
+        credential_service: CredentialService,
+        external_launch: Option<ExternalLaunchService>,
+        app: Option<AppHandle>,
+        request: CommandCompletionRequest,
+    ) -> AppResult<Vec<CommandCompletionCandidate>> {
+        let normalized = NormalizedCompletionRequest::try_from(request)?;
+        if normalized.prefix.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let context = self.runtime_context(&normalized.runtime_session_id)?;
+        if context.kind == RuntimeSessionKind::Ssh {
+            if let Some(saved_session_id) = context.saved_session_id.as_deref() {
+                match self.prepare_remote_route_with_external(
+                    store.as_ref(),
+                    external_launch.as_ref(),
+                    saved_session_id,
+                ) {
+                    Ok((session, all_sessions, route)) => {
+                        self.spawn_remote_commands_refresh(
+                            Arc::clone(&store),
+                            ssh_commands,
+                            credential_service.clone(),
+                            external_launch.clone(),
+                            app.clone(),
+                            saved_session_id.to_string(),
+                            session.clone(),
+                            all_sessions.clone(),
+                            route.clone(),
+                        );
+                        if let Some(query) =
+                            path_query(&normalized.prefix, normalized.cwd.as_deref(), false)
+                        {
+                            self.spawn_remote_paths_refresh(
+                                Arc::clone(&store),
+                                sftp,
+                                credential_service,
+                                external_launch,
+                                app,
+                                saved_session_id.to_string(),
+                                query.lookup_directory,
+                                session,
+                                all_sessions,
+                                route,
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        self.inner.refresh.invalidate(saved_session_id);
+                    }
+                }
+            }
+        }
+        self.suggest_normalized(store.as_ref(), normalized, &context)
+    }
+
     pub fn suggest(
         &self,
         store: &SqliteStore,
@@ -191,6 +265,15 @@ impl CommandCompletionService {
                 }
             }
         }
+        self.suggest_normalized(store, request, &context)
+    }
+
+    fn suggest_normalized(
+        &self,
+        store: &SqliteStore,
+        request: NormalizedCompletionRequest,
+        context: &RuntimeCompletionContext,
+    ) -> AppResult<Vec<CommandCompletionCandidate>> {
         let mut candidates = Vec::new();
         let mut seen_replacements = HashSet::new();
         let local = context.kind == RuntimeSessionKind::Local;
@@ -201,7 +284,7 @@ impl CommandCompletionService {
             .is_some()
             || path_command_waiting_for_argument(&request.prefix));
 
-        self.push_path_candidates(&request, &context, &mut seen_replacements, &mut candidates)?;
+        self.push_path_candidates(&request, context, &mut seen_replacements, &mut candidates)?;
         if path_context {
             self.boost_path_candidates_with_history(
                 store,
@@ -233,7 +316,7 @@ impl CommandCompletionService {
         if candidates.len() < request.limit {
             self.push_system_candidates(
                 &request,
-                &context,
+                context,
                 &mut seen_replacements,
                 &mut candidates,
             )?;
@@ -269,12 +352,59 @@ impl CommandCompletionService {
         credential_service: CredentialService,
         saved_session_id: String,
     ) {
-        let Ok((session, all_sessions, route)) =
-            self.prepare_remote_route(store.as_ref(), &saved_session_id)
-        else {
+        self.refresh_remote_commands_with_external(
+            store,
+            ssh_commands,
+            credential_service,
+            None,
+            None,
+            saved_session_id,
+        );
+    }
+
+    pub fn refresh_remote_commands_with_external(
+        &self,
+        store: Arc<SqliteStore>,
+        ssh_commands: SshCommandService,
+        credential_service: CredentialService,
+        external_launch: Option<ExternalLaunchService>,
+        app: Option<AppHandle>,
+        saved_session_id: String,
+    ) {
+        let Ok((session, all_sessions, route)) = self.prepare_remote_route_with_external(
+            store.as_ref(),
+            external_launch.as_ref(),
+            &saved_session_id,
+        ) else {
             self.inner.refresh.invalidate(&saved_session_id);
             return;
         };
+        self.spawn_remote_commands_refresh(
+            store,
+            ssh_commands,
+            credential_service,
+            external_launch,
+            app,
+            saved_session_id,
+            session,
+            all_sessions,
+            route,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_remote_commands_refresh(
+        &self,
+        store: Arc<SqliteStore>,
+        ssh_commands: SshCommandService,
+        credential_service: CredentialService,
+        external_launch: Option<ExternalLaunchService>,
+        app: Option<AppHandle>,
+        saved_session_id: String,
+        session: SavedSession,
+        all_sessions: Vec<SavedSession>,
+        route: refresh::Route,
+    ) {
         if self.remote_cache_is_fresh(&saved_session_id) {
             return;
         }
@@ -284,14 +414,20 @@ impl CommandCompletionService {
         };
         let service = self.clone();
         tauri::async_runtime::spawn(async move {
+            let secrets = build_completion_secret_resolver(
+                credential_service,
+                external_launch.as_ref(),
+                all_sessions.clone(),
+            );
             let result: AppResult<Vec<String>> = async {
                 let output = tokio::time::timeout(
                     REMOTE_COMMAND_TIMEOUT,
-                    ssh_commands.execute(
+                    ssh_commands.execute_reusable(
+                        "completion",
                         &session,
                         &all_sessions,
                         REMOTE_COMMAND_DISCOVERY_SCRIPT.to_string(),
-                        &credential_service,
+                        &secrets,
                     ),
                 )
                 .await
@@ -308,8 +444,13 @@ impl CommandCompletionService {
             .await;
 
             if let Ok(commands) = result {
-                if service.route_still_current(store.as_ref(), &saved_session_id, &route) {
-                    service.inner.refresh.publish(&route, || {
+                if service.route_still_current_with_external(
+                    store.as_ref(),
+                    external_launch.as_ref(),
+                    &saved_session_id,
+                    &route,
+                ) {
+                    let published = service.inner.refresh.publish(&route, || {
                         service.store_remote_commands_for_route(
                             &saved_session_id,
                             commands,
@@ -317,6 +458,96 @@ impl CommandCompletionService {
                         )
                     });
                     probe.succeeded();
+                    if published {
+                        emit_completion_ready(app.as_ref(), &saved_session_id, "commands");
+                    }
+                }
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_remote_paths_refresh(
+        &self,
+        store: Arc<SqliteStore>,
+        sftp: SftpService,
+        credential_service: CredentialService,
+        external_launch: Option<ExternalLaunchService>,
+        app: Option<AppHandle>,
+        saved_session_id: String,
+        lookup: String,
+        session: SavedSession,
+        all_sessions: Vec<SavedSession>,
+        route: refresh::Route,
+    ) {
+        let provisional_key = remote_path_cache_key(&saved_session_id, &lookup);
+        if self.remote_path_cache_is_fresh(&provisional_key) {
+            return;
+        }
+        let host = format!("{}:{}", session.host.to_ascii_lowercase(), session.port);
+        let Some(mut probe) = self
+            .inner
+            .refresh
+            .start(&route, &host, &format!("path:{lookup}"))
+        else {
+            return;
+        };
+
+        let service = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let secrets = build_completion_secret_resolver(
+                credential_service,
+                external_launch.as_ref(),
+                all_sessions.clone(),
+            );
+            let result: AppResult<(String, Vec<FileEntry>)> = async {
+                let canonical_input = if lookup == "~" || lookup.starts_with("~/") {
+                    let home = tokio::time::timeout(
+                        REMOTE_PATH_TIMEOUT,
+                        sftp.canonicalize(&session, &all_sessions, &secrets, "."),
+                    )
+                    .await
+                    .map_err(|_| AppError::sftp("远端主目录解析超时"))??;
+                    format!("{}{}", home.trim_end_matches('/'), &lookup[1..])
+                } else {
+                    lookup.clone()
+                };
+                let canonical = tokio::time::timeout(
+                    REMOTE_PATH_TIMEOUT,
+                    sftp.canonicalize(&session, &all_sessions, &secrets, &canonical_input),
+                )
+                .await
+                .map_err(|_| AppError::sftp("远端路径解析超时"))??;
+                let entries = tokio::time::timeout(
+                    REMOTE_PATH_TIMEOUT,
+                    sftp.list_for_completion(&session, &all_sessions, &secrets, &canonical),
+                )
+                .await
+                .map_err(|_| AppError::sftp("远端目录读取超时"))??;
+                Ok((canonical, entries))
+            }
+            .await;
+
+            if let Ok((canonical, entries)) = result {
+                if service.route_still_current_with_external(
+                    store.as_ref(),
+                    external_launch.as_ref(),
+                    &saved_session_id,
+                    &route,
+                ) {
+                    let published = service.inner.refresh.publish(&route, || {
+                        service.store_remote_path_entries_for_route(
+                            &saved_session_id,
+                            &lookup,
+                            &canonical,
+                            entries,
+                            Some(route.clone()),
+                        )
+                    });
+                    probe.succeeded();
+                    if published {
+                        emit_completion_ready(app.as_ref(), &saved_session_id, "paths");
+                    }
                 }
             }
         });
@@ -347,6 +578,7 @@ impl CommandCompletionService {
         self.refresh_remote_commands(store, ssh_commands, credential_service, saved_session_id);
     }
 
+    #[cfg(test)]
     pub fn refresh_remote_paths_for_request(
         &self,
         store: Arc<SqliteStore>,
@@ -369,88 +601,32 @@ impl CommandCompletionService {
         let Some(query) = path_query(&normalized.prefix, normalized.cwd.as_deref(), false) else {
             return;
         };
-        let lookup = query.lookup_directory;
         let Ok((session, all_sessions, route)) =
             self.prepare_remote_route(store.as_ref(), &saved_session_id)
         else {
             self.inner.refresh.invalidate(&saved_session_id);
             return;
         };
-        let provisional_key = remote_path_cache_key(&saved_session_id, &lookup);
-        if self.remote_path_cache_is_fresh(&provisional_key) {
-            return;
-        }
-        let host = format!("{}:{}", session.host.to_ascii_lowercase(), session.port);
-        let Some(mut probe) = self
-            .inner
-            .refresh
-            .start(&route, &host, &format!("path:{lookup}"))
-        else {
-            return;
-        };
-
-        let service = self.clone();
-        tauri::async_runtime::spawn(async move {
-            let result: AppResult<(String, Vec<FileEntry>)> = async {
-                let canonical_input = if lookup == "~" || lookup.starts_with("~/") {
-                    let home = tokio::time::timeout(
-                        REMOTE_PATH_TIMEOUT,
-                        sftp.canonicalize(&session, &all_sessions, &credential_service, "."),
-                    )
-                    .await
-                    .map_err(|_| AppError::sftp("远端主目录解析超时"))??;
-                    format!("{}{}", home.trim_end_matches('/'), &lookup[1..])
-                } else {
-                    lookup.clone()
-                };
-                let canonical = tokio::time::timeout(
-                    REMOTE_PATH_TIMEOUT,
-                    sftp.canonicalize(
-                        &session,
-                        &all_sessions,
-                        &credential_service,
-                        &canonical_input,
-                    ),
-                )
-                .await
-                .map_err(|_| AppError::sftp("远端路径解析超时"))??;
-                let entries = tokio::time::timeout(
-                    REMOTE_PATH_TIMEOUT,
-                    sftp.list_for_completion(
-                        &session,
-                        &all_sessions,
-                        &credential_service,
-                        &canonical,
-                    ),
-                )
-                .await
-                .map_err(|_| AppError::sftp("远端目录读取超时"))??;
-                Ok((canonical, entries))
-            }
-            .await;
-
-            if let Ok((canonical, entries)) = result {
-                if service.route_still_current(store.as_ref(), &saved_session_id, &route) {
-                    service.inner.refresh.publish(&route, || {
-                        service.store_remote_path_entries_for_route(
-                            &saved_session_id,
-                            &lookup,
-                            &canonical,
-                            entries,
-                            Some(route.clone()),
-                        )
-                    });
-                    probe.succeeded();
-                }
-            }
-        });
+        self.spawn_remote_paths_refresh(
+            store,
+            sftp,
+            credential_service,
+            None,
+            None,
+            saved_session_id,
+            query.lookup_directory,
+            session,
+            all_sessions,
+            route,
+        );
     }
 
-    pub async fn resolve_cwd(
+    pub async fn resolve_cwd_with_external(
         &self,
         store: Arc<SqliteStore>,
         sftp: SftpService,
         credential_service: CredentialService,
+        external_launch: Option<ExternalLaunchService>,
         request: CommandCompletionCwdRequest,
     ) -> AppResult<Option<String>> {
         let runtime_session_id = request.runtime_session_id.trim();
@@ -475,8 +651,16 @@ impl CommandCompletionService {
                 let Some(saved_session_id) = context.saved_session_id else {
                     return Ok(None);
                 };
-                let session = get_session(store.as_ref(), &saved_session_id)?;
-                let all_sessions = list_sessions(store.as_ref())?.sessions;
+                let (session, all_sessions, route) = self.prepare_remote_route_with_external(
+                    store.as_ref(),
+                    external_launch.as_ref(),
+                    &saved_session_id,
+                )?;
+                let secrets = build_completion_secret_resolver(
+                    credential_service,
+                    external_launch.as_ref(),
+                    all_sessions.clone(),
+                );
                 let target = request.target.as_deref();
                 let home = if target.is_none()
                     || target.is_some_and(|value| value == "~" || value.starts_with("~/"))
@@ -484,7 +668,7 @@ impl CommandCompletionService {
                     Some(
                         tokio::time::timeout(
                             REMOTE_PATH_TIMEOUT,
-                            sftp.canonicalize(&session, &all_sessions, &credential_service, "."),
+                            sftp.canonicalize(&session, &all_sessions, &secrets, "."),
                         )
                         .await
                         .map_err(|_| AppError::sftp("远端主目录解析超时"))??,
@@ -499,34 +683,56 @@ impl CommandCompletionService {
                 )?;
                 let canonical = tokio::time::timeout(
                     REMOTE_PATH_TIMEOUT,
-                    sftp.canonicalize(&session, &all_sessions, &credential_service, &candidate),
+                    sftp.canonicalize(&session, &all_sessions, &secrets, &candidate),
                 )
                 .await
                 .map_err(|_| AppError::sftp("远端工作目录解析超时"))??;
-                tokio::time::timeout(
+                let entries = tokio::time::timeout(
                     REMOTE_PATH_TIMEOUT,
-                    sftp.list_for_completion(
-                        &session,
-                        &all_sessions,
-                        &credential_service,
-                        &canonical,
-                    ),
+                    sftp.list_for_completion(&session, &all_sessions, &secrets, &canonical),
                 )
                 .await
                 .map_err(|_| AppError::sftp("远端工作目录验证超时"))??;
+                if self.route_still_current_with_external(
+                    store.as_ref(),
+                    external_launch.as_ref(),
+                    &saved_session_id,
+                    &route,
+                ) {
+                    self.inner.refresh.publish(&route, || {
+                        self.store_remote_path_entries_for_route(
+                            &saved_session_id,
+                            &canonical,
+                            &canonical,
+                            entries,
+                            Some(route.clone()),
+                        );
+                    });
+                }
                 Ok(Some(canonical))
             }
             RuntimeSessionKind::SshContainer | RuntimeSessionKind::RdpPlaceholder => Ok(None),
         }
     }
 
+    #[cfg(test)]
     fn route_still_current(
         &self,
         store: &SqliteStore,
         saved_session_id: &str,
         route: &refresh::Route,
     ) -> bool {
-        match self.prepare_remote_route(store, saved_session_id) {
+        self.route_still_current_with_external(store, None, saved_session_id, route)
+    }
+
+    fn route_still_current_with_external(
+        &self,
+        store: &SqliteStore,
+        external_launch: Option<&ExternalLaunchService>,
+        saved_session_id: &str,
+        route: &refresh::Route,
+    ) -> bool {
+        match self.prepare_remote_route_with_external(store, external_launch, saved_session_id) {
             Ok((_, _, current)) => current == *route,
             Err(_) => {
                 self.inner.refresh.invalidate(saved_session_id);
@@ -540,7 +746,24 @@ impl CommandCompletionService {
         store: &SqliteStore,
         saved_session_id: &str,
     ) -> AppResult<(SavedSession, Vec<SavedSession>, refresh::Route)> {
-        let session = get_session(store, saved_session_id)?;
+        self.prepare_remote_route_with_external(store, None, saved_session_id)
+    }
+
+    fn prepare_remote_route_with_external(
+        &self,
+        store: &SqliteStore,
+        external_launch: Option<&ExternalLaunchService>,
+        saved_session_id: &str,
+    ) -> AppResult<(SavedSession, Vec<SavedSession>, refresh::Route)> {
+        let session = if let Some(external) = external_launch {
+            if let Some(transient) = external.get_session(saved_session_id)? {
+                transient
+            } else {
+                get_session(store, saved_session_id)?
+            }
+        } else {
+            get_session(store, saved_session_id)?
+        };
         if session.session_type != SessionType::Ssh {
             return Err(AppError::validation("远端补全只支持 SSH 会话"));
         }
@@ -715,7 +938,7 @@ impl CommandCompletionService {
             return Ok(());
         };
         let entries = if local {
-            list_local_path_entries(&query.lookup_directory)
+            self.local_path_entries(&query.lookup_directory)
         } else if let Some(saved_session_id) = context.saved_session_id.as_deref() {
             self.remote_path_entries(saved_session_id, &query.lookup_directory)?
         } else {
@@ -763,10 +986,7 @@ impl CommandCompletionService {
                 provider: CommandCompletionProvider::Path,
                 suffix: format!(
                     "{}{}",
-                    entry
-                        .name
-                        .strip_prefix(&query.name_prefix)
-                        .unwrap_or(&entry.name),
+                    strip_path_prefix_case_aware(&entry.name, &query.name_prefix, local),
                     if entry.kind == FileKind::Directory {
                         query.separator
                     } else {
@@ -803,15 +1023,12 @@ impl CommandCompletionService {
         let (Some(scope_kind), Some(scope_id)) = (scope_kind, scope_id) else {
             return Ok(());
         };
-        let history = search_command_history(
+        let history = search_command_history_prefix(
             store,
-            HistorySearchOptions {
-                query: Some(request.prefix.clone()),
-                scope_kind: Some(scope_kind),
-                scope_id: Some(scope_id.to_string()),
-                limit: Some(HISTORY_SCAN_LIMIT),
-                deduplicate: Some(true),
-            },
+            &request.prefix,
+            Some(scope_kind),
+            Some(scope_id),
+            Some(HISTORY_SCAN_LIMIT),
         )?;
         for candidate in candidates {
             if history.iter().any(|entry| {
@@ -881,6 +1098,37 @@ impl CommandCompletionService {
         );
     }
 
+    fn local_path_entries(&self, directory: &str) -> Vec<FileEntry> {
+        let now = Instant::now();
+        if let Ok(cache) = self.inner.local_paths.lock() {
+            if let Some(cached) = cache.get(directory).filter(|entry| entry.expires_at > now) {
+                return cached.entries.clone();
+            }
+        }
+        let entries = list_local_path_entries(directory);
+        if let Ok(mut cache) = self.inner.local_paths.lock() {
+            cache.retain(|_, entry| entry.expires_at > now);
+            while cache.len() >= MAX_LOCAL_PATH_CACHE_KEYS {
+                let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                cache.remove(&oldest_key);
+            }
+            cache.insert(
+                directory.to_string(),
+                CachedLocalPathEntries {
+                    entries: entries.clone(),
+                    expires_at: now + LOCAL_PATH_TTL,
+                },
+            );
+        }
+        entries
+    }
+
     fn store_remote_path_entries_for_route(
         &self,
         saved_session_id: &str,
@@ -890,35 +1138,31 @@ impl CommandCompletionService {
         route: Option<refresh::Route>,
     ) {
         sort_path_entries(&mut entries);
-        entries.truncate(MAX_PATH_ENTRIES);
+        let now = Instant::now();
         let cached = CachedPathEntries {
             entries,
-            expires_at: Instant::now() + REMOTE_PATH_TTL,
-            stale_until: Instant::now() + REMOTE_PATH_TTL + REMOTE_PATH_STALE,
+            expires_at: now + REMOTE_PATH_TTL,
+            stale_until: now + REMOTE_PATH_TTL + REMOTE_PATH_STALE,
             route,
         };
         if let Ok(mut cache) = self.inner.remote_paths.lock() {
-            cache.retain(|_, entry| entry.stale_until > Instant::now());
-            while cache.len() >= MAX_REMOTE_PATH_CACHE_KEYS {
-                let Some(key) = cache.keys().next().cloned() else {
+            cache.retain(|_, entry| entry.stale_until > now);
+            let requested_key = remote_path_cache_key(saved_session_id, requested_directory);
+            let canonical_key = remote_path_cache_key(saved_session_id, canonical_directory);
+            let incoming_keys = if requested_key == canonical_key { 1 } else { 2 };
+            while cache.len() + incoming_keys > MAX_REMOTE_PATH_CACHE_KEYS {
+                let Some(oldest_key) = cache
+                    .iter()
+                    .filter(|(key, _)| *key != &requested_key && *key != &canonical_key)
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(key, _)| key.clone())
+                else {
                     break;
                 };
-                cache.remove(&key);
+                cache.remove(&oldest_key);
             }
-            cache.insert(
-                remote_path_cache_key(saved_session_id, requested_directory),
-                cached.clone(),
-            );
-            cache.insert(
-                remote_path_cache_key(saved_session_id, canonical_directory),
-                cached,
-            );
-            while cache.len() > MAX_REMOTE_PATH_CACHE_KEYS {
-                let Some(key) = cache.keys().next().cloned() else {
-                    break;
-                };
-                cache.remove(&key);
-            }
+            cache.insert(requested_key, cached.clone());
+            cache.insert(canonical_key, cached);
         }
     }
 
@@ -1078,7 +1322,7 @@ impl PathEntryFilter {
     fn accepts(self, kind: FileKind) -> bool {
         match self {
             Self::Any | Self::Files => true,
-            Self::Directories => kind == FileKind::Directory,
+            Self::Directories => matches!(kind, FileKind::Directory | FileKind::Symlink),
         }
     }
 }
@@ -1116,9 +1360,9 @@ struct ShellToken {
 fn path_query(prefix: &str, cwd: Option<&str>, local: bool) -> Option<PathQuery> {
     let segment_start = command_segment_start(prefix);
     let segment = prefix.chars().skip(segment_start).collect::<String>();
-    let tokens = shell_tokens(&segment, segment_start);
+    let tokens = shell_tokens(&segment, segment_start, local);
     let ends_with_space = prefix.chars().last().is_some_and(char::is_whitespace);
-    let target = path_argument_target(&tokens, ends_with_space)?;
+    let target = path_argument_target(&tokens, ends_with_space, local)?;
     let mut token = if ends_with_space {
         ShellToken {
             start: prefix.chars().count(),
@@ -1139,7 +1383,12 @@ fn path_query(prefix: &str, cwd: Option<&str>, local: bool) -> Option<PathQuery>
         token.quote = None;
         token.quote_closed = false;
     }
-    if token.start == tokens[0].start || contains_unsafe_path_expression(&token.value) {
+    let command_position_path = token.start == tokens[0].start
+        && !ends_with_space
+        && looks_like_executable_path_token(&token.value, local);
+    if (token.start == tokens[0].start && !command_position_path)
+        || contains_unsafe_path_expression(&token.value)
+    {
         return None;
     }
     let separator = if local && cfg!(windows) { "\\" } else { "/" };
@@ -1180,6 +1429,7 @@ fn path_query(prefix: &str, cwd: Option<&str>, local: bool) -> Option<PathQuery>
 fn path_argument_target(
     tokens: &[ShellToken],
     ends_with_space: bool,
+    local: bool,
 ) -> Option<PathArgumentTarget> {
     let command = tokens.first()?.value.to_ascii_lowercase();
     let current_index = if ends_with_space {
@@ -1188,7 +1438,9 @@ fn path_argument_target(
         tokens.len().checked_sub(1)?
     };
     if current_index == 0 {
-        return None;
+        let current = tokens.first()?.value.as_str();
+        return (!ends_with_space && looks_like_executable_path_token(current, local))
+            .then_some(PathArgumentTarget::new(PathEntryFilter::Any));
     }
     let current = tokens
         .get(current_index)
@@ -1211,7 +1463,7 @@ fn path_argument_target(
         return (!current.starts_with('-'))
             .then_some(PathArgumentTarget::new(PathEntryFilter::Any));
     }
-    match command.as_str() {
+    let specialized = match command.as_str() {
         "tar" => tar_path_argument_target(current, previous, current_index == 2),
         "zip" => zip_path_argument_target(tokens, current_index, current, previous),
         "unzip" => unzip_path_argument_target(tokens, current_index, current, previous),
@@ -1224,7 +1476,42 @@ fn path_argument_target(
         }
         "docker-compose" => docker_compose_path_argument_target(current, previous),
         _ => None,
+    };
+    if specialized.is_some() {
+        return specialized;
     }
+    if !ends_with_space && !current.starts_with('-') && looks_like_path_token(current, local) {
+        return Some(PathArgumentTarget::new(PathEntryFilter::Any));
+    }
+    None
+}
+
+fn looks_like_executable_path_token(value: &str, local: bool) -> bool {
+    value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with('/')
+        || value.starts_with("~/")
+        || (local
+            && cfg!(windows)
+            && (value.starts_with(".\\")
+                || value.starts_with("..\\")
+                || value.contains('\\')
+                || (value.len() >= 3
+                    && value.as_bytes()[0].is_ascii_alphabetic()
+                    && value.as_bytes()[1] == b':'
+                    && matches!(value.as_bytes()[2], b'\\' | b'/'))))
+}
+
+fn looks_like_path_token(value: &str, local: bool) -> bool {
+    value == "~"
+        || value.starts_with("~/")
+        || value.starts_with("./")
+        || value.starts_with("../")
+        || value.starts_with('/')
+        || value.contains('/')
+        || (local
+            && cfg!(windows)
+            && (value.contains('\\') || looks_like_executable_path_token(value, true)))
 }
 
 fn tar_path_argument_target(
@@ -1372,7 +1659,7 @@ fn unzip_archive_seen(tokens: &[ShellToken], current_index: usize) -> bool {
 fn path_command_waiting_for_argument(prefix: &str) -> bool {
     let segment_start = command_segment_start(prefix);
     let segment = prefix.chars().skip(segment_start).collect::<String>();
-    let tokens = shell_tokens(&segment, segment_start);
+    let tokens = shell_tokens(&segment, segment_start, false);
     let Some(command) = tokens.first().map(|token| token.value.to_ascii_lowercase()) else {
         return false;
     };
@@ -1417,7 +1704,7 @@ fn is_docker_compose_path_option(option: &str) -> bool {
     )
 }
 
-fn shell_tokens(value: &str, offset: usize) -> Vec<ShellToken> {
+fn shell_tokens(value: &str, offset: usize, local: bool) -> Vec<ShellToken> {
     let chars = value.chars().collect::<Vec<_>>();
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -1452,7 +1739,9 @@ fn shell_tokens(value: &str, offset: usize) -> Vec<ShellToken> {
             if active_quote.is_none() && character.is_whitespace() {
                 break;
             }
-            if character == '\\' && index + 1 < chars.len() && !local_path_backslash(&chars, index)
+            if character == '\\'
+                && index + 1 < chars.len()
+                && !local_path_backslash(&chars, index, local)
             {
                 index += 1;
                 decoded.push(chars[index]);
@@ -1471,8 +1760,9 @@ fn shell_tokens(value: &str, offset: usize) -> Vec<ShellToken> {
     tokens
 }
 
-fn local_path_backslash(chars: &[char], index: usize) -> bool {
-    cfg!(windows)
+fn local_path_backslash(chars: &[char], index: usize, local: bool) -> bool {
+    local
+        && cfg!(windows)
         && (index == 2 && chars.get(1) == Some(&':')
             || chars
                 .get(index + 1)
@@ -1514,9 +1804,16 @@ fn resolve_lookup_directory(cwd: &str, display_directory: &str, local: bool) -> 
         return display_directory.trim_end_matches('/').to_string();
     }
     let base = cwd.trim_end_matches('/');
-    let relative = display_directory.trim_end_matches('/');
-    if relative.is_empty() {
-        base.to_string()
+    let mut relative = display_directory.trim_end_matches('/');
+    while let Some(stripped) = relative.strip_prefix("./") {
+        relative = stripped;
+    }
+    if relative.is_empty() || relative == "." {
+        if base.is_empty() && cwd.starts_with('/') {
+            "/".to_string()
+        } else {
+            base.to_string()
+        }
     } else {
         format!("{base}/{relative}")
     }
@@ -1633,6 +1930,16 @@ fn path_name_starts_with(name: &str, prefix: &str, local: bool) -> bool {
     }
 }
 
+fn strip_path_prefix_case_aware(name: &str, prefix: &str, local: bool) -> String {
+    if local && cfg!(windows) {
+        if path_name_starts_with(name, prefix, true) {
+            return name.chars().skip(prefix.chars().count()).collect();
+        }
+        return name.to_string();
+    }
+    name.strip_prefix(prefix).unwrap_or(name).to_string()
+}
+
 fn is_safe_path_component(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('-')
@@ -1641,25 +1948,7 @@ fn is_safe_path_component(value: &str) -> bool {
             character.is_control()
                 || matches!(
                     character,
-                    ';' | '&'
-                        | '|'
-                        | '$'
-                        | '('
-                        | ')'
-                        | '`'
-                        | '<'
-                        | '>'
-                        | '*'
-                        | '?'
-                        | '['
-                        | ']'
-                        | '{'
-                        | '}'
-                        | '!'
-                        | '#'
-                        | '^'
-                        | '%'
-                        | '@'
+                    ';' | '&' | '|' | '$' | '`' | '<' | '>' | '*' | '?' | '{' | '}' | '!' | '^'
                 )
                 || matches!(character, '\'' | '"')
         })
@@ -1676,11 +1965,36 @@ fn render_path_token(value: &str, quote: Option<char>, quote_closed: bool, local
             }
         );
     }
-    if value.chars().any(char::is_whitespace) {
+    if value.chars().any(|character| {
+        character.is_whitespace() || matches!(character, '(' | ')' | '[' | ']' | '#')
+    }) {
         let quote = if local && cfg!(windows) { '"' } else { '\'' };
         return format!("{quote}{value}{quote}");
     }
     value.to_string()
+}
+
+fn build_completion_secret_resolver(
+    credential_service: CredentialService,
+    external_launch: Option<&ExternalLaunchService>,
+    _saved_sessions: Vec<SavedSession>,
+) -> CompositeSshSecretResolver {
+    external_launch
+        .cloned()
+        .unwrap_or_default()
+        .composite_secret_resolver(credential_service)
+}
+
+fn emit_completion_ready(app: Option<&AppHandle>, saved_session_id: &str, kind: &'static str) {
+    if let Some(app) = app {
+        let _ = app.emit(
+            "terminal:completion-ready",
+            TerminalCompletionReadyEvent {
+                saved_session_id: saved_session_id.to_string(),
+                kind,
+            },
+        );
+    }
 }
 
 fn remote_path_cache_key(saved_session_id: &str, lookup_directory: &str) -> String {
@@ -2801,5 +3115,107 @@ mod tests {
             modified_at_ms: None,
             permissions: None,
         }
+    }
+
+    #[test]
+    fn remote_path_completion_preserves_entries_past_two_hundred_and_supports_symlinks_and_parentheses(
+    ) {
+        let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+        let service = CommandCompletionService::default();
+        service.register_runtime(
+            "runtime-large",
+            RuntimeSessionKind::Ssh,
+            Some("session-large".to_string()),
+            None,
+            None,
+        );
+        let mut entries = (0..240)
+            .map(|index| path_entry(&format!("entry-{index:03}"), FileKind::File))
+            .collect::<Vec<_>>();
+        entries.push(path_entry("zzz-nginx", FileKind::Directory));
+        entries.push(path_entry("current", FileKind::Symlink));
+        entries.push(path_entry("report (1).txt", FileKind::File));
+        entries.push(path_entry("deploy.sh", FileKind::File));
+        service.store_remote_path_entries("session-large", "/etc", "/etc", entries);
+
+        let deep = service
+            .suggest(
+                store.as_ref(),
+                CommandCompletionRequest {
+                    runtime_session_id: "runtime-large".to_string(),
+                    input: "cd /etc/zzz".to_string(),
+                    cursor: 11,
+                    limit: Some(8),
+                    cwd: Some("/".to_string()),
+                },
+            )
+            .expect("deep entry beyond 200 should complete");
+        assert!(deep
+            .iter()
+            .any(|item| item.replacement_text == "cd /etc/zzz-nginx/"));
+
+        let symlink = service
+            .suggest(
+                store.as_ref(),
+                CommandCompletionRequest {
+                    runtime_session_id: "runtime-large".to_string(),
+                    input: "cd /etc/cur".to_string(),
+                    cursor: 11,
+                    limit: Some(8),
+                    cwd: Some("/".to_string()),
+                },
+            )
+            .expect("symlink directory should complete for cd");
+        assert!(symlink
+            .iter()
+            .any(|item| item.replacement_text == "cd /etc/current"));
+
+        let quoted = service
+            .suggest(
+                store.as_ref(),
+                CommandCompletionRequest {
+                    runtime_session_id: "runtime-large".to_string(),
+                    input: "python3 /etc/rep".to_string(),
+                    cursor: 16,
+                    limit: Some(8),
+                    cwd: Some("/".to_string()),
+                },
+            )
+            .expect("expanded command with parentheses filename should complete");
+        assert!(quoted
+            .iter()
+            .any(|item| item.replacement_text == "python3 '/etc/report (1).txt'"));
+
+        let generic_path = service
+            .suggest(
+                store.as_ref(),
+                CommandCompletionRequest {
+                    runtime_session_id: "runtime-large".to_string(),
+                    input: "kubectl apply -f /etc/dep".to_string(),
+                    cursor: 25,
+                    limit: Some(8),
+                    cwd: Some("/".to_string()),
+                },
+            )
+            .expect("path-shaped argument on arbitrary command should complete");
+        assert!(generic_path
+            .iter()
+            .any(|item| item.replacement_text == "kubectl apply -f /etc/deploy.sh"));
+
+        let exec_path = service
+            .suggest(
+                store.as_ref(),
+                CommandCompletionRequest {
+                    runtime_session_id: "runtime-large".to_string(),
+                    input: "./dep".to_string(),
+                    cursor: 5,
+                    limit: Some(8),
+                    cwd: Some("/etc".to_string()),
+                },
+            )
+            .expect("executable relative path in command position should complete");
+        assert!(exec_path
+            .iter()
+            .any(|item| item.replacement_text == "./deploy.sh"));
     }
 }

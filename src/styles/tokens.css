@@ -75,6 +75,7 @@
   --zt-border-strong: var(--zt-line-strong);
   --zt-scrollbar-size: 8px;
   --zt-terminal-cursor: #f99d46;
+  --zt-terminal-ghost: rgb(248 248 242 / 0.36);
   --zt-scrollbar-thumb: var(--zt-border-strong);
   --zt-scrollbar-thumb-hover: var(--zt-text-muted);
   --zt-pane-divider: var(--zt-line-divider);
@@ -164,6 +165,7 @@
   --zt-border: var(--zt-line-regular);
   --zt-border-subtle: var(--zt-line-hairline);
   --zt-border-strong: var(--zt-line-strong);
+  --zt-terminal-ghost: rgb(38 43 52 / 0.42);
   --zt-pane-divider: var(--zt-line-divider);
   --zt-pane-active-border: var(--zt-line-active);
   --zt-pane-active-outline: var(--zt-line-strong);

@@ -19,6 +19,7 @@ import { reportZmodemDiagnostic } from "./zmodemDiagnostics";
 import { readClipboardTextWithRetry, sanitizeTerminalPaste } from "./terminalClipboard";
 import { parseOsc7Cwd, parseSimpleCdTarget } from "./terminalCwd";
 import { createTerminalCursorPresentation } from "./terminalCursorPresentation";
+import { TERMINAL_APPEARANCE_CHANGED_EVENT } from "../settings/applyAppSettings";
 import { createTerminalSelectionScroll } from "./terminalSelectionScroll";
 import {
   createTerminalSemanticHighlighter,
@@ -28,7 +29,7 @@ import {
   DIGE_WHITE_SEMANTIC_PALETTE,
   type TerminalSemanticHighlighter,
 } from "./terminalSemanticHighlight";
-import type { CommandCompletionCandidate } from "./terminalStore";
+import { subscribeCompletionReady, type CommandCompletionCandidate } from "./terminalStore";
 import {
   beginTerminalOutputRender,
   markTerminalOutputRendered,
@@ -50,7 +51,9 @@ interface XtermPaneProps {
   onLiveChunksQueued?: (throughSerial: number) => void;
   replayKey?: number | string | null;
   replayKind?: TerminalReplayKind;
+  savedSessionId?: string | null;
   streamId?: string | null;
+  syncInputActive?: boolean;
   contextMenuEnabled?: boolean;
   contextMenuClearEnabled?: boolean;
   contextMenuSearchEnabled?: boolean;
@@ -153,7 +156,9 @@ export function XtermPane({
   onLiveChunksQueued,
   replayKey = null,
   replayKind = "raw",
+  savedSessionId = null,
   streamId = null,
+  syncInputActive = false,
   contextMenuEnabled = true,
   contextMenuClearEnabled = true,
   contextMenuSearchEnabled = true,
@@ -181,6 +186,9 @@ export function XtermPane({
   const liveChunkSerialRef = useRef<number | null>(null);
   const replayCoveredLiveSerialRef = useRef(0);
   const completionRequestIdRef = useRef(0);
+  const completionInFlightRef = useRef(false);
+  const completionDebounceTimerRef = useRef<number | null>(null);
+  const ghostCandidatesRef = useRef<CommandCompletionCandidate[]>([]);
   const ghostCandidateRef = useRef<CommandCompletionCandidate | null>(null);
   const lastResizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const replayingOutputRef = useRef(false);
@@ -190,6 +198,7 @@ export function XtermPane({
   const outputWriteGenerationRef = useRef(0);
   const outputWriteTimerRef = useRef<number | null>(null);
   const lineInputRef = useRef("");
+  const lineTrackingSuspendedRef = useRef(false);
   const cwdRef = useRef<string | null>(initialCwd);
   const cwdResolveGenerationRef = useRef(0);
   const pasteInFlightRef = useRef<Promise<void> | null>(null);
@@ -197,14 +206,19 @@ export function XtermPane({
   const [selectionHint, setSelectionHint] = useState<string | null>(null);
   const selectionScrollRef = useRef<ReturnType<typeof createTerminalSelectionScroll> | null>(null);
   const followOutputRef = useRef(followOutput);
+  const syncInputActiveRef = useRef(syncInputActive);
   const viewportAtBottomRef = useRef(true);
   const onInputRef = useRef(onInput);
   const onCwdResolveRef = useRef(onCwdResolve);
   const onCwdChangeRef = useRef(onCwdChange);
   const onResizeRef = useRef(onResize);
-  const [ghostCandidate, setGhostCandidate] = useState<CommandCompletionCandidate | null>(null);
+  const onLiveChunksQueuedRef = useRef(onLiveChunksQueued);
+  const [ghostCandidates, setGhostCandidates] = useState<CommandCompletionCandidate[]>([]);
+  const [ghostIndex, setGhostIndex] = useState(0);
+  const [completionRefreshTick, setCompletionRefreshTick] = useState(0);
   const [lineInput, setLineInput] = useState("");
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
+  const ghostCandidate = ghostCandidates[ghostIndex] ?? null;
 
   const clearOutputWriteTimer = useCallback(() => {
     if (outputWriteTimerRef.current !== null) {
@@ -226,8 +240,12 @@ export function XtermPane({
     const element = ghostElementRef.current;
     if (!element) return;
     // PSReadLine and other shells render their own inline predictions in the
-    // terminal buffer. Keep the fallback completion from painting over them.
-    element.hidden = hasTerminalTextAfterCursor(terminalRef.current);
+    // terminal buffer. Keep the fallback completion from painting over them,
+    // over scrolled-up history, or inside alternate-screen TUIs.
+    element.hidden =
+      !viewportAtBottomRef.current ||
+      isAlternateTerminalBuffer(terminalRef.current) ||
+      hasTerminalTextAfterCursor(terminalRef.current);
     const position = resolveGhostPosition(
       terminalRef.current,
       containerRef.current,
@@ -236,6 +254,7 @@ export function XtermPane({
     element.style.left = `${position.left}px`;
     element.style.top = `${position.top}px`;
     element.style.maxWidth = `${position.maxWidth}px`;
+    element.style.lineHeight = `${position.rowHeight}px`;
   }, []);
 
   const drainQueuedOutputWrites = useCallback(() => {
@@ -310,19 +329,31 @@ export function XtermPane({
 
   useEffect(() => {
     followOutputRef.current = followOutput;
+    syncInputActiveRef.current = syncInputActive;
     onInputRef.current = onInput;
     onCwdResolveRef.current = onCwdResolve;
     onCwdChangeRef.current = onCwdChange;
     onResizeRef.current = onResize;
-  }, [followOutput, onCwdChange, onCwdResolve, onInput, onResize]);
+    onLiveChunksQueuedRef.current = onLiveChunksQueued;
+  }, [followOutput, onCwdChange, onCwdResolve, onInput, onLiveChunksQueued, onResize, syncInputActive]);
 
   useEffect(() => {
+    ghostCandidatesRef.current = ghostCandidates;
     ghostCandidateRef.current = ghostCandidate;
-  }, [ghostCandidate]);
+  }, [ghostCandidate, ghostCandidates]);
 
   useEffect(() => {
     lineInputRef.current = lineInput;
   }, [lineInput]);
+
+  useEffect(() => {
+    if (!savedSessionId) return undefined;
+    return subscribeCompletionReady(savedSessionId, () => {
+      if (lineInputRef.current.trim() && !lineTrackingSuspendedRef.current) {
+        setCompletionRefreshTick((tick) => tick + 1);
+      }
+    });
+  }, [savedSessionId]);
 
   useEffect(() => {
     cwdResolveGenerationRef.current += 1;
@@ -337,31 +368,101 @@ export function XtermPane({
     replayingOutputRef.current = true;
     selectionScrollRef.current?.reset();
     replayingOutputRef.current = wasReplaying;
+    lineInputRef.current = "";
+    lineTrackingSuspendedRef.current = false;
+    completionRequestIdRef.current += 1;
+    ghostCandidatesRef.current = [];
+    ghostCandidateRef.current = null;
+    setLineInput("");
+    setGhostCandidates([]);
+    setGhostIndex(0);
   }, [streamId]);
 
   useEffect(() => {
+    if (completionDebounceTimerRef.current !== null) {
+      window.clearTimeout(completionDebounceTimerRef.current);
+      completionDebounceTimerRef.current = null;
+    }
     const requestId = (completionRequestIdRef.current += 1);
-    ghostCandidateRef.current = null;
-    setGhostCandidate(null);
-    if (!onCompletionRequest || !lineInput.trim()) {
+    if (
+      !onCompletionRequest ||
+      !lineInput.trim() ||
+      lineTrackingSuspendedRef.current ||
+      isAlternateTerminalBuffer(terminalRef.current)
+    ) {
+      ghostCandidatesRef.current = [];
+      ghostCandidateRef.current = null;
+      setGhostCandidates([]);
+      setGhostIndex(0);
       return;
     }
 
-    void onCompletionRequest(lineInput, countChars(lineInput), cwdRef.current)
-      .then((candidates) => {
-        if (completionRequestIdRef.current !== requestId) return;
-        const candidate = normalizedCandidateForInput(candidates, lineInput);
-        setGhostCandidate(candidate);
-      })
-      .catch(() => {
+    // Keep matching ghost visible and narrowed in-place while refreshing so typing never flickers.
+    const projected = projectCandidatesForInput(ghostCandidatesRef.current, lineInput);
+    if (projected.length > 0) {
+      ghostCandidatesRef.current = projected;
+      ghostCandidateRef.current = projected[0];
+      setGhostCandidates(projected);
+      setGhostIndex(0);
+    } else {
+      ghostCandidatesRef.current = [];
+      ghostCandidateRef.current = null;
+      setGhostCandidates([]);
+      setGhostIndex(0);
+    }
+
+    const executeRequest = () => {
+      completionInFlightRef.current = true;
+      void onCompletionRequest(lineInput, countChars(lineInput), cwdRef.current)
+        .then((candidates) => {
+          if (completionRequestIdRef.current !== requestId) return;
+          if (lineTrackingSuspendedRef.current || isAlternateTerminalBuffer(terminalRef.current)) {
+            ghostCandidatesRef.current = [];
+            ghostCandidateRef.current = null;
+            setGhostCandidates([]);
+            setGhostIndex(0);
+            return;
+          }
+          const normalized = normalizedCandidatesForInput(candidates, lineInput);
+          ghostCandidatesRef.current = normalized;
+          ghostCandidateRef.current = normalized[0] ?? null;
+          setGhostCandidates(normalized);
+          setGhostIndex(0);
+        })
+        .catch(() => {
+          if (completionRequestIdRef.current === requestId) {
+            ghostCandidatesRef.current = [];
+            ghostCandidateRef.current = null;
+            setGhostCandidates([]);
+            setGhostIndex(0);
+          }
+        })
+        .finally(() => {
+          if (completionRequestIdRef.current === requestId) {
+            completionInFlightRef.current = false;
+          }
+        });
+    };
+
+    if (completionInFlightRef.current) {
+      completionDebounceTimerRef.current = window.setTimeout(() => {
+        completionDebounceTimerRef.current = null;
         if (completionRequestIdRef.current === requestId) {
-          setGhostCandidate(null);
+          executeRequest();
         }
-      });
+      }, 55);
+    } else {
+      executeRequest();
+    }
+
     return () => {
+      if (completionDebounceTimerRef.current !== null) {
+        window.clearTimeout(completionDebounceTimerRef.current);
+        completionDebounceTimerRef.current = null;
+      }
       if (completionRequestIdRef.current === requestId) completionRequestIdRef.current += 1;
     };
-  }, [lineInput, onCompletionRequest]);
+  }, [completionRefreshTick, lineInput, onCompletionRequest]);
 
   useLayoutEffect(() => {
     if (ghostCandidate) syncGhostPosition();
@@ -376,40 +477,75 @@ export function XtermPane({
         return;
       }
 
-      if (!parsingOutputRef.current) {
-        cwdResolveGenerationRef.current += 1;
-      }
-
-      const candidate = hasTerminalTextAfterCursor(terminalRef.current) ? null : ghostCandidateRef.current;
-      if (value === "\t" && candidate) {
-        onInputRef.current?.(completionInputForCandidate(candidate, lineInputRef.current));
-        lineInputRef.current = candidate.replacement_text;
-        ghostCandidateRef.current = null;
-        setLineInput(candidate.replacement_text);
-        setGhostCandidate(null);
-        return;
-      }
-      if (value === "\x1b" && candidate) {
-        ghostCandidateRef.current = null;
-        setGhostCandidate(null);
-        return;
-      }
-
-      if (parsingOutputRef.current) {
+      const isTerminalResponse = parsingOutputRef.current || isTerminalProtocolResponse(value);
+      if (isTerminalResponse) {
         onInputRef.current?.(value, { source: "terminal_response" });
         return;
       }
 
+      const clearGhost = () => {
+        ghostCandidatesRef.current = [];
+        ghostCandidateRef.current = null;
+        setGhostCandidates([]);
+        setGhostIndex(0);
+      };
+
+      const alternateScreen = isAlternateTerminalBuffer(terminalRef.current);
+      const candidate =
+        alternateScreen ||
+        !viewportAtBottomRef.current ||
+        lineTrackingSuspendedRef.current ||
+        hasTerminalTextAfterCursor(terminalRef.current)
+          ? null
+          : ghostCandidateRef.current;
+
+      const acceptCandidate = (selected: CommandCompletionCandidate) => {
+        const inputText = completionInputForCandidate(selected, lineInputRef.current);
+        onInputRef.current?.(inputText);
+        lineInputRef.current = selected.replacement_text;
+        clearGhost();
+        setLineInput(selected.replacement_text);
+      };
+
+      const requiresBackspaceRewrite = Boolean(
+        candidate && !candidate.replacement_text.startsWith(lineInputRef.current),
+      );
+      const syncRewriteBlocked = syncInputActiveRef.current && requiresBackspaceRewrite;
+
+      if (candidate && !syncRewriteBlocked) {
+        if (value === "\x1b[C" || value === "\x1bOC") {
+          acceptCandidate(candidate);
+          return;
+        }
+        if (value === "\t" && shouldTabAcceptCandidate(candidate)) {
+          acceptCandidate(candidate);
+          return;
+        }
+        if (value === "\x1b") {
+          clearGhost();
+          return;
+        }
+      }
+
       completionRequestIdRef.current += 1;
-      ghostCandidateRef.current = null;
-      setGhostCandidate(null);
       onInputRef.current?.(value);
+      if (alternateScreen) {
+        lineInputRef.current = "";
+        lineTrackingSuspendedRef.current = false;
+        clearGhost();
+        setLineInput("");
+        return;
+      }
+
       const currentInput = lineInputRef.current;
       const submittedParts = value.split(/[\r\n]/);
       const submittedPrefix = submittedParts[0];
       const hasAdditionalCommand = submittedParts.slice(1).some((part) => part.trim().length > 0);
+      if (value.includes("\x03") || value.includes("\r") || value.includes("\n")) {
+        cwdResolveGenerationRef.current += 1;
+      }
       if (value.includes("\r") || value.includes("\n")) {
-        const parsedCd = hasAdditionalCommand
+        const parsedCd = hasAdditionalCommand || lineTrackingSuspendedRef.current
           ? null
           : parseSimpleCdTarget(currentInput + submittedPrefix);
         const resolveCwd = onCwdResolveRef.current;
@@ -424,12 +560,16 @@ export function XtermPane({
             .catch(() => undefined);
         }
       }
-      const nextInput = applyTerminalInput(currentInput, value);
-      lineInputRef.current = nextInput;
-      if (nextInput !== currentInput) {
-        setLineInput(nextInput);
+      const nextState = applyTerminalInputState(currentInput, lineTrackingSuspendedRef.current, value);
+      lineTrackingSuspendedRef.current = nextState.suspended;
+      lineInputRef.current = nextState.next;
+      if (nextState.suspended || !nextState.next.trim()) {
+        clearGhost();
+      }
+      if (nextState.next !== currentInput) {
+        setLineInput(nextState.next);
       } else if (value !== "\t") {
-        setGhostCandidate(null);
+        clearGhost();
       }
     },
     [],
@@ -519,6 +659,27 @@ export function XtermPane({
         terminal.selectAll();
         return false;
       }
+      if (
+        event.type === "keydown" &&
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        (event.key === "]" || event.key === "[") &&
+        ghostCandidatesRef.current.length > 1 &&
+        viewportAtBottomRef.current &&
+        !isAlternateTerminalBuffer(terminal) &&
+        !hasTerminalTextAfterCursor(terminal)
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        const delta = event.key === "]" ? 1 : -1;
+        setGhostIndex((current) => {
+          const total = ghostCandidatesRef.current.length;
+          if (total <= 1) return 0;
+          return (current + delta + total) % total;
+        });
+        return false;
+      }
       return true;
     });
     const fitAddon = new FitAddon();
@@ -585,6 +746,7 @@ export function XtermPane({
       reportTerminalSize(size);
       syncGhostPosition();
     });
+    let fitFrameId: number | null = null;
     const fit = () => {
       const bounds = containerRef.current?.getBoundingClientRect();
       if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
@@ -593,19 +755,45 @@ export function XtermPane({
       if (followOutputRef.current && viewportAtBottomRef.current) terminal.scrollToBottom();
       syncGhostPosition();
     };
+    const scheduleFit = () => {
+      if (fitFrameId !== null) return;
+      if (typeof window.requestAnimationFrame === "function") {
+        fitFrameId = window.requestAnimationFrame(() => {
+          fitFrameId = null;
+          fit();
+        });
+      } else {
+        fit();
+      }
+    };
+    const handleAppearanceChanged = () => {
+      terminal.options.theme = resolveTerminalTheme();
+      terminal.options.fontSize = resolveConfiguredTerminalFontSize();
+      semanticHighlighter.setPalettes(
+        resolveTerminalSemanticPalette(),
+        resolveTerminalLineHighlightPalette(),
+      );
+      fit();
+    };
     fit();
-    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(scheduleFit);
     resizeObserver?.observe(containerRef.current);
     window.addEventListener("resize", fit);
+    window.addEventListener(TERMINAL_APPEARANCE_CHANGED_EVENT, handleAppearanceChanged);
 
     return () => {
       cancelQueuedOutputWrites();
+      if (fitFrameId !== null && typeof window.cancelAnimationFrame === "function") {
+        window.cancelAnimationFrame(fitFrameId);
+        fitFrameId = null;
+      }
       selectionScroll.dispose();
       selectionScrollRef.current = null;
       cursorPresentationRef.current?.dispose();
       cursorPresentationRef.current = null;
       resizeObserver?.disconnect();
       window.removeEventListener("resize", fit);
+      window.removeEventListener(TERMINAL_APPEARANCE_CHANGED_EVENT, handleAppearanceChanged);
       inputDisposable.dispose();
       binaryInputDisposable.dispose();
       cursorDisposable.dispose();
@@ -785,8 +973,8 @@ export function XtermPane({
     }
     if (throughSerial === (liveChunkSerialRef.current ?? 0)) return;
     liveChunkSerialRef.current = throughSerial;
-    onLiveChunksQueued?.(throughSerial);
-  }, [applicationMode, data, enqueueTerminalOutput, liveChunks, onLiveChunksQueued]);
+    onLiveChunksQueuedRef.current?.(throughSerial);
+  }, [applicationMode, data, enqueueTerminalOutput, liveChunks]);
 
   return (
     <div
@@ -956,23 +1144,50 @@ function resolveTerminalLineHighlightPalette() {
     : DIGE_BLACK_LINE_HIGHLIGHT_PALETTE;
 }
 
-function applyTerminalInput(current: string, value: string) {
+function applyTerminalInputState(current: string, suspended: boolean, value: string) {
   if (value.startsWith("\x1b")) {
-    return current;
+    return { next: "", suspended: true };
   }
-  let next = current;
+  let next = suspended ? "" : current;
+  let nextSuspended = suspended;
   for (const character of value) {
-    if (character === "\r" || character === "\n" || character === "\x03") {
+    if (character === "\r" || character === "\n" || character === "\x03" || character === "\x15") {
       next = "";
+      nextSuspended = false;
+    } else if (nextSuspended) {
+      continue;
     } else if (character === "\b" || character === "\x7f") {
       next = Array.from(next).slice(0, -1).join("");
-    } else if (character === "\t") {
-      continue;
+    } else if (character === "\x17") {
+      next = next.replace(/\S+\s*$/, "");
+    } else if (
+      character === "\t" ||
+      character === "\x01" ||
+      character === "\x04" ||
+      character === "\x05" ||
+      character === "\x0b" ||
+      character === "\x12"
+    ) {
+      next = "";
+      nextSuspended = true;
     } else if (!isControlCharacter(character)) {
       next += character;
     }
   }
-  return next;
+  return { next, suspended: nextSuspended };
+}
+
+function shouldTabAcceptCandidate(candidate: CommandCompletionCandidate) {
+  if (candidate.provider === "path" || candidate.provider === "system") {
+    return true;
+  }
+  // Multi-word history predictions belong to RightArrow so Tab remains available
+  // for the remote shell's native context-aware completion (git, kubectl, bash-completion).
+  return !/\s/.test(candidate.replacement_text.trim());
+}
+
+function isAlternateTerminalBuffer(terminal: Terminal | null) {
+  return terminal?.buffer.active.type === "alternate";
 }
 
 function prepareReplayOutput(data: string, replayKind: TerminalReplayKind) {
@@ -1007,6 +1222,13 @@ function liveChunksCoveredByReplay(data: string, liveChunks: readonly TerminalLi
 
 function isControlCharacter(character: string) {
   return character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127;
+}
+
+const TERMINAL_PROTOCOL_RESPONSE_PATTERN =
+  /^(?:\x1b\[\d+;\d+R|\x1b\[[?>=]?[\d;]*c|\x1b\[[03]n|\x1b\](?:10|11|12);[^\x07\x1b]*(?:\x07|\x1b\\))$/;
+
+function isTerminalProtocolResponse(value: string) {
+  return value.startsWith("\x1b") && TERMINAL_PROTOCOL_RESPONSE_PATTERN.test(value);
 }
 
 function countChars(value: string) {
@@ -1048,6 +1270,7 @@ function resolveGhostPosition(
       cellWidth,
       (screenRect?.right ?? paneRect.right - 4) - paneRect.left - left,
     ),
+    rowHeight,
     top: Math.max(originTop, originTop + Math.min(rows - 1, cursorY) * rowHeight),
   };
 }
@@ -1063,21 +1286,50 @@ function hasTerminalTextAfterCursor(terminal: Terminal | null) {
   return false;
 }
 
-function normalizedCandidateForInput(candidates: CommandCompletionCandidate[], input: string) {
-  const candidate = candidates.find(
-    (item) =>
-      item.replacement_text !== input &&
-      item.replacement_range.start >= 0 &&
-      item.replacement_range.start <= item.replacement_range.end &&
-      item.replacement_range.end <= countChars(input) &&
-      Array.from(item.replacement_text).slice(0, item.replacement_range.start).join("") ===
-        Array.from(input).slice(0, item.replacement_range.start).join(""),
-  );
-  if (!candidate) return null;
-  return {
-    ...candidate,
-    suffix: candidate.suffix,
-  };
+function normalizedCandidatesForInput(candidates: CommandCompletionCandidate[], input: string) {
+  const inputChars = Array.from(input);
+  const inputLength = inputChars.length;
+  const result: CommandCompletionCandidate[] = [];
+  for (const item of candidates) {
+    if (
+      item.replacement_text === input ||
+      item.replacement_range.start < 0 ||
+      item.replacement_range.start > item.replacement_range.end ||
+      item.replacement_range.end > inputLength
+    ) {
+      continue;
+    }
+    const replacementChars = Array.from(item.replacement_text);
+    if (
+      replacementChars.slice(0, item.replacement_range.start).join("") !==
+      inputChars.slice(0, item.replacement_range.start).join("")
+    ) {
+      continue;
+    }
+    result.push({
+      ...item,
+      suffix: item.suffix,
+    });
+  }
+  return result;
+}
+
+function projectCandidatesForInput(candidates: CommandCompletionCandidate[], input: string) {
+  const inputLength = countChars(input);
+  const projected: CommandCompletionCandidate[] = [];
+  for (const candidate of candidates) {
+    if (candidate.replacement_text.length > input.length && candidate.replacement_text.startsWith(input)) {
+      projected.push({
+        ...candidate,
+        replacement_range: {
+          start: candidate.replacement_range.start,
+          end: inputLength,
+        },
+        suffix: candidate.replacement_text.slice(input.length),
+      });
+    }
+  }
+  return projected;
 }
 
 function completionInputForCandidate(candidate: CommandCompletionCandidate, input: string) {

@@ -103,12 +103,18 @@ impl<H: client::Handler + 'static> NativeTunnels<H> {
                 tokio::select! {
                     incoming = forwarded.recv() => {
                         let Some(incoming) = incoming else { break; };
-                        let route = routes.iter().find(|route| route.port as u32 == incoming.connected_port && address_matches(&route.address, &incoming.connected_address));
-                        if connections.len() >= MAX_CONNECTIONS || route.is_none() {
+                        let Some(route) = routes.iter().find(|route| {
+                            route.port as u32 == incoming.connected_port
+                                && address_matches(&route.address, &incoming.connected_address)
+                        }) else {
+                            let _ = incoming.channel.close().await;
+                            continue;
+                        };
+                        if connections.len() >= MAX_CONNECTIONS {
                             let _ = incoming.channel.close().await;
                             continue;
                         }
-                        let target = route.unwrap().target.clone();
+                        let target = route.target.clone();
                         connections.spawn(async move { let _ = serve_remote(incoming.channel, target).await; });
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
@@ -182,16 +188,16 @@ async fn serve_local<H: client::Handler + 'static>(
     origin: String,
     origin_port: u32,
 ) -> io::Result<()> {
-    let socks = if fixed.is_none() {
-        Some(
-            timeout(SETUP_TIMEOUT, socks_request(&mut socket))
+    let (host, port, socks) = match fixed {
+        Some((host, port)) => (host, port, None),
+        None => {
+            let request = timeout(SETUP_TIMEOUT, socks_request(&mut socket))
                 .await
-                .map_err(|_| timed_out())??,
-        )
-    } else {
-        None
+                .map_err(|_| timed_out())??;
+            let (host, port) = request.target.clone();
+            (host, port, Some(request))
+        }
     };
-    let (host, port) = fixed.unwrap_or_else(|| socks.as_ref().unwrap().target.clone());
     let opened = timeout(
         SETUP_TIMEOUT,
         handle.channel_open_direct_tcpip(host, u32::from(port), origin, origin_port),
@@ -217,16 +223,16 @@ async fn serve_remote(
     fixed: Option<(String, u16)>,
 ) -> io::Result<()> {
     let mut stream = channel.into_stream();
-    let socks = if fixed.is_none() {
-        Some(
-            timeout(SETUP_TIMEOUT, socks_request(&mut stream))
+    let (target, socks) = match fixed {
+        Some(target) => (target, None),
+        None => {
+            let request = timeout(SETUP_TIMEOUT, socks_request(&mut stream))
                 .await
-                .map_err(|_| timed_out())??,
-        )
-    } else {
-        None
+                .map_err(|_| timed_out())??;
+            let target = request.target.clone();
+            (target, Some(request))
+        }
     };
-    let target = fixed.unwrap_or_else(|| socks.as_ref().unwrap().target.clone());
     let opened = timeout(SETUP_TIMEOUT, TcpStream::connect(target)).await;
     let socket = match opened {
         Ok(Ok(socket)) => socket,

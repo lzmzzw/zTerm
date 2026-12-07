@@ -70,7 +70,8 @@ import { emptySshTunnel } from "../features/sessions/sshSessionModel";
 import { useSessionStore } from "../features/sessions/sessionStore";
 import type { SavedSession, SshOptions, SshTunnel } from "../features/sessions/types";
 import { SettingsPage } from "../features/settings/SettingsPage";
-import { applyAppSettings } from "../features/settings/applyAppSettings";
+import { ErrorBoundary } from "../components/ErrorBoundary";
+import { applyAppSettings, subscribeSystemThemeChange } from "../features/settings/applyAppSettings";
 import { useDomI18n } from "../features/settings/domI18n";
 import { t } from "../features/settings/i18n";
 import { useSettingsStore } from "../features/settings/settingsStore";
@@ -665,6 +666,7 @@ export function AppShell() {
   useEffect(() => {
     if (!appSettings) return;
     applyAppSettings(appSettings);
+    return subscribeSystemThemeChange(appSettings);
   }, [appSettings]);
 
 
@@ -1737,8 +1739,8 @@ export function AppShell() {
     />
   );
 
-  if (viewMode === "settings") {
-    return (
+  const overlayPage =
+    viewMode === "settings" ? (
       <ZtCenteredPageLayout
         className="zt-workbench zt-workbench-settings"
         onContextMenu={(event) => event.preventDefault()}
@@ -1760,17 +1762,16 @@ export function AppShell() {
           onRotateMcpToken={rotateMcpToken}
         />
       </ZtCenteredPageLayout>
-    );
-  }
-
-  if (fileTransferDialogOpen) {
-    return (
-      <ZtCenteredPageLayout className="zt-workbench zt-workbench-settings" onContextMenu={(event) => event.preventDefault()}>
+    ) : fileTransferDialogOpen ? (
+      <ZtCenteredPageLayout
+        className="zt-workbench zt-workbench-settings"
+        onContextMenu={(event) => event.preventDefault()}
+      >
         <TitleBar navigation={headerNavigation} actions={headerActions} />
         <FileTransferDialog language={language} onClose={() => setFileTransferDialogOpen(false)} />
       </ZtCenteredPageLayout>
-    );
-  }
+    ) : null;
+  const isOverlayOpen = overlayPage !== null;
 
   const workbenchClassName = [
     "zt-workbench",
@@ -1781,8 +1782,15 @@ export function AppShell() {
     .join(" ");
 
   return (
-    <div className={workbenchClassName} onContextMenu={(event) => event.preventDefault()}>
-      <TitleBar navigation={headerNavigation} actions={headerActions} />
+    <>
+      {overlayPage}
+      <div
+        className={workbenchClassName}
+        hidden={isOverlayOpen}
+        style={isOverlayOpen ? { display: "none" } : undefined}
+        onContextMenu={(event) => event.preventDefault()}
+      >
+        {!isOverlayOpen ? <TitleBar navigation={headerNavigation} actions={headerActions} /> : null}
 
       {activeLeftTool ? <aside
         className="zt-sidebar zt-sidebar-left zt-left-tools"
@@ -1951,7 +1959,8 @@ export function AppShell() {
         />
       </main>
 
-      <RightToolsPanel
+      <ErrorBoundary fallbackTitle="右侧工具面板渲染异常">
+        <RightToolsPanel
         activeTool={activeTool}
         onClose={() => setActiveTool(null)}
         agent={{
@@ -2105,6 +2114,8 @@ export function AppShell() {
         }}
         language={language}
       />
+      </ErrorBoundary>
     </div>
+    </>
   );
 }

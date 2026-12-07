@@ -1,8 +1,8 @@
 // Author: Liz
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::{
-    error::AppResult,
+    error::{AppError, AppResult},
     models::command_completion::{
         CommandCompletionCandidate, CommandCompletionCwdRequest, CommandCompletionRequest,
     },
@@ -10,24 +10,30 @@ use crate::{
 };
 
 #[tauri::command]
-pub fn command_completion_suggest(
+pub async fn command_completion_suggest(
+    app: AppHandle,
     state: State<'_, AppState>,
     request: CommandCompletionRequest,
 ) -> AppResult<Vec<CommandCompletionCandidate>> {
     let completion = state.command_completion_service();
-    completion.refresh_remote_commands_for_runtime(
-        state.storage(),
-        state.ssh_command_service(),
-        state.credential_service(),
-        &request.runtime_session_id,
-    );
-    completion.refresh_remote_paths_for_request(
-        state.storage(),
-        state.sftp_service(),
-        state.credential_service(),
-        &request,
-    );
-    completion.suggest(state.storage().as_ref(), request)
+    let store = state.storage();
+    let ssh_commands = state.ssh_command_service();
+    let sftp = state.sftp_service();
+    let credentials = state.credential_service();
+    let external_launch = state.external_launch_service();
+    tokio::task::spawn_blocking(move || {
+        completion.suggest_with_refresh(
+            store,
+            ssh_commands,
+            sftp,
+            credentials,
+            Some(external_launch),
+            Some(app),
+            request,
+        )
+    })
+    .await
+    .map_err(|error| AppError::terminal(format!("命令补全任务失败: {error}")))?
 }
 
 #[tauri::command]
@@ -37,10 +43,11 @@ pub async fn command_completion_resolve_cwd(
 ) -> AppResult<Option<String>> {
     state
         .command_completion_service()
-        .resolve_cwd(
+        .resolve_cwd_with_external(
             state.storage(),
             state.sftp_service(),
             state.credential_service(),
+            Some(state.external_launch_service()),
             request,
         )
         .await

@@ -1,7 +1,7 @@
 // Author: Liz
 use std::{
-    fs,
-    io::Read,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,7 +17,7 @@ use tauri::{AppHandle, Emitter, State};
 use crate::{
     error::{AppError, AppResult},
     models::{
-        session::{AuthMode, SavedSession, SessionType},
+        session::{SavedSession, SessionType},
         terminal::{
             RuntimeSessionInfo, TerminalAccepted, TerminalClosed, TerminalExitEvent,
             TerminalResized,
@@ -25,16 +25,13 @@ use crate::{
     },
     services::{
         command_completion_service::CommandCompletionService,
-        command_history_service::CommandHistoryService, credential_service::read_system_secret,
+        command_history_service::CommandHistoryService,
         external_launch_service::is_external_session_id,
         ssh_command_service::SshCommandSecretResolver, terminal_manager::TerminalManager,
         terminal_output_dispatcher::TerminalOutputDispatcher, terminal_utf8::TerminalUtf8Decoder,
     },
     state::AppState,
-    storage::{
-        sessions::{get_session, list_sessions},
-        sqlite::SqliteStore,
-    },
+    storage::sessions::{get_session, list_sessions},
 };
 
 const ZMODEM_MAX_SINGLE_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -141,6 +138,18 @@ pub fn terminal_open(
                 opened.info.history_scope_kind,
                 opened.info.history_scope_id.clone(),
             );
+            if opened.info.kind == crate::models::terminal::RuntimeSessionKind::Ssh {
+                if let Some(saved_session_id) = opened.info.saved_session_id.clone() {
+                    completion.refresh_remote_commands_with_external(
+                        state.storage(),
+                        state.ssh_command_service(),
+                        state.credential_service(),
+                        Some(state.external_launch_service()),
+                        Some(app.clone()),
+                        saved_session_id,
+                    );
+                }
+            }
             spawn_terminal_reader(
                 app,
                 manager,
@@ -166,11 +175,6 @@ pub fn terminal_open(
         }
         SessionType::Ssh => {
             let is_external = is_external_session_id(&session.id);
-            let (session, mut auth_secrets) = if is_external {
-                (session, Vec::new())
-            } else {
-                resolve_ssh_jump_context(storage.as_ref(), &session)?
-            };
             let secrets = state
                 .external_launch_service()
                 .composite_secret_resolver(state.credential_service());
@@ -190,7 +194,7 @@ pub fn terminal_open(
                 &secrets,
                 !is_external,
             )?;
-            auth_secrets.clear(); // Native SSH handles each hop authentication directly.
+            let mut auth_secrets = Vec::new();
             if let Some(secret) = opened.auth_secret {
                 auth_secrets.push(AuthPromptSecret::new(ssh_prompt_target(&session), secret));
             }
@@ -209,6 +213,18 @@ pub fn terminal_open(
                 opened.info.history_scope_kind,
                 opened.info.history_scope_id.clone(),
             );
+            if opened.info.kind == crate::models::terminal::RuntimeSessionKind::Ssh {
+                if let Some(saved_session_id) = opened.info.saved_session_id.clone() {
+                    completion.refresh_remote_commands_with_external(
+                        state.storage(),
+                        state.ssh_command_service(),
+                        state.credential_service(),
+                        Some(state.external_launch_service()),
+                        Some(app.clone()),
+                        saved_session_id,
+                    );
+                }
+            }
             spawn_terminal_reader(
                 app,
                 manager,
@@ -250,11 +266,6 @@ pub fn terminal_open_ssh_container(
     if session.session_type != SessionType::Ssh {
         return Err(AppError::unsupported("进入容器只支持 SSH 会话"));
     }
-    let (session, mut auth_secrets) = if is_external {
-        (session, Vec::new())
-    } else {
-        resolve_ssh_jump_context(storage.as_ref(), &session)?
-    };
     let manager = state.terminal_manager();
     let secrets = state
         .external_launch_service()
@@ -277,7 +288,7 @@ pub fn terminal_open_ssh_container(
         &secrets,
         !is_external,
     )?;
-    auth_secrets.clear(); // Do not inject saved passwords into an MFA prompt.
+    let mut auth_secrets = Vec::new();
     if let Some(secret) = opened.auth_secret {
         auth_secrets.push(AuthPromptSecret::new(ssh_prompt_target(&session), secret));
     }
@@ -448,37 +459,37 @@ pub fn terminal_resize(
 }
 
 #[tauri::command]
-pub fn terminal_close(
+pub async fn terminal_close(
     state: State<'_, AppState>,
     runtime_session_id: String,
     release_external_session: Option<bool>,
 ) -> AppResult<TerminalClosed> {
-    let runtime_info = state
-        .terminal_manager()
-        .runtime_info(&runtime_session_id)
-        .ok();
-    state
-        .terminal_output_dispatcher()
-        .close_runtime(&runtime_session_id, None);
-    let result = match state.terminal_manager().close(&runtime_session_id) {
-        Ok(result) => result,
-        Err(AppError::NotFound(_)) => TerminalClosed { closed: false },
-        Err(error) => return Err(error),
-    };
-    state
-        .command_history_service()
-        .unregister_runtime(&runtime_session_id);
-    state
-        .command_completion_service()
-        .unregister_runtime(&runtime_session_id);
-    if let Some(saved_session_id) = runtime_info.and_then(|info| info.saved_session_id) {
-        if is_external_session_id(&saved_session_id) && release_external_session.unwrap_or(true) {
-            state
-                .external_launch_service()
-                .remove_session(&saved_session_id);
+    let terminal_manager = state.terminal_manager();
+    let output_dispatcher = state.terminal_output_dispatcher();
+    let history_service = state.command_history_service();
+    let completion_service = state.command_completion_service();
+    let external_launch = state.external_launch_service();
+    tokio::task::spawn_blocking(move || {
+        let runtime_info = terminal_manager.runtime_info(&runtime_session_id).ok();
+        output_dispatcher.close_runtime(&runtime_session_id, None);
+        let result = match terminal_manager.close(&runtime_session_id) {
+            Ok(result) => result,
+            Err(AppError::NotFound(_)) => TerminalClosed { closed: false },
+            Err(error) => return Err(error),
+        };
+        history_service.unregister_runtime(&runtime_session_id);
+        completion_service.unregister_runtime(&runtime_session_id);
+        crate::services::zmodem_diagnostics::release_session(&runtime_session_id);
+        if let Some(saved_session_id) = runtime_info.and_then(|info| info.saved_session_id) {
+            if is_external_session_id(&saved_session_id) && release_external_session.unwrap_or(true)
+            {
+                external_launch.remove_session(&saved_session_id);
+            }
         }
-    }
-    Ok(result)
+        Ok(result)
+    })
+    .await
+    .map_err(|error| AppError::terminal(format!("关闭终端任务失败: {error}")))?
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,7 +507,15 @@ pub struct TerminalZmodemSavedFile {
 }
 
 #[tauri::command]
-pub fn terminal_zmodem_read_files(paths: Vec<String>) -> AppResult<Vec<TerminalZmodemLocalFile>> {
+pub async fn terminal_zmodem_read_files(
+    paths: Vec<String>,
+) -> AppResult<Vec<TerminalZmodemLocalFile>> {
+    tokio::task::spawn_blocking(move || read_zmodem_local_files_sync(paths))
+        .await
+        .map_err(|error| AppError::terminal(format!("读取本机文件任务失败: {error}")))?
+}
+
+fn read_zmodem_local_files_sync(paths: Vec<String>) -> AppResult<Vec<TerminalZmodemLocalFile>> {
     if paths.is_empty() {
         return Err(AppError::validation("未选择要上传的文件"));
     }
@@ -612,7 +631,17 @@ fn zmodem_upload_total_after_file(
 }
 
 #[tauri::command]
-pub fn terminal_zmodem_save_file(
+pub async fn terminal_zmodem_save_file(
+    directory: String,
+    file_name: String,
+    data: Vec<u8>,
+) -> AppResult<TerminalZmodemSavedFile> {
+    tokio::task::spawn_blocking(move || save_zmodem_file_sync(directory, file_name, data))
+        .await
+        .map_err(|error| AppError::terminal(format!("保存 ZMODEM 文件任务失败: {error}")))?
+}
+
+fn save_zmodem_file_sync(
     directory: String,
     file_name: String,
     data: Vec<u8>,
@@ -625,9 +654,7 @@ pub fn terminal_zmodem_save_file(
     }
 
     let file_name = zmodem_safe_file_name(&file_name)?;
-    let path = available_zmodem_output_path(&directory, &file_name);
-    fs::write(&path, &data)
-        .map_err(|error| AppError::terminal(format!("保存 ZMODEM 文件失败: {error}")))?;
+    let path = write_zmodem_file_atomically(&directory, &file_name, &data)?;
 
     Ok(TerminalZmodemSavedFile {
         path: path.to_string_lossy().to_string(),
@@ -771,12 +798,14 @@ pub(crate) fn spawn_terminal_reader(
                             );
                         }
                     }
-                    if let Some(secret) = select_auth_secret_for_prompt(
-                        &String::from_utf8_lossy(&buffer[..read]),
-                        &auth_secrets,
-                        &mut used_auth_secrets,
-                    ) {
-                        let _ = manager.write(&runtime_session_id, &format!("{secret}\r"));
+                    if !auth_secrets.is_empty() {
+                        if let Some(secret) = select_auth_secret_for_prompt(
+                            &String::from_utf8_lossy(&buffer[..read]),
+                            &auth_secrets,
+                            &mut used_auth_secrets,
+                        ) {
+                            let _ = manager.write(&runtime_session_id, &format!("{secret}\r"));
+                        }
                     }
                     let chunk =
                         output.consume(&runtime_session_id, &buffer[..read], &history, &manager);
@@ -967,6 +996,35 @@ impl TerminalExitFinalizer {
     }
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn zmodem_safe_file_name(value: &str) -> AppResult<String> {
     let value = value.trim();
     let file_name = Path::new(value)
@@ -986,14 +1044,15 @@ fn zmodem_safe_file_name(value: &str) -> AppResult<String> {
     if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
         return Err(AppError::validation("ZMODEM 文件名无效"));
     }
+    if is_windows_reserved_device_name(&sanitized) {
+        return Ok(format!("_{sanitized}"));
+    }
     Ok(sanitized)
 }
 
-fn available_zmodem_output_path(directory: &Path, file_name: &str) -> PathBuf {
-    let candidate = directory.join(file_name);
-    if !candidate.exists() {
-        return candidate;
-    }
+fn zmodem_output_candidates(directory: &Path, file_name: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(1001);
+    candidates.push(directory.join(file_name));
 
     let path = Path::new(file_name);
     let stem = path
@@ -1008,19 +1067,75 @@ fn available_zmodem_output_path(directory: &Path, file_name: &str) -> PathBuf {
         .unwrap_or_default();
 
     for index in 1..1000 {
-        let candidate = directory.join(format!("{stem} ({index}){extension}"));
-        if !candidate.exists() {
-            return candidate;
+        candidates.push(directory.join(format!("{stem} ({index}){extension}")));
+    }
+    candidates.push(directory.join(format!("{stem}-{}{extension}", uuid::Uuid::new_v4())));
+    candidates
+}
+
+fn write_zmodem_file_atomically(
+    directory: &Path,
+    file_name: &str,
+    data: &[u8],
+) -> AppResult<PathBuf> {
+    let temp_path = directory.join(format!(".zterm-zmodem-{}.tmp", uuid::Uuid::new_v4()));
+    let write_temp = (|| -> std::io::Result<()> {
+        let mut temp_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        temp_file.write_all(data)?;
+        temp_file.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = write_temp {
+        let _ = fs::remove_file(&temp_path);
+        return Err(AppError::terminal(format!(
+            "保存 ZMODEM 临时文件失败: {error}"
+        )));
+    }
+
+    let candidates = zmodem_output_candidates(directory, file_name);
+    let mut hard_link_unsupported = false;
+    for candidate in &candidates {
+        match fs::hard_link(&temp_path, candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(&temp_path);
+                return Ok(candidate.clone());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                hard_link_unsupported = true;
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_file(&temp_path);
+
+    if hard_link_unsupported {
+        for candidate in &candidates {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(candidate)
+            {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(data).and_then(|_| file.flush()) {
+                        drop(file);
+                        let _ = fs::remove_file(candidate);
+                        return Err(AppError::terminal(format!("保存 ZMODEM 文件失败: {error}")));
+                    }
+                    return Ok(candidate.clone());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(AppError::terminal(format!("保存 ZMODEM 文件失败: {error}")));
+                }
+            }
         }
     }
 
-    directory
-        .join(format!("{stem}-{}", uuid::Uuid::new_v4()))
-        .with_extension(
-            path.extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default(),
-        )
+    Err(AppError::terminal("无法为 ZMODEM 下载分配唯一文件名"))
 }
 
 fn should_answer_auth_prompt(data: &str) -> bool {
@@ -1093,79 +1208,6 @@ fn prompt_has_target_hint(normalized_data: &str) -> bool {
     normalized_data.contains('@') || normalized_data.contains("'s password:")
 }
 
-fn resolve_ssh_jump_context(
-    store: &SqliteStore,
-    session: &SavedSession,
-) -> AppResult<(SavedSession, Vec<AuthPromptSecret>)> {
-    let Some(options) = session.ssh_options.as_ref() else {
-        return Ok((session.clone(), Vec::new()));
-    };
-    if options.jump_hosts.is_empty() {
-        return Ok((session.clone(), Vec::new()));
-    }
-
-    let saved_sessions = list_sessions(store)?.sessions;
-    let mut resolved_session = session.clone();
-    let mut resolved_jump_hosts = Vec::with_capacity(options.jump_hosts.len());
-    let mut auth_secrets = Vec::new();
-
-    for jump_host in &options.jump_hosts {
-        let Some(jump_session) = saved_sessions
-            .iter()
-            .find(|candidate| jump_host_matches_session(jump_host, candidate, &session.id))
-        else {
-            let normalized = jump_host.trim();
-            if !normalized.is_empty() {
-                resolved_jump_hosts.push(normalized.to_string());
-            }
-            continue;
-        };
-
-        resolved_jump_hosts.push(ssh_jump_target(jump_session));
-        if let Some(auth_secret) = auth_prompt_secret_for_session(jump_session)? {
-            auth_secrets.push(auth_secret);
-        }
-    }
-
-    if let Some(options) = resolved_session.ssh_options.as_mut() {
-        options.jump_hosts = resolved_jump_hosts;
-    }
-
-    Ok((resolved_session, auth_secrets))
-}
-
-fn jump_host_matches_session(
-    jump_host: &str,
-    candidate: &SavedSession,
-    current_session_id: &str,
-) -> bool {
-    if candidate.session_type != SessionType::Ssh || candidate.id == current_session_id {
-        return false;
-    }
-
-    let normalized_jump_host = normalize_auth_target(jump_host);
-    if normalized_jump_host.is_empty() {
-        return false;
-    }
-
-    normalized_jump_host == normalize_auth_target(&ssh_prompt_target(candidate))
-        || normalized_jump_host == normalize_auth_target(&ssh_jump_target(candidate))
-}
-
-fn auth_prompt_secret_for_session(session: &SavedSession) -> AppResult<Option<AuthPromptSecret>> {
-    match session.auth_mode {
-        AuthMode::Password | AuthMode::Key => session
-            .credential_ref
-            .as_deref()
-            .map(read_system_secret)
-            .transpose()
-            .map(|secret| {
-                secret.map(|value| AuthPromptSecret::new(ssh_prompt_target(session), value))
-            }),
-        AuthMode::Agent | AuthMode::None => Ok(None),
-    }
-}
-
 fn ssh_prompt_target(session: &SavedSession) -> String {
     let host = session.host.trim();
     let username = session.username.trim();
@@ -1174,19 +1216,6 @@ fn ssh_prompt_target(session: &SavedSession) -> String {
     } else {
         format!("{username}@{host}")
     }
-}
-
-fn ssh_jump_target(session: &SavedSession) -> String {
-    let target = ssh_prompt_target(session);
-    if session.port == 22 {
-        target
-    } else {
-        format!("{target}:{}", session.port)
-    }
-}
-
-fn normalize_auth_target(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
 }
 
 fn target_host(target: &str) -> Option<&str> {
@@ -1234,9 +1263,9 @@ mod tests {
 
     use super::{
         local_options_with_working_directory, read_zmodem_file_bounded,
-        select_auth_secret_for_prompt, should_answer_auth_prompt, terminal_zmodem_read_files,
-        zmodem_safe_file_name, zmodem_upload_total_after_file, AuthPromptSecret,
-        ZMODEM_MAX_SINGLE_FILE_BYTES, ZMODEM_MAX_UPLOAD_BATCH_BYTES,
+        read_zmodem_local_files_sync, save_zmodem_file_sync, select_auth_secret_for_prompt,
+        should_answer_auth_prompt, zmodem_safe_file_name, zmodem_upload_total_after_file,
+        AuthPromptSecret, ZMODEM_MAX_SINGLE_FILE_BYTES, ZMODEM_MAX_UPLOAD_BATCH_BYTES,
     };
     use crate::models::session::{LocalEnvironmentVariable, LocalOptions};
 
@@ -1523,7 +1552,7 @@ mod tests {
             std::env::temp_dir().join(format!("zterm-zmodem-small-{}.bin", uuid::Uuid::new_v4()));
         fs::write(&path, [1_u8, 2, 3]).expect("small fixture should be written");
 
-        let result = terminal_zmodem_read_files(vec![path.to_string_lossy().to_string()]);
+        let result = read_zmodem_local_files_sync(vec![path.to_string_lossy().to_string()]);
         let _ = fs::remove_file(&path);
         let files = result.expect("small file should be read");
 
@@ -1543,7 +1572,7 @@ mod tests {
             .expect("sparse fixture should be sized");
         drop(file);
 
-        let result = terminal_zmodem_read_files(vec![path.to_string_lossy().to_string()]);
+        let result = read_zmodem_local_files_sync(vec![path.to_string_lossy().to_string()]);
         let _ = fs::remove_file(&path);
         let message = result
             .expect_err("oversized sparse file should be rejected")
@@ -1575,5 +1604,45 @@ mod tests {
         assert!(message.contains("单批上传"));
         assert!(message.contains("64 MiB"));
         assert!(message.contains("SFTP"));
+    }
+
+    #[test]
+    fn zmodem_file_name_prefixes_windows_reserved_device_names() {
+        assert_eq!(zmodem_safe_file_name("CON").unwrap(), "_CON");
+        assert_eq!(zmodem_safe_file_name("nul.txt").unwrap(), "_nul.txt");
+        assert_eq!(zmodem_safe_file_name("COM1.log").unwrap(), "_COM1.log");
+        assert_eq!(zmodem_safe_file_name("report.txt").unwrap(), "report.txt");
+    }
+
+    #[test]
+    fn zmodem_save_file_writes_atomically_and_deduplicates_collisions() {
+        let dir =
+            std::env::temp_dir().join(format!("zterm-zmodem-save-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("temp dir should be created");
+
+        let first = save_zmodem_file_sync(
+            dir.to_string_lossy().to_string(),
+            "sample.bin".to_string(),
+            vec![1, 2, 3],
+        )
+        .expect("first save should succeed");
+        let second = save_zmodem_file_sync(
+            dir.to_string_lossy().to_string(),
+            "sample.bin".to_string(),
+            vec![4, 5, 6, 7],
+        )
+        .expect("second save should deduplicate");
+
+        assert_ne!(first.path, second.path);
+        assert_eq!(fs::read(&first.path).unwrap(), vec![1, 2, 3]);
+        assert_eq!(fs::read(&second.path).unwrap(), vec![4, 5, 6, 7]);
+        let leftover_temps = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_temps, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

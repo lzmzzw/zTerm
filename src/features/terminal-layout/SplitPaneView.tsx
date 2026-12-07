@@ -13,6 +13,7 @@ import type { TerminalReplayKind, TerminalReplayOutput, TerminalReplayResult } f
 import { routeSyncTerminalInput, useSyncInputStore, type TerminalInputSource } from "../terminal/syncInputStore";
 import { scheduleAfterPaintDelay } from "../../lib/renderScheduling";
 import { DragOverlay, type DragOverlayHandle } from "../../components/drag/DragOverlay";
+import { ErrorBoundary } from "../../components/ErrorBoundary";
 import { useFlipLayout } from "../../components/drag/useFlipLayout";
 import {
   canSplitPane,
@@ -459,56 +460,59 @@ function LeafPane({
     return beginLiveOutput(activeRuntimeSessionId);
   }, [activeRuntimeSessionId, beginLiveOutput, xtermLive]);
 
+  const runtimeId = runtime?.runtime_session_id ?? null;
+  const runtimeInteractive = Boolean(runtime && isInteractiveTerminalRuntime(runtime.kind));
+
   const handleInput = useCallback(
     (data: string, metadata?: { source: TerminalInputSource; encoding?: "binary" }) => {
-      if (runtime && isInteractiveTerminalRuntime(runtime.kind)) {
+      if (runtimeId && runtimeInteractive) {
         void routeSyncTerminalInput(
-          runtime.runtime_session_id,
+          runtimeId,
           data,
           metadata?.source ?? "user",
           (runtimeSessionId, value) => writeTerminal(runtimeSessionId, value, metadata?.encoding),
         );
       }
     },
-    [runtime, writeTerminal],
+    [runtimeId, runtimeInteractive, writeTerminal],
   );
 
   const handleResize = useCallback(
     (cols: number, rows: number) => {
-      if (runtime && isInteractiveTerminalRuntime(runtime.kind)) {
-        void resizeTerminal(runtime.runtime_session_id, cols, rows);
+      if (runtimeId && runtimeInteractive) {
+        void resizeTerminal(runtimeId, cols, rows);
       }
     },
-    [runtime, resizeTerminal],
+    [resizeTerminal, runtimeId, runtimeInteractive],
   );
 
   const handleCompletionRequest = useCallback(
     (input: string, cursor: number, cwd: string | null) => {
-      if (runtime && isInteractiveTerminalRuntime(runtime.kind)) {
-        return suggestCompletion(runtime.runtime_session_id, input, cursor, cwd);
+      if (runtimeId && runtimeInteractive) {
+        return suggestCompletion(runtimeId, input, cursor, cwd);
       }
       return Promise.resolve([]);
     },
-    [runtime, suggestCompletion],
+    [runtimeId, runtimeInteractive, suggestCompletion],
   );
 
   const handleCwdResolve = useCallback(
     (currentCwd: string | null, target: string | null) => {
-      if (runtime && isInteractiveTerminalRuntime(runtime.kind)) {
-        return resolveCwd(runtime.runtime_session_id, currentCwd, target);
+      if (runtimeId && runtimeInteractive) {
+        return resolveCwd(runtimeId, currentCwd, target);
       }
       return Promise.resolve(null);
     },
-    [resolveCwd, runtime],
+    [resolveCwd, runtimeId, runtimeInteractive],
   );
 
   const handleCwdChange = useCallback(
     (cwd: string) => {
-      if (runtime && isInteractiveTerminalRuntime(runtime.kind)) {
-        recordCwd(runtime.runtime_session_id, cwd);
+      if (runtimeId && runtimeInteractive) {
+        recordCwd(runtimeId, cwd);
       }
     },
-    [recordCwd, runtime],
+    [recordCwd, runtimeId, runtimeInteractive],
   );
 
   const handleClosePane = useCallback(() => {
@@ -838,6 +842,7 @@ function LeafPane({
         />
       ) : null}
       {xtermMounted && visualMode === "normal" && terminalLayoutActive && runtime && isInteractiveTerminalRuntime(runtime.kind) ? (
+        <ErrorBoundary fallbackTitle="终端分栏渲染异常">
         <XtermPane
           autoFocus={active}
           contextMenuEnabled={terminalLayoutActive && isInteractiveTerminalRuntime(runtime.kind)}
@@ -849,7 +854,9 @@ function LeafPane({
           }
           replayKey={xtermReplay.key}
           replayKind={xtermReplay.kind}
+          savedSessionId={runtime.saved_session_id ?? null}
           streamId={runtime.runtime_session_id}
+          syncInputActive={activeSyncChannelMember}
           onCompletionRequest={handleCompletionRequest}
           onCwdChange={handleCwdChange}
           onCwdResolve={handleCwdResolve}
@@ -872,6 +879,7 @@ function LeafPane({
           }
           onResize={handleResize}
         />
+        </ErrorBoundary>
       ) : visualMode === "snapshot" || (visualMode === "normal" && activeRuntimeSessionId && !xtermMounted && hasSnapshotText) ? (
         <TerminalSnapshotPane
           title={activeTerminalTab.title}

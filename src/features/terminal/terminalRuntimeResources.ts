@@ -7,7 +7,7 @@ export interface TerminalRuntimeResources {
   cwdResolution: Promise<void> | null;
   knownCwd: string | null;
   liveOutputSubscriptions: number;
-  liveOutputChunkCapture: number[] | null;
+  liveOutputBatchCapture: Array<{ serial: number; data: string }> | null;
   outputSerial: number;
   outputFlowOpen: Promise<void> | null;
   outputFlowRelease: (() => void) | null;
@@ -30,7 +30,7 @@ export class TerminalRuntimeResourceRegistry {
       cwdResolution: null,
       knownCwd: null,
       liveOutputSubscriptions: 0,
-      liveOutputChunkCapture: null,
+      liveOutputBatchCapture: null,
       outputSerial: 0,
       outputFlowOpen: null,
       outputFlowRelease: null,

@@ -27,7 +27,10 @@ use tokio::{
 use crate::{
     error::{AppError, AppResult},
     models::session::{AuthMode, SavedSession, SessionType},
-    services::{credential_service::CredentialService, ssh_host_key::VerifiedHostKey},
+    services::{
+        credential_service::{read_system_secret, CredentialService},
+        ssh_host_key::VerifiedHostKey,
+    },
     validation::required_text,
 };
 
@@ -54,6 +57,23 @@ pub trait SshCommandSecretResolver: Send + Sync {
 impl SshCommandSecretResolver for CredentialService {
     fn secret_for(&self, credential_ref: &str) -> AppResult<String> {
         self.read_secret(credential_ref)
+    }
+}
+
+/// Resolves route fingerprints from credential references without touching the OS keyring.
+pub(crate) struct FingerprintSecrets;
+
+impl SshCommandSecretResolver for FingerprintSecrets {
+    fn secret_for(&self, _: &str) -> AppResult<String> {
+        Ok(String::new())
+    }
+}
+
+pub(crate) struct SystemSshSecretResolver;
+
+impl SshCommandSecretResolver for SystemSshSecretResolver {
+    fn secret_for(&self, credential_ref: &str) -> AppResult<String> {
+        read_system_secret(credential_ref)
     }
 }
 

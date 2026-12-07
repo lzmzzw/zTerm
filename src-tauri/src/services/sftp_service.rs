@@ -611,10 +611,10 @@ impl SftpService {
         }
         .await;
         drop(sftp);
-        if result.is_err() {
-            self.cache.remove_key_if_entry(&lease.key, &lease.entry);
-        } else {
+        if result.is_ok() {
             lease.entry.touch();
+            self.cache
+                .return_idle_bulk(lease.key, lease.entry, lease.eviction_epoch);
         }
         result
     }
@@ -719,10 +719,10 @@ impl SftpService {
         }
         .await;
         drop(sftp);
-        if result.is_err() {
-            self.cache.remove_key_if_entry(&lease.key, &lease.entry);
-        } else {
+        if result.is_ok() {
             lease.entry.touch();
+            self.cache
+                .return_idle_bulk(lease.key, lease.entry, lease.eviction_epoch);
         }
         result
     }
@@ -916,19 +916,52 @@ impl SftpService {
         let key = lane.cache_key(&execution);
         let metadata = SftpSessionMetadata::from_execution(&execution);
         self.cache.prune_if_due();
-        if let Some(entry) = self.cache.get(&key) {
-            if let Err(error) = entry._connection.verify_host_keys() {
-                self.cache.remove_key_if_entry(&key, &entry);
-                return Err(error);
-            }
-            entry.touch();
-            return Ok(CachedSftpLease { key, entry });
-        }
+        match lane {
+            SftpCacheLane::Browse => {
+                if let Some((entry, eviction_epoch)) = self.cache.get_browse(&key) {
+                    if let Err(error) = entry._connection.verify_host_keys() {
+                        self.cache.remove_key_if_entry(&key, &entry);
+                        return Err(error);
+                    }
+                    entry.touch();
+                    return Ok(CachedSftpLease {
+                        key,
+                        entry,
+                        eviction_epoch,
+                    });
+                }
 
-        let connection = connect_sftp_execution(execution).await?;
-        let entry = Arc::new(CachedSftpSession::new(metadata, connection));
-        self.cache.insert(key.clone(), Arc::clone(&entry));
-        Ok(CachedSftpLease { key, entry })
+                let eviction_epoch = self.cache.eviction_epoch();
+                let connection = connect_sftp_execution(execution).await?;
+                let entry = Arc::new(CachedSftpSession::new(metadata, connection));
+                self.cache.insert_browse(key.clone(), Arc::clone(&entry));
+                Ok(CachedSftpLease {
+                    key,
+                    entry,
+                    eviction_epoch,
+                })
+            }
+            SftpCacheLane::BulkTransfer => {
+                let (idle_entry, eviction_epoch) = self.cache.take_idle_bulk(&key);
+                if let Some(entry) = idle_entry {
+                    entry._connection.verify_host_keys()?;
+                    entry.touch();
+                    return Ok(CachedSftpLease {
+                        key,
+                        entry,
+                        eviction_epoch,
+                    });
+                }
+
+                let connection = connect_sftp_execution(execution).await?;
+                let entry = Arc::new(CachedSftpSession::new(metadata, connection));
+                Ok(CachedSftpLease {
+                    key,
+                    entry,
+                    eviction_epoch,
+                })
+            }
+        }
     }
 
     async fn cached_sftp_session_for_transfer(
@@ -972,7 +1005,7 @@ impl SftpService {
                     return Ok(lease);
                 }
                 Err(error) => {
-                    self.cache.remove_key_if_entry(&lease.key, &lease.entry);
+                    drop(lease);
                     if attempt + 1 < SFTP_TRANSFER_CONNECT_MAX_ATTEMPTS
                         && should_retry_cached_transfer_session_error(&error)
                     {
@@ -1130,30 +1163,75 @@ impl SftpSessionMetadata {
     }
 }
 
+#[derive(Default)]
+struct SftpSessionCacheState {
+    browse: HashMap<SftpCacheKey, Arc<CachedSftpSession>>,
+    idle_bulk: Vec<(SftpCacheKey, Arc<CachedSftpSession>)>,
+    eviction_epoch: u64,
+}
+
 struct SftpSessionCache {
-    entries: Mutex<HashMap<SftpCacheKey, Arc<CachedSftpSession>>>,
+    state: Mutex<SftpSessionCacheState>,
     last_pruned: Mutex<Instant>,
 }
 
 impl SftpSessionCache {
     fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(SftpSessionCacheState::default()),
             last_pruned: Mutex::new(Instant::now()),
         }
     }
 
-    fn get(&self, key: &SftpCacheKey) -> Option<Arc<CachedSftpSession>> {
-        self.entries
+    fn eviction_epoch(&self) -> u64 {
+        self.state
             .lock()
-            .ok()
-            .and_then(|entries| entries.get(key).cloned())
+            .map(|state| state.eviction_epoch)
+            .unwrap_or_default()
     }
 
-    fn insert(&self, key: SftpCacheKey, entry: Arc<CachedSftpSession>) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(key, entry);
-            prune_sftp_entries(&mut entries, Instant::now());
+    fn get_browse(&self, key: &SftpCacheKey) -> Option<(Arc<CachedSftpSession>, u64)> {
+        self.state.lock().ok().and_then(|state| {
+            state
+                .browse
+                .get(key)
+                .cloned()
+                .map(|entry| (entry, state.eviction_epoch))
+        })
+    }
+
+    fn insert_browse(&self, key: SftpCacheKey, entry: Arc<CachedSftpSession>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.browse.insert(key, entry);
+            prune_sftp_entries(&mut state, Instant::now());
+        }
+    }
+
+    fn take_idle_bulk(&self, key: &SftpCacheKey) -> (Option<Arc<CachedSftpSession>>, u64) {
+        let Ok(mut state) = self.state.lock() else {
+            return (None, 0);
+        };
+        let epoch = state.eviction_epoch;
+        let entry = state
+            .idle_bulk
+            .iter()
+            .rposition(|(existing_key, _)| existing_key == key)
+            .map(|index| state.idle_bulk.swap_remove(index).1);
+        (entry, epoch)
+    }
+
+    fn return_idle_bulk(
+        &self,
+        key: SftpCacheKey,
+        entry: Arc<CachedSftpSession>,
+        eviction_epoch: u64,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            if state.eviction_epoch != eviction_epoch {
+                return;
+            }
+            state.idle_bulk.push((key, entry));
+            prune_sftp_entries(&mut state, Instant::now());
         }
     }
 
@@ -1167,25 +1245,33 @@ impl SftpSessionCache {
         *last_pruned = Instant::now();
         drop(last_pruned);
 
-        if let Ok(mut entries) = self.entries.lock() {
-            prune_sftp_entries(&mut entries, Instant::now());
+        if let Ok(mut state) = self.state.lock() {
+            prune_sftp_entries(&mut state, Instant::now());
         }
     }
 
     fn remove_key_if_entry(&self, key: &SftpCacheKey, entry: &Arc<CachedSftpSession>) {
-        if let Ok(mut entries) = self.entries.lock() {
-            if entries
+        if let Ok(mut state) = self.state.lock() {
+            if state
+                .browse
                 .get(key)
                 .is_some_and(|current| Arc::ptr_eq(current, entry))
             {
-                entries.remove(key);
+                state.browse.remove(key);
             }
+            state.idle_bulk.retain(|(existing_key, current)| {
+                existing_key != key || !Arc::ptr_eq(current, entry)
+            });
         }
     }
 
     fn remove_matching(&self, mut predicate: impl FnMut(&SftpSessionMetadata) -> bool) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.retain(|_, entry| !predicate(&entry.metadata));
+        if let Ok(mut state) = self.state.lock() {
+            state.browse.retain(|_, entry| !predicate(&entry.metadata));
+            state
+                .idle_bulk
+                .retain(|(_, entry)| !predicate(&entry.metadata));
+            state.eviction_epoch = state.eviction_epoch.saturating_add(1);
         }
     }
 }
@@ -1193,6 +1279,7 @@ impl SftpSessionCache {
 struct CachedSftpLease {
     entry: Arc<CachedSftpSession>,
     key: SftpCacheKey,
+    eviction_epoch: u64,
 }
 
 struct CachedSftpSession {
@@ -1226,20 +1313,43 @@ impl CachedSftpSession {
     }
 }
 
-fn prune_sftp_entries(entries: &mut HashMap<SftpCacheKey, Arc<CachedSftpSession>>, now: Instant) {
-    entries.retain(|_, entry| now.duration_since(entry.last_used()) <= SFTP_CACHE_IDLE_TTL);
-    if entries.len() <= SFTP_CACHE_MAX_ENTRIES {
-        return;
-    }
+fn prune_sftp_entries(state: &mut SftpSessionCacheState, now: Instant) {
+    state
+        .browse
+        .retain(|_, entry| now.duration_since(entry.last_used()) <= SFTP_CACHE_IDLE_TTL);
+    state
+        .idle_bulk
+        .retain(|(_, entry)| now.duration_since(entry.last_used()) <= SFTP_CACHE_IDLE_TTL);
 
-    let mut ranked = entries
-        .iter()
-        .map(|(key, entry)| (key.clone(), entry.last_used()))
-        .collect::<Vec<_>>();
-    ranked.sort_by_key(|(_, last_used)| *last_used);
-    let remove_count = entries.len() - SFTP_CACHE_MAX_ENTRIES;
-    for (key, _) in ranked.into_iter().take(remove_count) {
-        entries.remove(&key);
+    while state.browse.len() + state.idle_bulk.len() > SFTP_CACHE_MAX_ENTRIES {
+        let oldest_browse = state
+            .browse
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used())
+            .map(|(key, entry)| (key.clone(), entry.last_used()));
+        let oldest_bulk = state
+            .idle_bulk
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, entry))| entry.last_used())
+            .map(|(index, (_, entry))| (index, entry.last_used()));
+
+        match (oldest_browse, oldest_bulk) {
+            (Some((browse_key, browse_time)), Some((bulk_index, bulk_time))) => {
+                if browse_time <= bulk_time {
+                    state.browse.remove(&browse_key);
+                } else {
+                    state.idle_bulk.swap_remove(bulk_index);
+                }
+            }
+            (Some((browse_key, _)), None) => {
+                state.browse.remove(&browse_key);
+            }
+            (None, Some((bulk_index, _))) => {
+                state.idle_bulk.swap_remove(bulk_index);
+            }
+            (None, None) => break,
+        }
     }
 }
 

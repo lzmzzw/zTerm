@@ -1137,7 +1137,7 @@ describe("XtermPane", () => {
     });
 
     expect(onInput).toHaveBeenCalledTimes(2);
-    expect(onInput).toHaveBeenNthCalledWith(1, "\x1b[12;40R");
+    expect(onInput).toHaveBeenNthCalledWith(1, "\x1b[12;40R", { source: "terminal_response" });
     expect(onInput).toHaveBeenNthCalledWith(2, "R");
 
     view.unmount();
@@ -1735,4 +1735,201 @@ it("renders Backspace correction consistently with the emitted echo bytes", asyn
     screen.dispose();
     view.unmount();
   }
+});
+
+it("accepts multi-word history ghost with RightArrow while leaving Tab for remote shell completion", async () => {
+  const onInput = vi.fn();
+  const onCompletionRequest = vi.fn().mockResolvedValue([
+    {
+      provider: "history",
+      replacement_text: "git checkout main",
+      replacement_range: { start: 0, end: 6 },
+      score: 0.9,
+      source_label: "当前会话历史",
+      suffix: "eckout main",
+    },
+  ]);
+  const view = render(
+    <XtermPane data="" onCompletionRequest={onCompletionRequest} onInput={onInput} />,
+  );
+  const terminal = terminalMock.instances.at(-1)!;
+
+  await act(async () => {
+    terminal.dataListener?.("git ch");
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(view.container.querySelector(".zt-command-ghost")?.textContent).toBe("eckout main");
+
+  // Tab passes through to remote shell instead of hijacking with multi-word history.
+  await act(async () => {
+    terminal.dataListener?.("\t");
+    await Promise.resolve();
+  });
+  expect(onInput).toHaveBeenLastCalledWith("\t");
+  expect(view.container.querySelector(".zt-command-ghost")).toBeNull();
+
+  // New line resumes tracking; RightArrow accepts the multi-word history prediction.
+  await act(async () => {
+    terminal.dataListener?.("\r");
+    await Promise.resolve();
+  });
+  await act(async () => {
+    terminal.dataListener?.("git ch");
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(view.container.querySelector(".zt-command-ghost")?.textContent).toBe("eckout main");
+
+  await act(async () => {
+    terminal.dataListener?.("\x1b[C");
+    await Promise.resolve();
+  });
+  expect(onInput).toHaveBeenLastCalledWith("eckout main");
+  expect(view.container.querySelector(".zt-command-ghost")).toBeNull();
+  view.unmount();
+});
+
+it("cycles multiple ghost candidates with Alt+] and Alt+[ without adding a popup", async () => {
+  const onInput = vi.fn();
+  const onCompletionRequest = vi.fn().mockResolvedValue([
+    {
+      provider: "path",
+      replacement_text: "cd /etc/nginx/",
+      replacement_range: { start: 3, end: 9 },
+      score: 0.92,
+      source_label: "远端路径",
+      suffix: "ginx/",
+    },
+    {
+      provider: "path",
+      replacement_text: "cd /etc/netplan/",
+      replacement_range: { start: 3, end: 9 },
+      score: 0.9,
+      source_label: "远端路径",
+      suffix: "etplan/",
+    },
+  ]);
+  const view = render(
+    <XtermPane data="" onCompletionRequest={onCompletionRequest} onInput={onInput} />,
+  );
+  const terminal = terminalMock.instances.at(-1)!;
+
+  await act(async () => {
+    terminal.dataListener?.("cd /etc/n");
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(view.container.querySelector(".zt-command-ghost")?.textContent).toBe("ginx/");
+
+  const altNext = new KeyboardEvent("keydown", { key: "]", altKey: true, cancelable: true });
+  act(() => {
+    expect(terminal.customKeyEventHandler?.(altNext)).toBe(false);
+  });
+  expect(view.container.querySelector(".zt-command-ghost")?.textContent).toBe("etplan/");
+
+  const altPrev = new KeyboardEvent("keydown", { key: "[", altKey: true, cancelable: true });
+  act(() => {
+    expect(terminal.customKeyEventHandler?.(altPrev)).toBe(false);
+  });
+  expect(view.container.querySelector(".zt-command-ghost")?.textContent).toBe("ginx/");
+
+  view.unmount();
+});
+
+it("disables completion and never swallows Escape or Tab in alternate-screen TUIs", async () => {
+  const onInput = vi.fn();
+  const onCompletionRequest = vi.fn().mockResolvedValue([
+    {
+      provider: "system",
+      replacement_text: "echo",
+      replacement_range: { start: 0, end: 2 },
+      score: 0.9,
+      source_label: "系统命令",
+      suffix: "ho",
+    },
+  ]);
+  const view = render(
+    <XtermPane data="" onCompletionRequest={onCompletionRequest} onInput={onInput} />,
+  );
+  const terminal = terminalMock.instances.at(-1)!;
+  (terminal.buffer.active as { type: string }).type = "alternate";
+
+  await act(async () => {
+    terminal.dataListener?.("ec");
+    await Promise.resolve();
+  });
+  expect(onCompletionRequest).not.toHaveBeenCalled();
+  expect(view.container.querySelector(".zt-command-ghost")).toBeNull();
+
+  await act(async () => {
+    terminal.dataListener?.("\x1b");
+    terminal.dataListener?.("\t");
+    await Promise.resolve();
+  });
+  expect(onInput).toHaveBeenCalledWith("\x1b");
+  expect(onInput).toHaveBeenCalledWith("\t");
+  view.unmount();
+});
+
+it("keeps in-flight cd resolution alive while typing the next command and blocks backspace rewrites in sync mode", async () => {
+  let finishResolution: ((cwd: string | null) => void) | null = null;
+  const onCwdResolve = vi.fn(
+    () =>
+      new Promise<string | null>((resolve) => {
+        finishResolution = resolve;
+      }),
+  );
+  const onInput = vi.fn();
+  const onCompletionRequest = vi.fn().mockResolvedValue([
+    {
+      provider: "path",
+      replacement_text: "ls 'My Files'",
+      replacement_range: { start: 3, end: 5 },
+      score: 0.9,
+      source_label: "远端路径",
+      suffix: " Files",
+    },
+  ]);
+  const view = render(
+    <XtermPane
+      data=""
+      initialCwd="/srv"
+      syncInputActive
+      onCwdResolve={onCwdResolve}
+      onCompletionRequest={onCompletionRequest}
+      onInput={onInput}
+    />,
+  );
+  const terminal = terminalMock.instances.at(-1)!;
+
+  await act(async () => {
+    terminal.dataListener?.("cd logs\r");
+    terminal.dataListener?.("ls My");
+    finishResolution?.("/srv/logs");
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  // Typing next command must not discard the resolved cwd from cd logs.
+  await act(async () => {
+    terminal.dataListener?.(" ");
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(onCompletionRequest).toHaveBeenLastCalledWith("ls My ", 6, "/srv/logs");
+
+  // In sync mode, non-prefix backspace rewrite (\x7f) is blocked and Tab passes through safely.
+  onInput.mockClear();
+  await act(async () => {
+    terminal.dataListener?.("\b");
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  await act(async () => {
+    terminal.dataListener?.("\t");
+    await Promise.resolve();
+  });
+  expect(onInput).not.toHaveBeenCalledWith(expect.stringContaining("\x7f"));
+  expect(onInput).toHaveBeenLastCalledWith("\t");
+  view.unmount();
 });

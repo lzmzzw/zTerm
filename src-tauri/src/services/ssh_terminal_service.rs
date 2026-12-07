@@ -1,10 +1,11 @@
 // Author: Liz
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc as std_mpsc, Arc, Mutex,
+        mpsc as std_mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::Duration,
@@ -17,15 +18,14 @@ use russh::{
     },
     ChannelMsg, Pty,
 };
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, Notify};
 
 use crate::{
     error::{AppError, AppResult},
     models::session::{AuthMode, SavedSession, SessionType, SshTunnel, SshTunnelKind},
     services::{
-        credential_service::read_system_secret,
         local_pty_service::PtySpawn,
-        ssh_command_service::SshCommandSecretResolver,
+        ssh_command_service::{SshCommandSecretResolver, SystemSshSecretResolver},
         ssh_container_service::{build_container_exec_command, enabled_container_options},
         ssh_native_tunnels::{ForwardedTcpip, NativeTunnels},
     },
@@ -36,6 +36,7 @@ const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_MAX: usize = 3;
 const NATIVE_SSH_OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
 const NATIVE_SSH_OUTPUT_QUEUE_CAPACITY: usize = 128;
+const NATIVE_SSH_INPUT_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct SshTerminalSpawn {
     pub runtime: SshTerminalRuntime,
@@ -56,23 +57,128 @@ pub struct NativeSshRuntime {
 
 #[derive(Clone)]
 pub struct NativeSshControl {
-    sender: tokio_mpsc::UnboundedSender<NativeSshCommand>,
+    sender: tokio_mpsc::UnboundedSender<NativeSshControlCommand>,
+    input_queue: Arc<NativeSshInputQueue>,
 }
 
 impl NativeSshControl {
     pub fn close(&self) {
-        let _ = self.sender.send(NativeSshCommand::Close);
+        self.input_queue.close();
+        let _ = self.sender.send(NativeSshControlCommand::Close);
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.sender.send(NativeSshCommand::Resize { cols, rows });
+        let _ = self
+            .sender
+            .send(NativeSshControlCommand::Resize { cols, rows });
     }
+}
+
+enum NativeSshControlCommand {
+    Resize { cols: u16, rows: u16 },
+    Close,
 }
 
 enum NativeSshCommand {
     Input(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     Close,
+}
+
+impl From<NativeSshControlCommand> for NativeSshCommand {
+    fn from(command: NativeSshControlCommand) -> Self {
+        match command {
+            NativeSshControlCommand::Resize { cols, rows } => Self::Resize { cols, rows },
+            NativeSshControlCommand::Close => Self::Close,
+        }
+    }
+}
+
+#[derive(Default)]
+struct NativeSshInputState {
+    chunks: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
+    closed: bool,
+}
+
+struct NativeSshInputQueue {
+    state: Mutex<NativeSshInputState>,
+    space_available: Condvar,
+    data_available: Notify,
+    max_bytes: usize,
+}
+
+impl NativeSshInputQueue {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(NativeSshInputState::default()),
+            space_available: Condvar::new(),
+            data_available: Notify::new(),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    fn push(&self, data: Vec<u8>) -> std::io::Result<()> {
+        let len = data.len();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if state.closed {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "SSH channel closed",
+                ));
+            }
+            if state.chunks.is_empty() || state.queued_bytes.saturating_add(len) <= self.max_bytes {
+                state.queued_bytes = state.queued_bytes.saturating_add(len);
+                state.chunks.push_back(data);
+                drop(state);
+                self.data_available.notify_one();
+                return Ok(());
+            }
+            state = self
+                .space_available
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    async fn recv(&self) -> Option<Vec<u8>> {
+        loop {
+            let notified = self.data_available.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(chunk) = state.chunks.pop_front() {
+                    state.queued_bytes = state.queued_bytes.saturating_sub(chunk.len());
+                    drop(state);
+                    self.space_available.notify_all();
+                    return Some(chunk);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        drop(state);
+        self.space_available.notify_all();
+        self.data_available.notify_waiters();
+    }
 }
 
 pub fn spawn_ssh_terminal(
@@ -181,7 +287,9 @@ fn spawn_native_ssh_runtime(
             })
             .collect::<AppResult<_>>()?;
     }
-    let (command_sender, command_receiver) = tokio_mpsc::unbounded_channel();
+    let (control_sender, control_receiver) = tokio_mpsc::unbounded_channel();
+    let input_queue = Arc::new(NativeSshInputQueue::new(NATIVE_SSH_INPUT_QUEUE_MAX_BYTES));
+    let worker_input_queue = Arc::clone(&input_queue);
     let (output_sender, output_receiver) = tokio_mpsc::channel(NATIVE_SSH_OUTPUT_QUEUE_CAPACITY);
     let (output_receiver, _output_bridge) = spawn_native_ssh_output_bridge(output_receiver);
     let exit_status = Arc::new(Mutex::new(None));
@@ -199,11 +307,13 @@ fn spawn_native_ssh_runtime(
                     startup,
                     cols,
                     rows,
-                    command_receiver,
+                    control_receiver,
+                    Arc::clone(&worker_input_queue),
                     output_sender,
                     worker_status.clone(),
                 ))
             });
+        worker_input_queue.close();
         if let Err(error) = result {
             if let Ok(mut status) = worker_status.lock() {
                 *status = Some(-1);
@@ -218,10 +328,11 @@ fn spawn_native_ssh_runtime(
         runtime: SshTerminalRuntime::Native(NativeSshRuntime {
             reader: Box::new(NativeSshReader::new(output_receiver)),
             writer: Box::new(NativeSshWriter {
-                sender: command_sender.clone(),
+                queue: Arc::clone(&input_queue),
             }),
             control: NativeSshControl {
-                sender: command_sender,
+                sender: control_sender,
+                input_queue,
             },
             exit_status,
         }),
@@ -335,12 +446,14 @@ pub fn build_ssh_container_arguments(
     Ok(args)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_native_ssh_terminal(
     target: NativeSshTarget,
     startup: NativeSshStartup,
     cols: u16,
     rows: u16,
-    mut command_receiver: tokio_mpsc::UnboundedReceiver<NativeSshCommand>,
+    mut control_receiver: tokio_mpsc::UnboundedReceiver<NativeSshControlCommand>,
+    input_queue: Arc<NativeSshInputQueue>,
     output_sender: tokio_mpsc::Sender<Vec<u8>>,
     exit_status: Arc<Mutex<Option<i32>>>,
 ) -> AppResult<()> {
@@ -417,7 +530,7 @@ async fn run_native_ssh_terminal(
     let mut queued_commands = Vec::new();
     let (handle, mut tunnels, jumps, channel) = tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(120), setup) => result.map_err(|_| AppError::ssh("SSH 建立终端超时"))??,
-        _ = wait_for_native_close(&mut command_receiver, &mut queued_commands, &auth_pending, &auth_sender) => return Ok(()),
+        _ = wait_for_native_close(&mut control_receiver, &input_queue, &mut queued_commands, &auth_pending, &auth_sender) => return Ok(()),
     };
     let (mut reader, writer) = channel.split();
     for command in queued_commands {
@@ -435,7 +548,8 @@ async fn run_native_ssh_terminal(
             }
             match wait_for_native_ssh_output_slot_or_command(
                 output_sender.clone(),
-                &mut command_receiver,
+                &mut control_receiver,
+                &input_queue,
             )
             .await
             {
@@ -459,7 +573,14 @@ async fn run_native_ssh_terminal(
         }
 
         tokio::select! {
-            command = command_receiver.recv() => {
+            biased;
+            control = control_receiver.recv() => {
+                if !apply_native_ssh_command(control.map(NativeSshCommand::from), &writer).await? {
+                    break;
+                }
+            }
+            input = input_queue.recv() => {
+                let command = input.map(NativeSshCommand::Input);
                 if !apply_native_ssh_command(command, &writer).await? {
                     break;
                 }
@@ -553,22 +674,32 @@ async fn apply_native_ssh_command(
 }
 
 async fn wait_for_native_close(
-    receiver: &mut tokio_mpsc::UnboundedReceiver<NativeSshCommand>,
+    control_receiver: &mut tokio_mpsc::UnboundedReceiver<NativeSshControlCommand>,
+    input_queue: &NativeSshInputQueue,
     queued: &mut Vec<NativeSshCommand>,
     auth_pending: &AtomicBool,
     auth_sender: &tokio_mpsc::UnboundedSender<Vec<u8>>,
 ) {
-    while let Some(command) = receiver.recv().await {
-        if matches!(command, NativeSshCommand::Close) {
-            return;
-        }
-        if auth_pending.load(Ordering::SeqCst) {
-            if let NativeSshCommand::Input(data) = command {
-                let _ = auth_sender.send(data);
-                continue;
+    loop {
+        tokio::select! {
+            biased;
+            control = control_receiver.recv() => match control {
+                Some(NativeSshControlCommand::Close) | None => return,
+                Some(NativeSshControlCommand::Resize { cols, rows }) => {
+                    queued.push(NativeSshCommand::Resize { cols, rows });
+                }
+            },
+            input = input_queue.recv() => match input {
+                Some(data) => {
+                    if auth_pending.load(Ordering::SeqCst) {
+                        let _ = auth_sender.send(data);
+                        continue;
+                    }
+                    queued.push(NativeSshCommand::Input(data));
+                }
+                None => return,
             }
         }
-        queued.push(command);
     }
 }
 
@@ -580,11 +711,17 @@ enum NativeSshOutputWait {
 
 async fn wait_for_native_ssh_output_slot_or_command(
     output_sender: tokio_mpsc::Sender<Vec<u8>>,
-    command_receiver: &mut tokio_mpsc::UnboundedReceiver<NativeSshCommand>,
+    control_receiver: &mut tokio_mpsc::UnboundedReceiver<NativeSshControlCommand>,
+    input_queue: &NativeSshInputQueue,
 ) -> NativeSshOutputWait {
     tokio::select! {
         biased;
-        command = command_receiver.recv() => NativeSshOutputWait::Command(command),
+        control = control_receiver.recv() => {
+            NativeSshOutputWait::Command(control.map(NativeSshCommand::from))
+        }
+        input = input_queue.recv() => {
+            NativeSshOutputWait::Command(input.map(NativeSshCommand::Input))
+        }
         permit = output_sender.reserve_owned() => match permit {
             Ok(permit) => NativeSshOutputWait::Ready(permit),
             Err(_) => NativeSshOutputWait::OutputClosed,
@@ -739,14 +876,6 @@ impl NativeSshTarget {
                 .unwrap_or_default(),
             resolved_jumps: Vec::new(),
         })
-    }
-}
-
-struct SystemSshSecretResolver;
-
-impl SshCommandSecretResolver for SystemSshSecretResolver {
-    fn secret_for(&self, credential_ref: &str) -> AppResult<String> {
-        read_system_secret(credential_ref)
     }
 }
 
@@ -1354,16 +1483,12 @@ impl Read for NativeSshReader {
 }
 
 struct NativeSshWriter {
-    sender: tokio_mpsc::UnboundedSender<NativeSshCommand>,
+    queue: Arc<NativeSshInputQueue>,
 }
 
 impl Write for NativeSshWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.sender
-            .send(NativeSshCommand::Input(buffer.to_vec()))
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "SSH channel closed")
-            })?;
+        self.queue.push(buffer.to_vec())?;
         Ok(buffer.len())
     }
 
@@ -1474,14 +1599,17 @@ mod integration_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Read, sync::mpsc};
-
-    use std::time::Duration;
+    use std::{
+        io::Read,
+        sync::{mpsc, Arc},
+        time::Duration,
+    };
 
     use super::{
         build_ssh_arguments, effective_keepalive_interval, spawn_native_ssh_output_bridge,
-        wait_for_native_ssh_output_slot_or_command, NativeSshCommand, NativeSshOutputWait,
-        NativeSshPendingOutput, NativeSshReader, NATIVE_SSH_OUTPUT_CHUNK_BYTES,
+        wait_for_native_ssh_output_slot_or_command, NativeSshCommand, NativeSshControlCommand,
+        NativeSshInputQueue, NativeSshOutputWait, NativeSshPendingOutput, NativeSshReader,
+        NATIVE_SSH_INPUT_QUEUE_MAX_BYTES, NATIVE_SSH_OUTPUT_CHUNK_BYTES,
         NATIVE_SSH_OUTPUT_QUEUE_CAPACITY,
     };
     use crate::models::session::{AuthMode, SavedSession, SessionType, SshOptions};
@@ -1550,32 +1678,70 @@ mod tests {
         }
         assert!(output_sender.try_send(vec![1_u8]).is_err());
 
-        let (command_sender, mut command_receiver) = tokio::sync::mpsc::unbounded_channel();
-        command_sender
-            .send(NativeSshCommand::Resize {
+        let (control_sender, mut control_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let input_queue = Arc::new(NativeSshInputQueue::new(NATIVE_SSH_INPUT_QUEUE_MAX_BYTES));
+        input_queue
+            .push(vec![0x42; 1024])
+            .expect("queued input must not block priority control commands");
+        control_sender
+            .send(NativeSshControlCommand::Resize {
                 cols: 120,
                 rows: 40,
             })
             .expect("resize command should queue independently of output pressure");
         match wait_for_native_ssh_output_slot_or_command(
             output_sender.clone(),
-            &mut command_receiver,
+            &mut control_receiver,
+            &input_queue,
         )
         .await
         {
             NativeSshOutputWait::Command(Some(NativeSshCommand::Resize { cols, rows })) => {
                 assert_eq!((cols, rows), (120, 40));
             }
-            _ => panic!("resize must win while the output queue is full"),
+            _ => panic!("resize must win while the output queue and input queue are populated"),
         }
 
-        command_sender
-            .send(NativeSshCommand::Close)
+        control_sender
+            .send(NativeSshControlCommand::Close)
             .expect("close command should queue independently of output pressure");
         assert!(matches!(
-            wait_for_native_ssh_output_slot_or_command(output_sender, &mut command_receiver).await,
+            wait_for_native_ssh_output_slot_or_command(
+                output_sender,
+                &mut control_receiver,
+                &input_queue
+            )
+            .await,
             NativeSshOutputWait::Command(Some(NativeSshCommand::Close))
         ));
+    }
+
+    #[tokio::test]
+    async fn native_ssh_input_queue_preserves_fifo_order_and_unblocks_writer_on_close() {
+        let queue = Arc::new(NativeSshInputQueue::new(8));
+        queue.push(vec![1, 2, 3, 4]).expect("first chunk fits");
+        queue.push(vec![5, 6, 7, 8]).expect("second chunk fits");
+
+        let blocked_queue = Arc::clone(&queue);
+        let writer = std::thread::spawn(move || blocked_queue.push(vec![9, 10]));
+
+        assert_eq!(queue.recv().await, Some(vec![1, 2, 3, 4]));
+        assert_eq!(queue.recv().await, Some(vec![5, 6, 7, 8]));
+        writer
+            .join()
+            .expect("writer thread should resume after space opens")
+            .expect("third chunk should succeed once space frees");
+        assert_eq!(queue.recv().await, Some(vec![9, 10]));
+
+        queue.push(vec![1; 8]).expect("fill queue to capacity");
+        let close_queue = Arc::clone(&queue);
+        let blocked_writer = std::thread::spawn(move || close_queue.push(vec![2; 4]));
+        std::thread::sleep(Duration::from_millis(20));
+        queue.close();
+        let write_result = blocked_writer
+            .join()
+            .expect("blocked writer thread should exit on close");
+        assert!(write_result.is_err());
     }
 
     #[test]

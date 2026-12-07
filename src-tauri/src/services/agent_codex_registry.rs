@@ -53,26 +53,44 @@ pub fn connection_key(saved_session_id: Option<&str>, runtime_session_id: &str) 
     }
 }
 
+fn prune_empty_slots(slots: &mut HashMap<String, SessionSlot>) {
+    slots.retain(|_, slot| {
+        if Arc::strong_count(slot) > 1 {
+            return true;
+        }
+        match slot.try_lock() {
+            Ok(guard) => guard.is_some(),
+            Err(_) => true,
+        }
+    });
+}
+
 impl AgentCodexRegistry {
     pub async fn clear(&self, key: &str, agent_session_id: &str) -> AppResult<()> {
-        let mut slot = self.lock(key).await?;
-        if slot
-            .as_ref()
-            .is_some_and(|session| session.agent_session_id == agent_session_id)
         {
-            *slot = None;
+            let mut slot = self.lock(key).await?;
+            if slot
+                .as_ref()
+                .is_some_and(|session| session.agent_session_id == agent_session_id)
+            {
+                *slot = None;
+            }
+        }
+        if let Ok(mut slots) = self.slots.lock() {
+            prune_empty_slots(&mut slots);
         }
         Ok(())
     }
 
     pub async fn lock(&self, key: &str) -> AppResult<OwnedMutexGuard<Option<AgentCodexSession>>> {
-        let slot = self
-            .slots
-            .lock()
-            .map_err(|_| AppError::ai("Agent 会话锁已损坏"))?
-            .entry(key.to_string())
-            .or_default()
-            .clone();
+        let slot = {
+            let mut slots = self
+                .slots
+                .lock()
+                .map_err(|_| AppError::ai("Agent 会话锁已损坏"))?;
+            prune_empty_slots(&mut slots);
+            slots.entry(key.to_string()).or_default().clone()
+        };
         Ok(slot.lock_owned().await)
     }
 
@@ -80,14 +98,29 @@ impl AgentCodexRegistry {
         &self,
         agent_session_id: &str,
     ) -> AppResult<Option<OwnedMutexGuard<Option<AgentCodexSession>>>> {
-        let slots = self
-            .slots
-            .lock()
-            .map_err(|_| AppError::ai("Agent 会话锁已损坏"))?
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
+        let slots = {
+            let mut slots = self
+                .slots
+                .lock()
+                .map_err(|_| AppError::ai("Agent 会话锁已损坏"))?;
+            prune_empty_slots(&mut slots);
+            slots.values().cloned().collect::<Vec<_>>()
+        };
+        let mut contended = Vec::new();
         for slot in slots {
+            match slot.clone().try_lock_owned() {
+                Ok(guard) => {
+                    if guard
+                        .as_ref()
+                        .is_some_and(|session| session.agent_session_id == agent_session_id)
+                    {
+                        return Ok(Some(guard));
+                    }
+                }
+                Err(_) => contended.push(slot),
+            }
+        }
+        for slot in contended {
             let guard = slot.lock_owned().await;
             if guard
                 .as_ref()
@@ -201,5 +234,34 @@ mod tests {
         drop(other);
         drop(first);
         assert!(pending.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn find_does_not_wait_on_unrelated_locked_connection_and_clear_prunes_slots() {
+        let registry = Arc::new(AgentCodexRegistry::default());
+        {
+            let mut slot_a = registry.lock("connection:ssh-a").await.unwrap();
+            *slot_a = Some(session());
+        }
+        // Hold an unrelated connection lock (e.g. slow probe in progress).
+        let _unrelated_lock = registry.lock("connection:ssh-slow").await.unwrap();
+
+        let found = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            registry.find("agent-a"),
+        )
+        .await
+        .expect("finding unlocked session must not block on unrelated locked slot")
+        .unwrap();
+        assert!(found.is_some());
+        drop(found);
+
+        registry.clear("connection:ssh-a", "agent-a").await.unwrap();
+        drop(_unrelated_lock);
+        registry.clear("connection:ssh-slow", "none").await.unwrap();
+        assert!(
+            registry.slots.lock().unwrap().is_empty(),
+            "cleared idle slots should be pruned to prevent leaks"
+        );
     }
 }

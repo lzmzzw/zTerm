@@ -1238,7 +1238,7 @@
   top: 0;
   max-width: calc(100% - 4px);
   overflow: hidden;
-  color: rgba(248, 248, 242, 0.34);
+  color: var(--zt-terminal-ghost);
   font-family: ui-monospace, "SFMono-Regular", "Cascadia Mono", "Microsoft YaHei Mono", Consolas, "Liberation Mono", monospace;
   font-size: var(--zt-terminal-font-size);
   line-height: 1.35;

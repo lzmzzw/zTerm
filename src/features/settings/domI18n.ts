@@ -491,6 +491,9 @@ export function useDomI18n(language: AppLanguage | null | undefined) {
     if (typeof document === "undefined") return;
     currentLanguage = language ?? "zhCN";
     applyDomLanguage(currentLanguage);
+    if (currentLanguage === "zhCN") {
+      return;
+    }
     const observer = new MutationObserver((mutations) => {
       if (applying) return;
       for (const mutation of mutations) {

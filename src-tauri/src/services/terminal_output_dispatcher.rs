@@ -190,18 +190,29 @@ impl TerminalOutputBatcher {
         raw_bytes: Vec<u8>,
         flow: TerminalOutputReservation,
     ) -> Vec<TerminalDataEvent> {
+        let mut flushed = Vec::new();
+        if self
+            .pending
+            .get(&runtime_session_id)
+            .is_some_and(|existing| {
+                existing.generation != 0 && existing.generation != flow.generation
+            })
+        {
+            if let Some(event) = self.flush_runtime(&runtime_session_id) {
+                flushed.push(event);
+            }
+        }
         let pending = self.pending.entry(runtime_session_id.clone()).or_default();
         pending.data.push_str(&data);
         pending.raw_bytes.extend(raw_bytes);
         pending.generation = flow.generation;
         pending.sequence = flow.sequence;
         if pending.raw_bytes.len() >= FLUSH_DATA_THRESHOLD_BYTES {
-            self.flush_runtime(&runtime_session_id)
-                .into_iter()
-                .collect()
-        } else {
-            Vec::new()
+            if let Some(event) = self.flush_runtime(&runtime_session_id) {
+                flushed.push(event);
+            }
         }
+        flushed
     }
 
     fn flush_runtime(&mut self, runtime_session_id: &str) -> Option<TerminalDataEvent> {
@@ -378,5 +389,40 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].runtime_session_id, "runtime-2");
         assert_eq!(remaining[0].data, "two");
+    }
+
+    #[test]
+    fn terminal_output_batcher_flushes_previous_generation_before_merging_new_generation() {
+        let mut batcher = TerminalOutputBatcher::default();
+        assert!(batcher
+            .push(
+                "runtime-1".to_string(),
+                "old".to_string(),
+                b"old".to_vec(),
+                TerminalOutputReservation {
+                    generation: 1,
+                    sequence: 1,
+                },
+            )
+            .is_empty());
+
+        let flushed = batcher.push(
+            "runtime-1".to_string(),
+            "new".to_string(),
+            b"new".to_vec(),
+            TerminalOutputReservation {
+                generation: 2,
+                sequence: 1,
+            },
+        );
+        assert_eq!(flushed.len(), 1);
+        assert_eq!((flushed[0].generation, flushed[0].sequence), (1, 1));
+        assert_eq!(flushed[0].data, "old");
+
+        let next = batcher
+            .flush_runtime("runtime-1")
+            .expect("new generation should flush separately");
+        assert_eq!((next.generation, next.sequence), (2, 1));
+        assert_eq!(next.data, "new");
     }
 }

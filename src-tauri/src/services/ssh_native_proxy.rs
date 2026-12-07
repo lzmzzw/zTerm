@@ -194,8 +194,10 @@ fn jump_arguments(host: &str, port: u16, jumps: &[&str]) -> AppResult<Vec<String
             .ok_or_else(|| AppError::validation("SSH 跳板 IPv6 格式无效"))?;
         (hostname, suffix.strip_prefix(':'))
     } else if address.matches(':').count() == 1 {
-        let (hostname, port) = address.rsplit_once(':').unwrap();
-        (hostname, Some(port))
+        match address.rsplit_once(':') {
+            Some((hostname, port)) => (hostname, Some(port)),
+            None => (address, None),
+        }
     } else {
         (address, None)
     };

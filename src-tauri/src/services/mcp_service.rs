@@ -581,12 +581,12 @@ pub async fn handle_http_request(
         return Ok(accepted_response());
     }
     let wait_for_approval = !request_prefers_async(&request.headers);
-    let response = handle_json_rpc(storage.as_ref(), &tools, body, wait_for_approval).await?;
+    let response = handle_json_rpc(storage, &tools, body, wait_for_approval).await?;
     Ok(json_response(200, response))
 }
 
 async fn handle_json_rpc(
-    store: &SqliteStore,
+    store: Arc<SqliteStore>,
     tools: &AiToolService,
     body: Value,
     wait_for_approval: bool,
@@ -881,7 +881,7 @@ fn file_transfer_schema(remote_path_description: &str) -> Value {
 }
 
 async fn mcp_tool_call_result(
-    store: &SqliteStore,
+    store: Arc<SqliteStore>,
     tools: &AiToolService,
     name: &str,
     arguments: Value,
@@ -900,7 +900,7 @@ async fn mcp_tool_call_result(
             Duration::ZERO
         };
         return match tools
-            .wait_for_mcp_completion(store, invocation_id, timeout)
+            .wait_for_mcp_completion(store.as_ref(), invocation_id, timeout)
             .await?
         {
             Some(outcome) => mcp_completed_outcome(outcome),
@@ -912,23 +912,31 @@ async fn mcp_tool_call_result(
             )),
         };
     }
-    let approval_mode = mcp_tool_approval_mode(store, tools, &arguments)?;
-    let outcome = tools.execute_if_allowed(
-        store,
-        AiToolPrepareRequest {
-            tool_id: name.to_string(),
-            arguments,
-            reason: Some("MCP tools/call".to_string()),
-            requested_by: Some("mcp".to_string()),
-            run_id: None,
-            step_id: None,
-        },
-        approval_mode,
-    )?;
+    let blocking_store = Arc::clone(&store);
+    let blocking_tools = tools.clone();
+    let tool_name = name.to_string();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let approval_mode =
+            mcp_tool_approval_mode(blocking_store.as_ref(), &blocking_tools, &arguments)?;
+        blocking_tools.execute_if_allowed(
+            blocking_store.as_ref(),
+            AiToolPrepareRequest {
+                tool_id: tool_name,
+                arguments,
+                reason: Some("MCP tools/call".to_string()),
+                requested_by: Some("mcp".to_string()),
+                run_id: None,
+                step_id: None,
+            },
+            approval_mode,
+        )
+    })
+    .await
+    .map_err(|error| AppError::ai(format!("MCP 工具执行任务异常: {error}")))??;
     if let Some(pending) = outcome.pending_invocation {
         if wait_for_approval {
             if let Some(outcome) = tools
-                .wait_for_mcp_completion(store, &pending.id, MCP_APPROVAL_WAIT_TIMEOUT)
+                .wait_for_mcp_completion(store.as_ref(), &pending.id, MCP_APPROVAL_WAIT_TIMEOUT)
                 .await?
             {
                 return mcp_completed_outcome(outcome);
@@ -1169,12 +1177,12 @@ async fn handle_agent_http_request(
     }
     let wait_for_approval = !request_prefers_async(&request.headers);
     let response =
-        handle_agent_json_rpc(storage.as_ref(), &tools, &binding, body, wait_for_approval).await?;
+        handle_agent_json_rpc(storage, &tools, &binding, body, wait_for_approval).await?;
     Ok(json_response(200, response))
 }
 
 async fn handle_agent_json_rpc(
-    store: &SqliteStore,
+    store: Arc<SqliteStore>,
     tools: &AiToolService,
     binding: &AgentMcpBinding,
     body: Value,
@@ -1321,7 +1329,7 @@ async fn handle_agent_json_rpc(
                             "terminal.open requires saved_session_id",
                         ));
                     };
-                    let session = match get_session(store, saved_session_id) {
+                    let session = match get_session(store.as_ref(), saved_session_id) {
                         Ok(session) => session,
                         Err(error) => return Ok(mcp_json_rpc_error(id, -32602, error)),
                     };

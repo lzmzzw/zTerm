@@ -69,6 +69,8 @@ fn configure_connection(connection: &Connection) -> AppResult<()> {
         "
         pragma foreign_keys = on;
         pragma busy_timeout = 5000;
+        pragma journal_mode = wal;
+        pragma synchronous = normal;
         ",
     )?;
     Ok(())

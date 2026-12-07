@@ -76,12 +76,18 @@ interface TerminalHistoryChangedEvent {
   runtime_session_id: string;
 }
 
+interface TerminalCompletionReadyEvent {
+  saved_session_id: string;
+  kind: "commands" | "paths";
+}
+
 const MAX_TERMINAL_OUTPUT_CHARS = 50_000;
 const MAX_TERMINAL_VISUAL_TAIL_CHARS = 8_000;
 const PATH_COMMAND_CONTEXT =
-  /^(?:cat|cd|cmp|cp|diff|du|file|head|less|ln|ls|mkdir|more|mv|nano|readlink|realpath|rm|rmdir|stat|tail|tar|touch|unzip|vi|vim|wc|zip)(?:\s|$)/i;
+  /^(?:awk|bash|bat|cat|cd|chmod|chown|cmp|code|cp|diff|du|fd|file|find|grep|head|jq|less|ln|ls|mkdir|more|mv|nano|node|python|python3|readlink|realpath|rg|rm|rmdir|rsync|scp|sed|sftp|sh|source|sqlite3|stat|tail|tar|touch|tree|unzip|vi|vim|wc|yq|zip|zsh|\.)(?:\s|$)/i;
 const PATH_COMMAND_LOOKUP =
-  /^(?:cat|cd|cmp|cp|diff|du|file|head|less|ln|ls|mkdir|more|mv|nano|readlink|realpath|rm|rmdir|stat|tail|tar|touch|unzip|vi|vim|wc|zip)\s+/i;
+  /^(?:awk|bash|bat|cat|cd|chmod|chown|cmp|code|cp|diff|du|fd|file|find|grep|head|jq|less|ln|ls|mkdir|more|mv|nano|node|python|python3|readlink|realpath|rg|rm|rmdir|rsync|scp|sed|sftp|sh|source|sqlite3|stat|tail|tar|touch|tree|unzip|vi|vim|wc|yq|zip|zsh|\.)\s+/i;
+const PATH_SHAPED_TOKEN = /(?:^|\s)(?:~\/|~|\.\.?\/|\/|[^\s]*\/)[^\s]*$/;
 const DOCKER_COMPOSE_CONTEXT = /^(?:docker\s+compose|docker-compose)(?:\s|$)/i;
 const DOCKER_COMPOSE_PATH_CONTEXT =
   /(?:^|\s)(?:-f|--file|--env-file|--project-directory)(?:=[^\s]*|\s+[^\s]*)?$/i;
@@ -136,6 +142,32 @@ let terminalEventBinding: Promise<UnlistenFn> | null = null;
 let terminalEventSubscribers = 0;
 const terminalRuntimeResources = new TerminalRuntimeResourceRegistry();
 const cwdUpdateGenerations = new WeakMap<TerminalRuntimeResources, number>();
+const completionReadyListeners = new Map<string, Set<() => void>>();
+
+export function subscribeCompletionReady(savedSessionId: string, listener: () => void) {
+  let listeners = completionReadyListeners.get(savedSessionId);
+  if (!listeners) {
+    listeners = new Set();
+    completionReadyListeners.set(savedSessionId, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    const active = completionReadyListeners.get(savedSessionId);
+    if (!active) return;
+    active.delete(listener);
+    if (active.size === 0) {
+      completionReadyListeners.delete(savedSessionId);
+    }
+  };
+}
+
+function notifyCompletionReady(savedSessionId: string) {
+  const listeners = completionReadyListeners.get(savedSessionId);
+  if (!listeners) return;
+  for (const listener of listeners) {
+    listener();
+  }
+}
 
 function nextCwdUpdateGeneration(resources: TerminalRuntimeResources) {
   const generation = (cwdUpdateGenerations.get(resources) ?? 0) + 1;
@@ -188,7 +220,10 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
             },
           }));
         }),
-      ]).then(async ([unlistenData, unlistenExit, unlistenHistory]) => {
+        listenTauri<TerminalCompletionReadyEvent>("terminal:completion-ready", (event) => {
+          notifyCompletionReady(event.payload.saved_session_id);
+        }),
+      ]).then(async ([unlistenData, unlistenExit, unlistenHistory, unlistenCompletionReady]) => {
         await Promise.all(
           Object.keys(get().runtimes).map((runtimeSessionId) => ensureTerminalOutputFlow(runtimeSessionId)),
         );
@@ -196,6 +231,7 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
           unlistenData();
           unlistenExit();
           unlistenHistory();
+          unlistenCompletionReady();
         };
       });
     }
@@ -395,16 +431,17 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     if (resources.liveOutputSubscriptions <= 0) {
       return replayed;
     }
+    const nextChunk = { serial: (resources.outputSerial += 1), data };
+    if (resources.liveOutputBatchCapture) {
+      resources.liveOutputBatchCapture.push(nextChunk);
+      return replayed;
+    }
     set((state) => ({
       outputChunks: {
         ...state.outputChunks,
-        [runtimeSessionId]: [
-          ...(state.outputChunks[runtimeSessionId] ?? []),
-          { serial: (resources.outputSerial += 1), data },
-        ],
+        [runtimeSessionId]: [...(state.outputChunks[runtimeSessionId] ?? []), nextChunk],
       },
     }));
-    resources.liveOutputChunkCapture?.push(resources.outputSerial);
     return replayed;
   },
   getOutputTail(runtimeSessionId) {
@@ -463,9 +500,9 @@ function consumeTerminalDataEvent(event: TerminalDataEvent, getState: () => Term
   const runtimeSessionId = event.runtime_session_id;
   const resources = terminalRuntimeResources.acquire(runtimeSessionId);
   const replayAppends: Promise<void>[] = [];
-  const liveOutputSerials: number[] = [];
+  const liveOutputBatch: Array<{ serial: number; data: string }> = [];
   resources.replayAppendCapture = replayAppends;
-  resources.liveOutputChunkCapture = liveOutputSerials;
+  resources.liveOutputBatchCapture = liveOutputBatch;
   try {
     consumeTerminalZmodemData(
       {
@@ -477,7 +514,7 @@ function consumeTerminalDataEvent(event: TerminalDataEvent, getState: () => Term
     );
   } finally {
     resources.replayAppendCapture = null;
-    resources.liveOutputChunkCapture = null;
+    resources.liveOutputBatchCapture = null;
   }
   const waitsForRenderedOutput = replayAppends.length > 0;
 
@@ -486,20 +523,18 @@ function consumeTerminalDataEvent(event: TerminalDataEvent, getState: () => Term
     generation: event.generation,
     sequence: event.sequence,
   };
-  const lastLiveOutputSerial = liveOutputSerials.at(-1);
-  if (lastLiveOutputSerial !== undefined) useTerminalStore.setState((state) => {
-    const chunks = state.outputChunks[runtimeSessionId];
-    const chunkIndex = chunks?.findIndex((chunk) => chunk.serial === lastLiveOutputSerial) ?? -1;
-    if (chunkIndex < 0 || !chunks) return state;
-    return {
+  if (liveOutputBatch.length > 0) {
+    const lastIndex = liveOutputBatch.length - 1;
+    const committedBatch: TerminalOutputChunk[] = liveOutputBatch.map((chunk, index) =>
+      index === lastIndex ? { ...chunk, flow: flowEvent } : chunk,
+    );
+    useTerminalStore.setState((state) => ({
       outputChunks: {
         ...state.outputChunks,
-        [runtimeSessionId]: chunks.map((chunk, index) =>
-          index === chunkIndex ? { ...chunk, flow: flowEvent } : chunk,
-        ),
+        [runtimeSessionId]: [...(state.outputChunks[runtimeSessionId] ?? []), ...committedBatch],
       },
-    };
-  });
+    }));
+  }
   const acknowledge = resources.outputAckChain
     .catch(() => undefined)
     .then(async () => {
@@ -576,14 +611,14 @@ function queueRuntimeCwdResolution(
 
 function isPathCompletionInput(input: string) {
   const segment = input.split(/[|;&](?![|&])/).at(-1)?.trimStart() ?? "";
-  return PATH_COMMAND_CONTEXT.test(segment) || (
+  return PATH_COMMAND_CONTEXT.test(segment) || PATH_SHAPED_TOKEN.test(segment) || (
     DOCKER_COMPOSE_CONTEXT.test(segment) && DOCKER_COMPOSE_PATH_CONTEXT.test(segment)
   );
 }
 
 function isPathCompletionLookupInput(input: string) {
   const segment = input.split(/[|;&](?![|&])/).at(-1)?.trimStart() ?? "";
-  return PATH_COMMAND_LOOKUP.test(segment) || (
+  return PATH_COMMAND_LOOKUP.test(segment) || PATH_SHAPED_TOKEN.test(segment) || (
     DOCKER_COMPOSE_CONTEXT.test(segment) && DOCKER_COMPOSE_PATH_LOOKUP.test(segment)
   );
 }
