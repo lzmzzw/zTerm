@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::session::SessionType;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {
@@ -147,6 +149,24 @@ pub struct AiToolConfirmRequest {
     pub secret_inputs: Option<AiToolSecretInputs>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiToolPendingConnectionOperation {
+    Create,
+    Update,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiToolPendingConnectionContext {
+    pub session_name: String,
+    pub protocol: SessionType,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub group_name: Option<String>,
+    pub operation: AiToolPendingConnectionOperation,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiToolPendingInvocation {
     pub id: String,
@@ -155,6 +175,8 @@ pub struct AiToolPendingInvocation {
     pub risk_level: RiskLevel,
     pub arguments_summary: String,
     pub target_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_context: Option<AiToolPendingConnectionContext>,
     pub risk_summary: Option<String>,
     pub requires_confirmation: bool,
     #[serde(default)]

@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, AppResult},
-    models::session::{SavedSession, SessionType},
+    models::session::{effective_rdp_username, SavedSession, SessionType},
     services::credential_service::read_system_secret,
 };
 
@@ -123,7 +123,7 @@ pub fn build_rdp_file_content(session: &SavedSession) -> AppResult<String> {
         .rdp_options
         .as_ref()
         .ok_or_else(|| AppError::validation("RDP 会话缺少 RDP 选项"))?;
-    let username = rdp_username(session);
+    let username = effective_rdp_username(&session.username, Some(options));
     let has_password_credential = session.auth_mode == crate::models::session::AuthMode::Password
         && session
             .credential_ref
@@ -176,27 +176,6 @@ pub fn rdp_password_credential_target(session: &SavedSession) -> AppResult<Strin
     ))
 }
 
-fn rdp_username(session: &SavedSession) -> Option<String> {
-    let username = session.username.trim();
-    if username.is_empty() {
-        return None;
-    }
-    let Some(domain) = session
-        .rdp_options
-        .as_ref()
-        .and_then(|options| options.domain.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return Some(username.to_string());
-    };
-    if username.contains('\\') || username.contains('@') {
-        Some(username.to_string())
-    } else {
-        Some(format!("{domain}\\{username}"))
-    }
-}
-
 fn format_rdp_full_address(host: &str, port: u16) -> String {
     let host = host.trim();
     if host.contains(':') && !host.starts_with('[') {
@@ -213,7 +192,7 @@ fn write_rdp_password_credential(session: &SavedSession, password: Option<&str>)
             return Ok(());
         };
         let target = rdp_password_credential_target(session)?;
-        let username = rdp_username(session)
+        let username = effective_rdp_username(&session.username, session.rdp_options.as_ref())
             .ok_or_else(|| AppError::validation("RDP PasswordCredential 缺少用户名"))?;
         write_windows_password_credential(&target, &username, password)
     }

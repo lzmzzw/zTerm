@@ -1871,9 +1871,10 @@
 }
 
 .zt-agent-codex-approvals {
-  display: grid;
-  grid-template-rows: minmax(0, 1fr);
-  flex: 0 1 260px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 1 340px;
   min-height: 0;
   max-height: 60%;
   overflow: hidden;
@@ -1917,6 +1918,7 @@
 .zt-ai-tool-card {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+  flex: 1 1 auto;
   gap: 6px;
   min-width: 0;
   min-height: 0;
@@ -2061,7 +2063,7 @@
   outline: 1px solid var(--zt-focus-soft);
 }
 
-.zt-ai-tool-card footer button {
+.zt-ai-tool-actions button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2076,7 +2078,7 @@
   font-size: var(--zt-font-size-ui);
 }
 
-.zt-ai-tool-card footer button:first-child {
+.zt-ai-tool-actions button:first-child {
   background: var(--zt-bg-active);
   color: var(--zt-text-primary);
 }

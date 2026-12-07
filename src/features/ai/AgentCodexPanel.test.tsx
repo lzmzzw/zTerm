@@ -58,7 +58,7 @@ it("places pending approvals after the terminal in a separate layout region", ()
 
 it("keeps the decision footer outside long details and lets the user page through pending operations", () => {
   const first: AgentPendingInvocation = { id: "first", tool_id: "ssh.execute", tool_title: "执行命令", risk_level: "high", arguments_summary: "long command\n".repeat(100), requires_confirmation: true, status: "pending" };
-  const view = render([first, { ...first, id: "second", tool_id: "sftp.delete" }]);
+  const view = render([first, { ...first, id: "second", tool_id: "sftp.delete", tool_title: "删除文件" }]);
   const details = view.container.querySelector(".zt-ai-tool-details")!;
   const footer = view.container.querySelector(".zt-ai-tool-card footer")!;
   expect(details.contains(footer)).toBe(false);
@@ -66,7 +66,7 @@ it("keeps the decision footer outside long details and lets the user page throug
   expect(footer.querySelectorAll("button")).toHaveLength(2);
   expect(view.container.textContent).toContain("1 / 2");
   act(() => view.container.querySelector<HTMLButtonElement>('[aria-label="下一项待审批操作"]')!.click());
-  expect(view.container.querySelector(".zt-ai-tool-card header")!.textContent).toContain("sftp.delete");
+  expect(view.container.querySelector(".zt-ai-tool-card header")!.textContent).toContain("删除文件");
   expect(view.container.textContent).toContain("2 / 2");
   view.unmount();
 });

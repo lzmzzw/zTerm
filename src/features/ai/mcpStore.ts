@@ -26,6 +26,15 @@ export interface McpToolPendingInvocation {
   requires_confirmation: boolean;
   requires_secret_input?: boolean;
   secret_input_label?: string | null;
+  connection_context?: {
+    session_name: string;
+    protocol: string;
+    host: string;
+    port: number;
+    username: string;
+    group_name?: string | null;
+    operation: "create" | "update";
+  } | null;
   status: McpToolInvocationStatus;
   created_at_ms?: number;
   run_id?: string | null;
@@ -152,7 +161,8 @@ export const useMcpStore = create<McpState>((set, get) => ({
       });
       void get().loadPendingInvocations();
     } catch (error) {
-      set({ error: unknownErrorMessage(error, "MCP 工具确认失败") });
+      // The calling card owns confirmation errors, so a late error cannot label another request.
+      throw error;
     } finally {
       confirmingInvocations.delete(invocationId);
       set({ loading: confirmingInvocations.size > 0 });

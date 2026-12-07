@@ -45,10 +45,10 @@ it("deduplicates an in-flight decision and finishes its UI state before domain r
 
 it("retains the pending operation and allows retry when the confirmation IPC fails", async () => {
   invokeMock.mockRejectedValueOnce(new Error("confirmation unavailable"));
-  await useMcpStore.getState().confirmTool(pending.id, false);
+  await expect(useMcpStore.getState().confirmTool(pending.id, false)).rejects.toThrow("confirmation unavailable");
   expect(useMcpStore.getState().pendingInvocations).toEqual([pending]);
   expect(useMcpStore.getState().loading).toBe(false);
-  expect(useMcpStore.getState().error).toContain("confirmation unavailable");
+  expect(useMcpStore.getState().error).toBeNull();
 
   invokeMock.mockImplementation((command: string) => Promise.resolve(command === "mcp_tool_confirm" ? {} : []));
   await useMcpStore.getState().confirmTool(pending.id, false);

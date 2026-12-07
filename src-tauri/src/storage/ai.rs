@@ -1,13 +1,15 @@
 // Author: Liz
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
 
 use crate::{
     error::{AppError, AppResult},
     models::ai::{
         AiApprovalMode, AiConnectionApprovalPolicy, AiToolAuditRecord, AiToolInvocationStatus,
-        AiToolPendingInvocation, RiskLevel,
+        AiToolPendingConnectionContext, AiToolPendingConnectionOperation, AiToolPendingInvocation,
+        RiskLevel,
     },
+    models::session::{effective_rdp_username, SavedSessionDraft, SessionType},
     storage::sqlite::SqliteStore,
     time::now_ms,
     validation::required_text,
@@ -16,6 +18,7 @@ use crate::{
 pub const AI_CONNECTION_APPROVAL_POLICIES_TABLE: &str = "ai_connection_approval_policies";
 pub const AI_TOOL_PENDING_TABLE: &str = "ai_tool_pending";
 pub const AI_TOOL_AUDITS_TABLE: &str = "ai_tool_audits";
+const PENDING_CONNECTION_OPERATION_KEY: &str = "_ai_connection_operation";
 
 pub fn get_ai_connection_approval_mode(
     store: &SqliteStore,
@@ -150,13 +153,15 @@ pub fn list_ai_tool_pending(store: &SqliteStore) -> AppResult<Vec<AiToolPendingI
             "
             select id, tool_id, tool_title, risk_level, arguments_summary, target_summary, risk_summary,
                    requires_confirmation, requires_secret_input, secret_input_label, status,
-                   created_at_ms, run_id, step_id, reason, requested_by
+                   created_at_ms, run_id, step_id, reason, requested_by, arguments_json
             from ai_tool_pending
             order by created_at_ms desc
             ",
         )?;
         let records = statement
-            .query_map([], map_ai_tool_pending)?
+            .query_map([], |row| {
+                map_ai_tool_pending_state(connection, row).map(|(pending, _)| pending)
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(records)
     })
@@ -172,6 +177,7 @@ pub fn find_ai_tool_pending_by_request(
     let requested_by = required_text("MCP 请求主体", requested_by)?;
     let arguments_json = serde_json::to_string(arguments)
         .map_err(|error| AppError::storage(format!("serialize tool arguments: {error}")))?;
+    let operation_path = format!("$.{PENDING_CONNECTION_OPERATION_KEY}");
     store.with_connection(|connection| {
         let pending = connection
             .query_row(
@@ -179,14 +185,16 @@ pub fn find_ai_tool_pending_by_request(
                 select id, tool_id, tool_title, risk_level, arguments_summary, target_summary,
                        risk_summary, requires_confirmation, requires_secret_input,
                        secret_input_label, status, created_at_ms, run_id, step_id, reason,
-                       requested_by
+                       requested_by, arguments_json
                 from ai_tool_pending
-                where tool_id = ?1 and arguments_json = ?2 and requested_by = ?3
+                where tool_id = ?1 and requested_by = ?3
+                  and (arguments_json = ?2 or (?1 = 'sessions.save' and
+                       json_remove(arguments_json, ?4) = json_remove(?2, ?4)))
                 order by created_at_ms desc
                 limit 1
                 ",
-                params![tool_id, arguments_json, requested_by],
-                map_ai_tool_pending,
+                params![tool_id, arguments_json, requested_by, operation_path],
+                |row| map_ai_tool_pending_state(connection, row).map(|(pending, _)| pending),
             )
             .optional()?;
         Ok(pending)
@@ -209,22 +217,38 @@ pub fn get_ai_tool_pending_state(
                 where id = ?1
                 ",
                 [&id],
-                |row| {
-                    let pending = map_ai_tool_pending(row)?;
-                    let arguments_json: String = row.get(16)?;
-                    let arguments = serde_json::from_str::<Value>(&arguments_json).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            16,
-                            rusqlite::types::Type::Text,
-                            Box::new(AppError::storage(format!("invalid MCP tool arguments json: {error}"))),
-                        )
-                    })?;
-                    Ok((pending, arguments))
-                },
+                |row| map_ai_tool_pending_state(connection, row),
             )
             .optional()?
             .ok_or_else(|| AppError::not_found(format!("MCP tool pending not found: {id}")))
     })
+}
+
+pub(crate) fn prepare_ai_tool_pending_connection_context(
+    store: &SqliteStore,
+    pending: &mut AiToolPendingInvocation,
+    arguments: &mut Value,
+) -> AppResult<()> {
+    if pending.tool_id == "sessions.save" {
+        store.with_connection(|connection| {
+            let updating: bool = connection.query_row(
+                "select exists(select 1 from saved_sessions where id = ?1)",
+                [arguments
+                    .pointer("/draft/id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)],
+                |row| row.get(0),
+            )?;
+            let operation = if updating {
+                AiToolPendingConnectionOperation::Update
+            } else {
+                AiToolPendingConnectionOperation::Create
+            };
+            arguments[PENDING_CONNECTION_OPERATION_KEY] = serde_json::json!(operation);
+            Ok(populate_connection_context(connection, pending, arguments)?)
+        })?;
+    }
+    Ok(())
 }
 
 pub fn ai_tool_pending_exists(store: &SqliteStore, id: &str) -> AppResult<bool> {
@@ -363,6 +387,7 @@ fn map_ai_tool_pending(row: &Row<'_>) -> rusqlite::Result<AiToolPendingInvocatio
             .ok_or_else(|| conversion_error(3, format!("invalid MCP tool risk: {risk_value}")))?,
         arguments_summary: row.get(4)?,
         target_summary: row.get(5)?,
+        connection_context: None,
         risk_summary: row.get(6)?,
         requires_confirmation: row.get::<_, i64>(7)? != 0,
         requires_secret_input: row.get::<_, i64>(8)? != 0,
@@ -376,6 +401,75 @@ fn map_ai_tool_pending(row: &Row<'_>) -> rusqlite::Result<AiToolPendingInvocatio
         reason: row.get(14)?,
         requested_by: row.get(15)?,
     })
+}
+
+fn map_ai_tool_pending_state(
+    connection: &Connection,
+    row: &Row<'_>,
+) -> rusqlite::Result<(AiToolPendingInvocation, Value)> {
+    let mut pending = map_ai_tool_pending(row)?;
+    let arguments = serde_json::from_str(&row.get::<_, String>(16)?).map_err(|error| {
+        conversion_error(16, format!("invalid MCP tool arguments json: {error}"))
+    })?;
+    populate_connection_context(connection, &mut pending, &arguments)?;
+    Ok((pending, arguments))
+}
+
+fn populate_connection_context(
+    connection: &Connection,
+    pending: &mut AiToolPendingInvocation,
+    arguments: &Value,
+) -> rusqlite::Result<()> {
+    if pending.tool_id != "sessions.save" {
+        return Ok(());
+    }
+    let Some(draft) = arguments
+        .get("draft")
+        .and_then(|value| serde_json::from_value::<SavedSessionDraft>(value.clone()).ok())
+    else {
+        return Ok(());
+    };
+    let operation = arguments
+        .get(PENDING_CONNECTION_OPERATION_KEY)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_else(|| match draft.id.as_deref().map(str::trim) {
+            Some(id) if !id.is_empty() => AiToolPendingConnectionOperation::Update,
+            _ => AiToolPendingConnectionOperation::Create,
+        });
+    let group_name = match draft.group_id {
+        Some(group_id) => connection
+            .query_row(
+                "select name from session_groups where id = ?1",
+                [group_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    pending.connection_context = Some(AiToolPendingConnectionContext {
+        session_name: draft.name.trim().to_string(),
+        protocol: draft.session_type,
+        host: draft.host.trim().to_string(),
+        port: draft.port,
+        username: if draft.session_type == SessionType::Rdp {
+            effective_rdp_username(&draft.username, draft.rdp_options.as_ref()).unwrap_or_default()
+        } else {
+            draft.username.trim().to_string()
+        },
+        group_name,
+        operation,
+    });
+    if pending.requires_secret_input {
+        let label = match draft.session_type {
+            SessionType::Ssh => "SSH 登录密码",
+            SessionType::Rdp => "RDP 登录密码",
+            SessionType::Sftp => "SFTP 登录密码",
+            SessionType::Ftp => "FTP 登录密码",
+            SessionType::Local => return Ok(()),
+        };
+        pending.secret_input_label = Some(label.to_string());
+    }
+    Ok(())
 }
 
 fn map_ai_tool_audit(row: &Row<'_>) -> rusqlite::Result<AiToolAuditRecord> {

@@ -34,7 +34,7 @@ use crate::{
             AiToolDefinition, AiToolFrontendActionEvent, AiToolInvocationStatus,
             AiToolPendingInvocation, AiToolPrepareRequest, AiToolSecretInputs, RiskLevel,
         },
-        credential::{CredentialDraft, CredentialKind},
+        credential::{CredentialDraft, CredentialKind, CredentialRecord},
         history::{HistoryScopeKind, HistorySearchOptions},
         server_info::{ServerInfoRequest, ServerInfoSnapshot},
         session::{AuthMode, SavedSession, SavedSessionDraft, SessionGroupDraft, SessionType},
@@ -50,7 +50,8 @@ use crate::{
         ai::{
             ai_tool_pending_exists, delete_ai_tool_pending, find_ai_tool_pending_by_request,
             get_ai_tool_audit_by_invocation_id, get_ai_tool_pending_state, insert_ai_tool_audit,
-            list_ai_tool_audits, list_ai_tool_pending, upsert_ai_tool_pending,
+            list_ai_tool_audits, list_ai_tool_pending, prepare_ai_tool_pending_connection_context,
+            upsert_ai_tool_pending,
         },
         history::{clear_command_history, search_command_history},
         sessions::{
@@ -593,31 +594,39 @@ impl AiToolService {
         approval_mode: AiApprovalMode,
     ) -> AppResult<(AiToolPendingInvocation, Value)> {
         let tool = tool_definition(&request.tool_id)?;
-        let arguments = self.prepare_arguments_for_tool(store, &tool.id, request.arguments)?;
+        let requested_by = normalize_optional(request.requested_by);
+        let mut arguments = self.prepare_arguments_for_tool(
+            store,
+            &tool.id,
+            request.arguments,
+            requested_by.as_deref() == Some("mcp"),
+        )?;
         reject_secret_argument_values(&arguments)?;
         validate_arguments(&tool.id, &arguments)?;
         let risk = assess_risk(&tool, &arguments);
-        let secret_input = secret_input_requirement(&tool.id, &arguments)?;
+        let requires_secret_input = requires_session_password(&tool.id, &arguments)?;
         let requires_confirmation =
-            requires_confirmation(&tool.id, approval_mode, risk.level) || secret_input.required;
-        let pending = AiToolPendingInvocation {
+            requires_confirmation(&tool.id, approval_mode, risk.level) || requires_secret_input;
+        let mut pending = AiToolPendingInvocation {
             id: Uuid::new_v4().to_string(),
             tool_id: tool.id,
             tool_title: tool.title,
             risk_level: risk.level,
             arguments_summary: summarize_arguments(&arguments),
             target_summary: target_summary(&arguments),
+            connection_context: None,
             risk_summary: risk.summary,
             requires_confirmation,
-            requires_secret_input: secret_input.required,
-            secret_input_label: secret_input.label,
+            requires_secret_input,
+            secret_input_label: None,
             status: AiToolInvocationStatus::Pending,
             created_at_ms: now_ms(),
             run_id: normalize_optional(request.run_id),
             step_id: normalize_optional(request.step_id),
             reason: normalize_optional(request.reason),
-            requested_by: normalize_optional(request.requested_by),
+            requested_by,
         };
+        prepare_ai_tool_pending_connection_context(store, &mut pending, &mut arguments)?;
         Ok((pending, arguments))
     }
 
@@ -966,9 +975,9 @@ impl AiToolService {
                 Ok(execution_result("会话分组已删除。", ["sessions"]))
             }
             "sessions.save" => {
-                let mut draft = object_arg::<SavedSessionDraft>(arguments, "draft")?;
-                self.apply_session_password_secret(&mut draft, secret_inputs)?;
-                let session = save_session(store, draft)?;
+                let draft = object_arg::<SavedSessionDraft>(arguments, "draft")?;
+                let session =
+                    self.save_session_with_confirmed_password(store, draft, secret_inputs)?;
                 Ok(structured_execution_result(
                     format!("会话已保存：{}。", session.name),
                     ["sessions"],
@@ -1252,13 +1261,14 @@ impl AiToolService {
         store: &SqliteStore,
         tool_id: &str,
         arguments: Value,
+        requested_by_mcp: bool,
     ) -> AppResult<Value> {
         let arguments = normalized_arguments(arguments);
         if tool_id == "session_groups.save" {
             return self.prepare_session_group_save_arguments(arguments);
         }
         if tool_id == "sessions.save" {
-            return self.prepare_session_save_arguments(store, arguments);
+            return self.prepare_session_save_arguments(store, arguments, requested_by_mcp);
         }
         Ok(arguments)
     }
@@ -1286,6 +1296,7 @@ impl AiToolService {
         &self,
         store: &SqliteStore,
         mut arguments: Value,
+        requested_by_mcp: bool,
     ) -> AppResult<Value> {
         let Some(root) = arguments.as_object_mut() else {
             return Ok(arguments);
@@ -1360,7 +1371,7 @@ impl AiToolService {
         if let Some(username) = top_username {
             set_missing_string(draft_object, "username", &username);
         }
-        if password.is_none() {
+        if password.is_none() && !requested_by_mcp {
             password = recover_password_misplaced_in_name(draft_object);
         }
         let group_name = take_nonempty_string(draft_object, "group_name").or(top_group_name);
@@ -1415,7 +1426,9 @@ impl AiToolService {
             serde_json::from_value::<SavedSessionDraft>(Value::Object(draft_object.clone()))
                 .map_err(|error| AppError::validation(format!("工具参数 draft 无效: {error}")))?;
         if let Some(password) = password {
-            let credential_ref = self.save_session_password_credential(&draft, password)?;
+            let credential_ref = self
+                .save_session_password_credential(&draft, password)?
+                .credential_ref;
             draft_object.insert("credential_ref".to_string(), Value::String(credential_ref));
             draft_object.insert(
                 "_ai_created_credential_ref".to_string(),
@@ -1450,7 +1463,7 @@ impl AiToolService {
         &self,
         draft: &SavedSessionDraft,
         password: String,
-    ) -> AppResult<String> {
+    ) -> AppResult<CredentialRecord> {
         if draft.auth_mode != AuthMode::Password {
             return Err(AppError::validation(
                 "AI 提供的会话密码只支持 SSH/RDP 密码认证",
@@ -1463,40 +1476,38 @@ impl AiToolService {
                 return Err(AppError::validation("本机会话不支持保存密码"));
             }
         };
-        let credential_id = draft
-            .credential_ref
-            .as_deref()
-            .and_then(credential_id_from_ref)
-            .or_else(|| {
-                draft
-                    .id
-                    .as_deref()
-                    .map(|id| format!("ai-session-{id}-password"))
-            })
-            .unwrap_or_else(|| format!("ai-session-{}-password", Uuid::new_v4()));
-        let record = self
-            .credential_service()?
-            .save_credential(CredentialDraft {
-                id: Some(credential_id),
-                name: format!("{} 密码", draft.name),
-                kind,
-                secret: password,
-            })?;
-        Ok(record.credential_ref)
+        // Existing connections may share an older credential through explicit auth reuse.
+        let credential_id = format!("ai-session-{}-password", Uuid::new_v4());
+        self.credential_service()?.save_credential(CredentialDraft {
+            id: Some(credential_id),
+            name: format!("{} 密码", draft.name),
+            kind,
+            secret: password,
+        })
     }
 
-    fn apply_session_password_secret(
+    fn save_session_with_confirmed_password(
         &self,
-        draft: &mut SavedSessionDraft,
+        store: &SqliteStore,
+        mut draft: SavedSessionDraft,
         secret_inputs: Option<&AiToolSecretInputs>,
-    ) -> AppResult<()> {
+    ) -> AppResult<SavedSession> {
         if draft.auth_mode != AuthMode::Password || draft.credential_ref.is_some() {
-            return Ok(());
+            return save_session(store, draft);
         }
         let password = secret_inputs_password(secret_inputs)
             .ok_or_else(|| AppError::validation("保存密码连接需要在 zTerm 本地输入密码"))?;
-        draft.credential_ref = Some(self.save_session_password_credential(draft, password)?);
-        Ok(())
+        let credential = self.save_session_password_credential(&draft, password)?;
+        draft.credential_ref = Some(credential.credential_ref);
+        let result = save_session(store, draft);
+        if let Err(save_error) = &result {
+            self.credential_service()?
+                .delete_credential(&credential.id)
+                .map_err(|cleanup_error| {
+                    AppError::credential(format!("{save_error}。新建凭据清理失败：{cleanup_error}"))
+                })?;
+        }
+        result
     }
 
     fn emit_frontend_action(
@@ -1767,24 +1778,16 @@ struct AssessedRisk {
     summary: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct SecretInputRequirement {
-    required: bool,
-    label: Option<String>,
-}
-
-fn secret_input_requirement(tool_id: &str, arguments: &Value) -> AppResult<SecretInputRequirement> {
-    if tool_id == "sessions.save" {
-        let draft = object_arg::<SavedSessionDraft>(arguments, "draft")?;
-        if draft.auth_mode == AuthMode::Password && draft.credential_ref.is_none() {
-            return Ok(SecretInputRequirement {
-                required: true,
-                label: Some("SSH/RDP 密码".to_string()),
-            });
-        }
-        return Ok(SecretInputRequirement::default());
+fn requires_session_password(tool_id: &str, arguments: &Value) -> AppResult<bool> {
+    if tool_id != "sessions.save" {
+        return Ok(false);
     }
-    Ok(SecretInputRequirement::default())
+    let draft = object_arg::<SavedSessionDraft>(arguments, "draft")?;
+    let required = draft.auth_mode == AuthMode::Password && draft.credential_ref.is_none();
+    if required && draft.session_type == SessionType::Local {
+        return Err(AppError::validation("本机会话不支持保存密码"));
+    }
+    Ok(required)
 }
 
 fn secret_inputs_password(secret_inputs: Option<&AiToolSecretInputs>) -> Option<String> {

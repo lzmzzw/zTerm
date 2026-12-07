@@ -21,14 +21,17 @@ use zterm_lib::{
     commands::mcp::start_mcp_if_enabled,
     error::AppResult,
     models::{
-        ai::{AiToolConfirmRequest, AiToolFrontendActionEvent},
-        session::{AuthMode, SavedSessionDraft, SessionType},
+        ai::{
+            AiToolConfirmRequest, AiToolFrontendActionEvent, AiToolInvocationStatus,
+            AiToolPrepareRequest, AiToolSecretInputs,
+        },
+        session::{AuthMode, SavedSessionDraft, SessionGroupDraft, SessionType},
         settings::McpSettings,
         terminal::{RuntimeSessionInfo, RuntimeSessionKind},
     },
     services::{
         ai_tool_service::{AiToolCommandWriter, AiToolService},
-        credential_service::MemorySecretStore,
+        credential_service::{CredentialService, MemorySecretStore},
         mcp_service::{
             handle_http_request, mcp_tool_catalog, AgentMcpBinding, McpHttpRequest, McpService,
             DEFAULT_MCP_PORT,
@@ -36,7 +39,7 @@ use zterm_lib::{
     },
     storage::{
         ai::{get_ai_tool_pending_state, upsert_ai_connection_approval_policy},
-        sessions::save_session,
+        sessions::{get_session, list_sessions, save_session, save_session_group},
         settings::{get_app_settings, save_app_settings},
         sqlite::SqliteStore,
     },
@@ -1687,41 +1690,349 @@ async fn mcp_session_save_reuses_auth_without_exposing_credential_reference() {
     assert!(!String::from_utf8_lossy(&response.body).contains("credential-source"));
 }
 
-#[tokio::test]
-async fn mcp_password_session_requires_local_zterm_secret_input() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
+async fn call_mcp_tool_async(
+    store: &Arc<SqliteStore>,
+    tools: &AiToolService,
+    name: &str,
+    arguments: Value,
+) -> Value {
     let response = handle_http_request(
-        store,
-        tools,
+        store.clone(),
+        tools.clone(),
         "token-1",
         authed_async_request(json!({
             "jsonrpc": "2.0",
             "id": 9,
             "method": "tools/call",
-            "params": {
-                "name": "sessions.save",
-                "arguments": {
-                    "draft": {
-                        "name": "Prompted",
-                        "type": "ssh",
-                        "host": "prompt.internal",
-                        "port": 22,
-                        "username": "ops",
-                        "auth_mode": "password"
-                    }
-                }
-            }
+            "params": { "name": name, "arguments": arguments }
         })),
     )
     .await
-    .expect("sessions.save should create pending");
-    let body: Value = serde_json::from_slice(&response.body).expect("json body");
-    assert_eq!(body["result"]["structuredContent"]["status"], "pending");
+    .expect("MCP request should return a response");
+    let body: Value = serde_json::from_slice(&response.body).expect("MCP JSON response");
+    assert!(body.get("error").is_none(), "{body}");
+    body["result"]["structuredContent"].clone()
+}
+
+fn password_confirmation(
+    invocation_id: &str,
+    approved: bool,
+    password: &str,
+) -> AiToolConfirmRequest {
+    AiToolConfirmRequest {
+        invocation_id: invocation_id.to_string(),
+        approved,
+        audit_context_json: None,
+        secret_inputs: Some(AiToolSecretInputs {
+            password: Some(password.to_string()),
+        }),
+    }
+}
+
+fn password_mcp_fixture() -> (Arc<SqliteStore>, AiToolService, CredentialService) {
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let credentials =
+        CredentialService::with_secret_store(store.clone(), Arc::new(MemorySecretStore::default()));
+    let tools =
+        AiToolService::with_credential_service(Arc::new(FakeToolWriter), credentials.clone());
+    (store, tools, credentials)
+}
+
+#[test]
+fn mcp_password_rdp_context_matches_effective_login_account() {
+    let (store, tools, _) = password_mcp_fixture();
+    for (domain, username, expected) in [
+        ("EXAMPLE-A", " admin ", "EXAMPLE-A\\admin"),
+        ("EXAMPLE-B", " admin ", "EXAMPLE-B\\admin"),
+        ("EXAMPLE-A", "EXAMPLE-B\\admin", "EXAMPLE-B\\admin"),
+        ("EXAMPLE-A", "admin@example-b.test", "admin@example-b.test"),
+    ] {
+        let pending = tools
+            .prepare(
+                &store,
+                AiToolPrepareRequest {
+                    tool_id: "sessions.save".into(),
+                    arguments: json!({"draft": {
+                        "name": "RDP", "type": "rdp", "host": "remote.example.test",
+                        "port": 3389, "username": username, "auth_mode": "password",
+                        "rdp_options": {
+                            "domain": domain, "width": 1280, "height": 720,
+                            "color_depth": 32, "redirect_clipboard": true
+                        }
+                    }}),
+                    reason: None,
+                    requested_by: None,
+                    run_id: None,
+                    step_id: None,
+                },
+            )
+            .unwrap();
+        assert!(pending.requires_secret_input);
+        assert_eq!(pending.connection_context.unwrap().username, expected);
+        let (stored, _) = get_ai_tool_pending_state(&store, &pending.id).unwrap();
+        assert_eq!(stored.connection_context.unwrap().username, expected);
+    }
+}
+
+#[tokio::test]
+async fn mcp_password_confirmations_bind_passwords_and_results_to_distinct_invocations() {
+    let (store, tools, credentials) = password_mcp_fixture();
+    save_session_group(
+        &store,
+        SessionGroupDraft {
+            id: Some("test-servers".into()),
+            parent_id: None,
+            name: "Test Servers".into(),
+            expanded: true,
+            sort_order: 0,
+        },
+    )
+    .unwrap();
+
+    let ssh_draft = json!({"draft": {
+        "name": "Fixture!Connection", "type": "ssh",
+        "host": " ssh.example.test ", "port": 2222, "username": " ops ", "auth_mode": "password",
+        "group_name": "Test Servers"
+    }});
+    let ssh = call_mcp_tool_async(&store, &tools, "sessions.save", ssh_draft.clone()).await;
+    let rdp = call_mcp_tool_async(
+        &store,
+        &tools,
+        "sessions.save",
+        json!({"draft": {
+            "id": "rdp-test", "name": "Fixture!Connection", "type": "rdp",
+            "host": "desk-console.example.test", "port": 3389, "username": "viewer", "auth_mode": "password"
+        }}),
+    )
+    .await;
+    assert_eq!(ssh["status"], "pending");
+    assert_eq!(rdp["status"], "pending");
+    assert_eq!(ssh["tool_id"], "sessions.save");
+    let ssh_id = ssh["invocation_id"].as_str().unwrap();
+    let rdp_id = rdp["invocation_id"].as_str().unwrap();
+    assert_ne!(ssh_id, rdp_id);
+    assert!(ssh.get("connection_context").is_none());
+    assert!(credentials.list_credentials().unwrap().is_empty());
+
+    // Earlier rows have only the generic label and the original prepared arguments.
+    store
+        .write_transaction(|transaction| {
+            transaction.execute(
+                "update ai_tool_pending
+                 set secret_input_label = ?1,
+                     arguments_json = json_remove(arguments_json, '$._ai_connection_operation')
+                 where id = ?2",
+                ["SSH/RDP 密码", ssh_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let retry = call_mcp_tool_async(&store, &tools, "sessions.save", ssh_draft).await;
+    assert_eq!(retry["invocation_id"], ssh_id);
+    let pending = tools.list_pending(&store).unwrap();
+    assert_eq!(pending.len(), 2);
+    for (id, expected_context, label) in [
+        (
+            ssh_id,
+            json!({
+                "session_name": "Fixture!Connection", "protocol": "ssh", "host": "ssh.example.test",
+                "port": 2222, "username": "ops", "group_name": "Test Servers", "operation": "create"
+            }),
+            "SSH 登录密码",
+        ),
+        (
+            rdp_id,
+            json!({
+                "session_name": "Fixture!Connection", "protocol": "rdp", "host": "desk-console.example.test",
+                "port": 3389, "username": "viewer", "group_name": null, "operation": "create"
+            }),
+            "RDP 登录密码",
+        ),
+    ] {
+        let item = pending.iter().find(|item| item.id == id).unwrap();
+        let wire = serde_json::to_value(item).unwrap();
+        assert_eq!(wire["connection_context"], expected_context);
+        assert_eq!(wire["requires_secret_input"], true);
+        assert_eq!(wire["secret_input_label"], label);
+        assert!(wire.get("credential_ref").is_none());
+        let (stored, arguments) = get_ai_tool_pending_state(&store, id).unwrap();
+        assert_eq!(&stored, item);
+        assert!(arguments["draft"].get("password").is_none());
+    }
+
+    let ssh_password = "fixture-ssh-password";
+    let rdp_password = "fixture-rdp-password";
+    let rdp_audit = tools
+        .confirm(&store, password_confirmation(rdp_id, true, rdp_password))
+        .unwrap();
+    assert_eq!(rdp_audit.status, AiToolInvocationStatus::Succeeded);
+    assert_eq!(tools.list_pending(&store).unwrap()[0].id, ssh_id);
+    assert_eq!(list_sessions(&store).unwrap().sessions.len(), 1);
+    let rdp_retry = tools
+        .confirm(
+            &store,
+            password_confirmation(rdp_id, true, "fixture-overwrite"),
+        )
+        .unwrap();
+    assert_eq!(rdp_retry.id, rdp_audit.id);
+    let ssh_audit = tools
+        .confirm(&store, password_confirmation(ssh_id, true, ssh_password))
+        .unwrap();
+    assert_eq!(ssh_audit.status, AiToolInvocationStatus::Succeeded);
+
+    let ssh_session = list_sessions(&store)
+        .unwrap()
+        .sessions
+        .into_iter()
+        .find(|session| session.host == "ssh.example.test")
+        .unwrap();
+    let rdp_session = get_session(&store, "rdp-test").unwrap();
+    let ssh_ref = ssh_session.credential_ref.as_deref().unwrap();
+    let rdp_ref = rdp_session.credential_ref.as_deref().unwrap();
+    assert_ne!(ssh_ref, rdp_ref);
+    assert_eq!(credentials.read_secret(ssh_ref).unwrap(), ssh_password);
+    assert_eq!(credentials.read_secret(rdp_ref).unwrap(), rdp_password);
+    assert_eq!(credentials.list_credentials().unwrap().len(), 2);
+    assert!(tools.list_pending(&store).unwrap().is_empty());
+    let audits = serde_json::to_string(&tools.list_audit(&store, None).unwrap()).unwrap();
+    for (id, host) in [
+        (ssh_id, "ssh.example.test"),
+        (rdp_id, "desk-console.example.test"),
+    ] {
+        let completed = call_mcp_tool_async(
+            &store,
+            &tools,
+            "approval.wait",
+            json!({"invocation_id": id}),
+        )
+        .await;
+        assert_eq!(completed["invocation_id"], id);
+        assert_eq!(completed["result"]["session"]["host"], host);
+        for secret in [ssh_password, rdp_password, ssh_ref, rdp_ref] {
+            assert!(!completed.to_string().contains(secret));
+            assert!(!audits.contains(secret));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mcp_password_update_keeps_reused_credentials_and_rejection_writes_nothing() {
+    let (store, tools, credentials) = password_mcp_fixture();
+    let mut source = json!({"draft": {
+        "id": "source-test", "name": "Source", "type": "ssh", "host": "source.example.test",
+        "port": 22, "username": "ops", "auth_mode": "password"
+    }});
+    let original = call_mcp_tool_async(&store, &tools, "sessions.save", source.clone()).await;
+    let original_id = original["invocation_id"].as_str().unwrap();
+    let original_password = "fixture-original-password";
     assert_eq!(
-        body["result"]["structuredContent"]["tool_id"],
-        "sessions.save"
+        tools
+            .confirm(
+                &store,
+                password_confirmation(original_id, true, original_password)
+            )
+            .unwrap()
+            .status,
+        AiToolInvocationStatus::Succeeded
     );
+
+    let reused = call_mcp_tool_async(
+        &store,
+        &tools,
+        "sessions.save",
+        json!({"draft": {
+        "id": "peer-test", "name": "Peer", "type": "ssh", "host": "peer.example.test",
+        "port": 22, "username": "ops"
+    }, "reuse_auth_from_session_id": "source-test"}),
+    )
+    .await;
+    assert_eq!(reused["status"], "succeeded");
+    let shared_ref = get_session(&store, "peer-test")
+        .unwrap()
+        .credential_ref
+        .unwrap();
+    assert_eq!(
+        get_session(&store, "source-test")
+            .unwrap()
+            .credential_ref
+            .as_ref(),
+        Some(&shared_ref)
+    );
+
+    source["draft"]["name"] = json!("Updated source");
+    let update = call_mcp_tool_async(&store, &tools, "sessions.save", source.clone()).await;
+    let update_id = update["invocation_id"].as_str().unwrap();
+    let pending = tools.list_pending(&store).unwrap();
+    assert_eq!(
+        serde_json::to_value(&pending[0]).unwrap()["connection_context"],
+        json!({ "session_name": "Updated source", "protocol": "ssh", "host": "source.example.test",
+            "port": 22, "username": "ops", "group_name": null, "operation": "update" })
+    );
+    let rejected = tools
+        .confirm(
+            &store,
+            password_confirmation(update_id, false, "fixture-rejected"),
+        )
+        .unwrap();
+    assert_eq!(rejected.status, AiToolInvocationStatus::Rejected);
+    let repeated = tools
+        .confirm(
+            &store,
+            password_confirmation(update_id, true, "fixture-replay"),
+        )
+        .unwrap();
+    assert_eq!(repeated.id, rejected.id);
+    assert_eq!(get_session(&store, "source-test").unwrap().name, "Source");
+    assert_eq!(credentials.list_credentials().unwrap().len(), 1);
+
+    let update = call_mcp_tool_async(&store, &tools, "sessions.save", source).await;
+    let new_password = "fixture-updated-password";
+    let updated = tools
+        .confirm(
+            &store,
+            password_confirmation(
+                update["invocation_id"].as_str().unwrap(),
+                true,
+                new_password,
+            ),
+        )
+        .unwrap();
+    assert_eq!(updated.status, AiToolInvocationStatus::Succeeded);
+    let new_ref = get_session(&store, "source-test")
+        .unwrap()
+        .credential_ref
+        .unwrap();
+    assert_ne!(new_ref, shared_ref);
+    assert_eq!(credentials.read_secret(&new_ref).unwrap(), new_password);
+    assert_eq!(
+        credentials.read_secret(&shared_ref).unwrap(),
+        original_password
+    );
+}
+
+#[tokio::test]
+async fn mcp_password_confirmation_removes_new_credential_when_session_save_fails() {
+    let (store, tools, credentials) = password_mcp_fixture();
+    let pending = call_mcp_tool_async(
+        &store,
+        &tools,
+        "sessions.save",
+        json!({"draft": {
+            "id": "unsaved-test", "name": "Unsaved", "type": "ssh", "host": "ssh.example.test",
+            "port": 22, "username": "ops", "auth_mode": "password", "group_id": "missing-group"
+        }}),
+    )
+    .await;
+    let id = pending["invocation_id"].as_str().unwrap();
+    let password = "fixture-failed-password";
+    let failed = tools
+        .confirm(&store, password_confirmation(id, true, password))
+        .unwrap();
+    assert_eq!(failed.status, AiToolInvocationStatus::Failed);
+    assert!(!serde_json::to_string(&failed).unwrap().contains(password));
+    assert!(get_session(&store, "unsaved-test").is_err());
+    assert!(credentials.list_credentials().unwrap().is_empty());
+    assert!(tools.list_pending(&store).unwrap().is_empty());
 }
 
 #[tokio::test]

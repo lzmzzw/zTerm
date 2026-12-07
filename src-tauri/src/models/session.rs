@@ -164,6 +164,26 @@ pub struct RdpOptions {
     pub fullscreen: bool,
 }
 
+pub(crate) fn effective_rdp_username(
+    username: &str,
+    options: Option<&RdpOptions>,
+) -> Option<String> {
+    let username = username.trim();
+    if username.is_empty() {
+        return None;
+    }
+    let domain = options
+        .and_then(|options| options.domain.as_deref())
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty());
+    match domain {
+        Some(domain) if !username.contains('\\') && !username.contains('@') => {
+            Some(format!("{domain}\\{username}"))
+        }
+        _ => Some(username.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalOptions {
     #[serde(default)]
