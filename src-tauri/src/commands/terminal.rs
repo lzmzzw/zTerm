@@ -154,7 +154,6 @@ pub fn terminal_open(
     pane_id: String,
     working_directory: Option<String>,
 ) -> AppResult<RuntimeSessionInfo> {
-    let storage = state.storage();
     let session = session_for_terminal(&state, &saved_session_id)?;
     let manager = state.terminal_manager();
 
@@ -187,35 +186,16 @@ pub fn terminal_open(
                 Some(process.file_path),
             )
         }
-        SessionType::Ssh => {
-            let is_external = is_external_session_id(&session.id);
-            let secrets = state
-                .external_launch_service()
-                .composite_secret_resolver(state.credential_service());
-            let secrets = TerminalSecretResolver {
-                inner: &secrets,
-                sessions: if is_external {
-                    Vec::new()
-                } else {
-                    list_sessions(storage.as_ref())?.sessions
-                },
-            };
-            let opened = manager.open_ssh_session_with_resolver(
+        SessionType::Ssh => open_ssh_terminal(app, &state, &session, |secrets, is_external| {
+            manager.open_ssh_session_with_resolver(
                 &session,
                 pane_id,
                 120,
                 32,
-                &secrets,
+                secrets,
                 !is_external,
-            )?;
-            Ok(attach_opened_terminal(
-                app,
-                &state,
-                manager,
-                opened,
-                Some(ssh_prompt_target(&session)),
-            ))
-        }
+            )
+        }),
         SessionType::Ftp | SessionType::Sftp => {
             Err(AppError::unsupported("FTP/SFTP 会话请通过文件传输窗口打开"))
         }
@@ -229,6 +209,40 @@ fn session_for_terminal(state: &State<'_, AppState>, session_id: &str) -> AppRes
     get_session(state.storage().as_ref(), session_id)
 }
 
+fn open_ssh_terminal<F>(
+    app: AppHandle,
+    state: &State<'_, AppState>,
+    session: &SavedSession,
+    open: F,
+) -> AppResult<RuntimeSessionInfo>
+where
+    F: FnOnce(
+        &TerminalSecretResolver<'_>,
+        bool,
+    ) -> AppResult<crate::services::terminal_manager::OpenedPtySession>,
+{
+    let is_external = is_external_session_id(&session.id);
+    let composite = state
+        .external_launch_service()
+        .composite_secret_resolver(state.credential_service());
+    let secrets = TerminalSecretResolver {
+        inner: &composite,
+        sessions: if is_external {
+            Vec::new()
+        } else {
+            list_sessions(state.storage().as_ref())?.sessions
+        },
+    };
+    let opened = open(&secrets, is_external)?;
+    Ok(attach_opened_terminal(
+        app,
+        state,
+        state.terminal_manager(),
+        opened,
+        Some(crate::services::ssh_transport::ssh_prompt_target(session)),
+    ))
+}
+
 #[tauri::command]
 pub fn terminal_open_ssh_container(
     app: AppHandle,
@@ -238,41 +252,23 @@ pub fn terminal_open_ssh_container(
     container_id: String,
     container_name: Option<String>,
 ) -> AppResult<RuntimeSessionInfo> {
-    let storage = state.storage();
-    let is_external = is_external_session_id(&saved_session_id);
     let session = session_for_terminal(&state, &saved_session_id)?;
     if session.session_type != SessionType::Ssh {
         return Err(AppError::unsupported("进入容器只支持 SSH 会话"));
     }
     let manager = state.terminal_manager();
-    let secrets = state
-        .external_launch_service()
-        .composite_secret_resolver(state.credential_service());
-    let secrets = TerminalSecretResolver {
-        inner: &secrets,
-        sessions: if is_external {
-            Vec::new()
-        } else {
-            list_sessions(storage.as_ref())?.sessions
-        },
-    };
-    let opened = manager.open_ssh_container_session_with_resolver(
-        &session,
-        pane_id,
-        container_id,
-        container_name,
-        120,
-        32,
-        &secrets,
-        !is_external,
-    )?;
-    Ok(attach_opened_terminal(
-        app,
-        &state,
-        manager,
-        opened,
-        Some(ssh_prompt_target(&session)),
-    ))
+    open_ssh_terminal(app, &state, &session, |secrets, is_external| {
+        manager.open_ssh_container_session_with_resolver(
+            &session,
+            pane_id,
+            container_id,
+            container_name,
+            120,
+            32,
+            secrets,
+            !is_external,
+        )
+    })
 }
 
 #[tauri::command]
@@ -1128,16 +1124,6 @@ fn matching_auth_secret_index(
 
 fn prompt_has_target_hint(normalized_data: &str) -> bool {
     normalized_data.contains('@') || normalized_data.contains("'s password:")
-}
-
-fn ssh_prompt_target(session: &SavedSession) -> String {
-    let host = session.host.trim();
-    let username = session.username.trim();
-    if username.is_empty() {
-        host.to_string()
-    } else {
-        format!("{username}@{host}")
-    }
 }
 
 fn target_host(target: &str) -> Option<&str> {

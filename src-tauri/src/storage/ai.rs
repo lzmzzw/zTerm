@@ -10,7 +10,7 @@ use crate::{
         RiskLevel,
     },
     models::session::{effective_rdp_username, SavedSessionDraft, SessionType},
-    storage::sqlite::SqliteStore,
+    storage::sqlite::{decode_enum_col, decode_json_col, encode_json, SqliteStore},
     time::now_ms,
     validation::required_text,
 };
@@ -20,6 +20,18 @@ pub const AI_TOOL_PENDING_TABLE: &str = "ai_tool_pending";
 pub const AI_TOOL_AUDITS_TABLE: &str = "ai_tool_audits";
 pub const AI_TOOL_PENDING_TTL_MS: i64 = 15 * 60 * 1000;
 const PENDING_CONNECTION_OPERATION_KEY: &str = "_ai_connection_operation";
+const AI_TOOL_PENDING_SELECT: &str = "
+    select id, tool_id, tool_title, risk_level, arguments_summary, target_summary, risk_summary,
+           requires_confirmation, requires_secret_input, secret_input_label, status,
+           created_at_ms, run_id, step_id, reason, requested_by, arguments_json
+    from ai_tool_pending
+";
+const AI_TOOL_AUDIT_SELECT: &str = "
+    select id, invocation_id, tool_id, tool_title, risk_level, arguments_summary,
+           risk_summary, status, result_summary, error, audit_context_json,
+           affected_domains_json, created_at_ms, completed_at_ms
+    from ai_tool_audits
+";
 
 pub fn get_ai_connection_approval_mode(
     store: &SqliteStore,
@@ -133,8 +145,8 @@ pub fn upsert_ai_tool_pending(
                 arguments_json,
                 pending.target_summary,
                 pending.risk_summary,
-                bool_to_i64(pending.requires_confirmation),
-                bool_to_i64(pending.requires_secret_input),
+                i64::from(pending.requires_confirmation),
+                i64::from(pending.requires_secret_input),
                 pending.secret_input_label,
                 pending.status.as_str(),
                 pending.reason,
@@ -162,15 +174,8 @@ pub fn list_ai_tool_pending(store: &SqliteStore) -> AppResult<Vec<AiToolPendingI
     let cutoff_ms = now_ms().saturating_sub(AI_TOOL_PENDING_TTL_MS);
     purge_expired_ai_tool_pending(store, cutoff_ms)?;
     store.with_connection(|connection| {
-        let mut statement = connection.prepare(
-            "
-            select id, tool_id, tool_title, risk_level, arguments_summary, target_summary, risk_summary,
-                   requires_confirmation, requires_secret_input, secret_input_label, status,
-                   created_at_ms, run_id, step_id, reason, requested_by, arguments_json
-            from ai_tool_pending
-            order by created_at_ms desc
-            ",
-        )?;
+        let mut statement =
+            connection.prepare(&format!("{AI_TOOL_PENDING_SELECT} order by created_at_ms desc"))?;
         let records = statement
             .query_map([], |row| {
                 map_ai_tool_pending_state(connection, row).map(|(pending, _)| pending)
@@ -196,18 +201,14 @@ pub fn find_ai_tool_pending_by_request(
     store.with_connection(|connection| {
         let pending = connection
             .query_row(
-                "
-                select id, tool_id, tool_title, risk_level, arguments_summary, target_summary,
-                       risk_summary, requires_confirmation, requires_secret_input,
-                       secret_input_label, status, created_at_ms, run_id, step_id, reason,
-                       requested_by, arguments_json
-                from ai_tool_pending
-                where tool_id = ?1 and requested_by = ?3
-                  and (arguments_json = ?2 or (?1 = 'sessions.save' and
-                       json_remove(arguments_json, ?4) = json_remove(?2, ?4)))
-                order by created_at_ms desc
-                limit 1
-                ",
+                &format!(
+                    "{AI_TOOL_PENDING_SELECT}
+                     where tool_id = ?1 and requested_by = ?3
+                       and (arguments_json = ?2 or (?1 = 'sessions.save' and
+                            json_remove(arguments_json, ?4) = json_remove(?2, ?4)))
+                     order by created_at_ms desc
+                     limit 1"
+                ),
                 params![tool_id, arguments_json, requested_by, operation_path],
                 |row| map_ai_tool_pending_state(connection, row).map(|(pending, _)| pending),
             )
@@ -224,13 +225,7 @@ pub fn get_ai_tool_pending_state(
     store.with_connection(|connection| {
         connection
             .query_row(
-                "
-                select id, tool_id, tool_title, risk_level, arguments_summary, target_summary, risk_summary,
-                       requires_confirmation, requires_secret_input, secret_input_label, status,
-                       created_at_ms, run_id, step_id, reason, requested_by, arguments_json
-                from ai_tool_pending
-                where id = ?1
-                ",
+                &format!("{AI_TOOL_PENDING_SELECT} where id = ?1"),
                 [&id],
                 |row| map_ai_tool_pending_state(connection, row),
             )
@@ -311,8 +306,7 @@ pub fn insert_ai_tool_audit(store: &SqliteStore, audit: &AiToolAuditRecord) -> A
                 audit.result_summary,
                 audit.error,
                 audit.audit_context_json,
-                serde_json::to_string(&audit.affected_domains)
-                    .map_err(|error| AppError::storage(error.to_string()))?,
+                encode_json(&audit.affected_domains)?,
                 audit.created_at_ms,
                 audit.completed_at_ms,
             ],
@@ -324,16 +318,9 @@ pub fn insert_ai_tool_audit(store: &SqliteStore, audit: &AiToolAuditRecord) -> A
 pub fn list_ai_tool_audits(store: &SqliteStore, limit: usize) -> AppResult<Vec<AiToolAuditRecord>> {
     let limit = limit.clamp(1, 100);
     store.with_connection(|connection| {
-        let mut statement = connection.prepare(
-            "
-            select id, invocation_id, tool_id, tool_title, risk_level, arguments_summary,
-                   risk_summary, status, result_summary, error, audit_context_json,
-                   affected_domains_json, created_at_ms, completed_at_ms
-            from ai_tool_audits
-            order by completed_at_ms desc
-            limit ?1
-            ",
-        )?;
+        let mut statement = connection.prepare(&format!(
+            "{AI_TOOL_AUDIT_SELECT} order by completed_at_ms desc limit ?1"
+        ))?;
         let records = statement
             .query_map([limit as i64], map_ai_tool_audit)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -349,15 +336,9 @@ pub fn get_ai_tool_audit_by_invocation_id(
     store.with_connection(|connection| {
         let audit = connection
             .query_row(
-                "
-                select id, invocation_id, tool_id, tool_title, risk_level, arguments_summary,
-                       risk_summary, status, result_summary, error, audit_context_json,
-                       affected_domains_json, created_at_ms, completed_at_ms
-                from ai_tool_audits
-                where invocation_id = ?1
-                order by completed_at_ms desc
-                limit 1
-                ",
+                &format!(
+                    "{AI_TOOL_AUDIT_SELECT} where invocation_id = ?1 order by completed_at_ms desc limit 1"
+                ),
                 [&invocation_id],
                 map_ai_tool_audit,
             )
@@ -392,14 +373,11 @@ fn validate_persisted_ssh_session(
 }
 
 fn map_ai_tool_pending(row: &Row<'_>) -> rusqlite::Result<AiToolPendingInvocation> {
-    let risk_value: String = row.get(3)?;
-    let status_value: String = row.get(10)?;
     Ok(AiToolPendingInvocation {
         id: row.get(0)?,
         tool_id: row.get(1)?,
         tool_title: row.get(2)?,
-        risk_level: RiskLevel::from_db(&risk_value)
-            .ok_or_else(|| conversion_error(3, format!("invalid MCP tool risk: {risk_value}")))?,
+        risk_level: decode_enum_col(row, 3, "MCP tool risk", RiskLevel::from_db)?,
         arguments_summary: row.get(4)?,
         target_summary: row.get(5)?,
         connection_context: None,
@@ -407,9 +385,7 @@ fn map_ai_tool_pending(row: &Row<'_>) -> rusqlite::Result<AiToolPendingInvocatio
         requires_confirmation: row.get::<_, i64>(7)? != 0,
         requires_secret_input: row.get::<_, i64>(8)? != 0,
         secret_input_label: row.get(9)?,
-        status: AiToolInvocationStatus::from_db(&status_value).ok_or_else(|| {
-            conversion_error(10, format!("invalid MCP tool status: {status_value}"))
-        })?,
+        status: decode_enum_col(row, 10, "MCP tool status", AiToolInvocationStatus::from_db)?,
         created_at_ms: row.get(11)?,
         run_id: row.get(12)?,
         step_id: row.get(13)?,
@@ -423,9 +399,7 @@ fn map_ai_tool_pending_state(
     row: &Row<'_>,
 ) -> rusqlite::Result<(AiToolPendingInvocation, Value)> {
     let mut pending = map_ai_tool_pending(row)?;
-    let arguments = serde_json::from_str(&row.get::<_, String>(16)?).map_err(|error| {
-        conversion_error(16, format!("invalid MCP tool arguments json: {error}"))
-    })?;
+    let arguments = decode_json_col(row, 16)?;
     populate_connection_context(connection, &mut pending, &arguments)?;
     Ok((pending, arguments))
 }
@@ -488,40 +462,20 @@ fn populate_connection_context(
 }
 
 fn map_ai_tool_audit(row: &Row<'_>) -> rusqlite::Result<AiToolAuditRecord> {
-    let risk_value: String = row.get(4)?;
-    let status_value: String = row.get(7)?;
     Ok(AiToolAuditRecord {
         id: row.get(0)?,
         invocation_id: row.get(1)?,
         tool_id: row.get(2)?,
         tool_title: row.get(3)?,
-        risk_level: RiskLevel::from_db(&risk_value)
-            .ok_or_else(|| conversion_error(4, format!("invalid MCP tool risk: {risk_value}")))?,
+        risk_level: decode_enum_col(row, 4, "MCP tool risk", RiskLevel::from_db)?,
         arguments_summary: row.get(5)?,
         risk_summary: row.get(6)?,
-        status: AiToolInvocationStatus::from_db(&status_value).ok_or_else(|| {
-            conversion_error(7, format!("invalid MCP tool status: {status_value}"))
-        })?,
+        status: decode_enum_col(row, 7, "MCP tool status", AiToolInvocationStatus::from_db)?,
         result_summary: row.get(8)?,
         error: row.get(9)?,
         audit_context_json: row.get(10)?,
-        affected_domains: serde_json::from_str::<Vec<String>>(row.get::<_, String>(11)?.as_str())
-            .map_err(|error| {
-            conversion_error(11, format!("invalid string array json: {error}"))
-        })?,
+        affected_domains: decode_json_col(row, 11)?,
         created_at_ms: row.get(12)?,
         completed_at_ms: row.get(13)?,
     })
-}
-
-fn conversion_error(column: usize, message: String) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        column,
-        rusqlite::types::Type::Text,
-        Box::new(AppError::storage(message)),
-    )
-}
-
-fn bool_to_i64(value: bool) -> i64 {
-    i64::from(value)
 }

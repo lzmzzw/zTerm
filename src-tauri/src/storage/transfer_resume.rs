@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{AppError, AppResult},
-    storage::{kv::JsonKvRepo, sqlite::SqliteStore},
+    storage::{
+        kv::JsonKvRepo,
+        sqlite::{encode_json, SqliteStore},
+    },
 };
 
 const TRANSFER_RESUME_REPO: JsonKvRepo = JsonKvRepo {
@@ -45,7 +48,7 @@ pub fn save(
     task_id: &str,
     manifest: &TransferResumeManifest,
 ) -> AppResult<()> {
-    let json = serde_json::to_string(manifest).map_err(|e| AppError::storage(e.to_string()))?;
+    let json = encode_json(manifest)?;
     store.write_transaction(|tx| {
         let changed = tx.execute(
             "insert into transfer_resume(task_id, phase, manifest_json) values (?1, 'copying', ?2)

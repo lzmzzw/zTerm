@@ -1,4 +1,6 @@
 // Author: Liz
+mod common;
+
 use std::{
     fs,
     sync::{
@@ -22,10 +24,10 @@ use zterm_lib::{
     error::AppResult,
     models::{
         ai::{
-            AiToolConfirmRequest, AiToolFrontendActionEvent, AiToolInvocationStatus,
-            AiToolPrepareRequest, AiToolSecretInputs,
+            AiApprovalMode, AiToolFrontendActionEvent, AiToolInvocationStatus,
+            AiToolPrepareRequest,
         },
-        session::{AuthMode, SavedSessionDraft, SessionGroupDraft, SessionType},
+        session::{AuthMode, SavedSessionDraft},
         settings::McpSettings,
         terminal::{RuntimeSessionInfo, RuntimeSessionKind},
     },
@@ -33,8 +35,7 @@ use zterm_lib::{
         ai_tool_service::{AiToolCommandWriter, AiToolService},
         credential_service::{CredentialService, MemorySecretStore},
         mcp_service::{
-            handle_http_request, mcp_tool_catalog, AgentMcpBinding, McpHttpRequest, McpService,
-            DEFAULT_MCP_PORT,
+            handle_http_request, mcp_tool_catalog, McpHttpRequest, McpService, DEFAULT_MCP_PORT,
         },
     },
     storage::{
@@ -55,30 +56,20 @@ impl AiToolCommandWriter for FakeToolWriter {
 
     fn list_terminals(&self) -> AppResult<Vec<RuntimeSessionInfo>> {
         Ok(vec![
-            RuntimeSessionInfo {
-                runtime_session_id: "runtime-1".to_string(),
-                saved_session_id: Some("session-1".to_string()),
-                history_scope_kind: None,
-                history_scope_id: None,
-                pane_id: "pane-1".to_string(),
-                title: "Production".to_string(),
-                kind: RuntimeSessionKind::Ssh,
-                initial_cwd: None,
-                cols: 120,
-                rows: 32,
-            },
-            RuntimeSessionInfo {
-                runtime_session_id: "runtime-local".to_string(),
-                saved_session_id: None,
-                history_scope_kind: None,
-                history_scope_id: None,
-                pane_id: "pane-2".to_string(),
-                title: "PowerShell".to_string(),
-                kind: RuntimeSessionKind::Local,
-                initial_cwd: None,
-                cols: 120,
-                rows: 32,
-            },
+            common::runtime_session_info(
+                "runtime-1",
+                Some("session-1"),
+                RuntimeSessionKind::Ssh,
+                "pane-1",
+                "Production",
+            ),
+            common::runtime_session_info(
+                "runtime-local",
+                None,
+                RuntimeSessionKind::Local,
+                "pane-2",
+                "PowerShell",
+            ),
         ])
     }
 
@@ -210,18 +201,13 @@ impl AiToolCommandWriter for MutableToolWriter {
 }
 
 fn ssh_runtime(runtime_session_id: &str, saved_session_id: &str) -> RuntimeSessionInfo {
-    RuntimeSessionInfo {
-        runtime_session_id: runtime_session_id.to_string(),
-        saved_session_id: Some(saved_session_id.to_string()),
-        history_scope_kind: None,
-        history_scope_id: None,
-        pane_id: format!("pane-{runtime_session_id}"),
-        title: runtime_session_id.to_string(),
-        kind: RuntimeSessionKind::Ssh,
-        initial_cwd: None,
-        cols: 120,
-        rows: 32,
-    }
+    common::runtime_session_info(
+        runtime_session_id,
+        Some(saved_session_id),
+        RuntimeSessionKind::Ssh,
+        &format!("pane-{runtime_session_id}"),
+        runtime_session_id,
+    )
 }
 
 fn ssh_container_runtime(runtime_session_id: &str, saved_session_id: &str) -> RuntimeSessionInfo {
@@ -229,6 +215,27 @@ fn ssh_container_runtime(runtime_session_id: &str, saved_session_id: &str) -> Ru
         kind: RuntimeSessionKind::SshContainer,
         ..ssh_runtime(runtime_session_id, saved_session_id)
     }
+}
+
+fn parse_endpoint_port(endpoint: &str) -> u16 {
+    endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|endpoint| endpoint.strip_suffix("/mcp"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .expect("endpoint port")
+}
+
+async fn post_rpc(client: &reqwest::Client, endpoint: &str, token: &str, body: Value) -> Value {
+    client
+        .post(endpoint)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .expect("MCP HTTP request should send")
+        .json::<Value>()
+        .await
+        .expect("MCP HTTP response should be JSON")
 }
 
 async fn call_sidebar_tool(
@@ -239,26 +246,81 @@ async fn call_sidebar_tool(
     name: &str,
     arguments: Value,
 ) -> Value {
-    client
-        .post(endpoint)
-        .bearer_auth(token)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments }
-        }))
-        .send()
-        .await
-        .expect("sidebar MCP request should send")
-        .json::<Value>()
-        .await
-        .expect("sidebar MCP response should be JSON")
+    post_rpc(client, endpoint, token, common::rpc_tool_call(id, name, arguments)).await
+}
+
+async fn call_http_json(store: &Arc<SqliteStore>, tools: &AiToolService, body: Value) -> Value {
+    let response = handle_http_request(
+        Arc::clone(store),
+        tools.clone(),
+        "token-1",
+        authed_request(body),
+    )
+    .await
+    .expect("MCP HTTP request should handle");
+    assert_eq!(response.status, 200);
+    serde_json::from_slice(&response.body).expect("json body")
+}
+
+async fn call_http_tool(
+    store: &Arc<SqliteStore>,
+    tools: &AiToolService,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> (Vec<u8>, Value) {
+    let response = handle_http_request(
+        Arc::clone(store),
+        tools.clone(),
+        "token-1",
+        authed_request(common::rpc_tool_call(id, name, arguments)),
+    )
+    .await
+    .expect("tools/call should handle");
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    (response.body, body)
+}
+
+async fn call_http_tool_async_raw(
+    store: &Arc<SqliteStore>,
+    tools: &AiToolService,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> (Vec<u8>, Value) {
+    let response = handle_http_request(
+        Arc::clone(store),
+        tools.clone(),
+        "token-1",
+        authed_async_request(common::rpc_tool_call(id, name, arguments)),
+    )
+    .await
+    .expect("async tools/call should handle");
+    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    (response.body, body)
+}
+
+async fn wait_for_pending_tool(store: &SqliteStore, tools: &AiToolService, tool_id: &str) -> String {
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(pending) = tools
+                .list_pending(store)
+                .expect("pending tools should list")
+                .into_iter()
+                .find(|pending| pending.tool_id == tool_id)
+            {
+                break pending.id;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("tool should become pending")
 }
 
 #[tokio::test]
 async fn mcp_http_handler_rejects_missing_bearer_and_bad_origin() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
 
     let missing_auth = handle_http_request(
@@ -293,19 +355,15 @@ async fn mcp_http_handler_rejects_missing_bearer_and_bad_origin() {
 
 #[tokio::test]
 async fn mcp_http_handler_supports_initialize_tools_list_and_pending_tool_call() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
 
-    let initialize = handle_http_request(
-        Arc::clone(&store),
-        tools.clone(),
-        "token-1",
-        authed_request(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})),
+    let initialize_body = call_http_json(
+        &store,
+        &tools,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
     )
-    .await
-    .expect("initialize should handle");
-    assert_eq!(initialize.status, 200);
-    let initialize_body: Value = serde_json::from_slice(&initialize.body).expect("json body");
+    .await;
     assert_eq!(initialize_body["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(
         initialize_body["result"]["serverInfo"]["name"],
@@ -330,18 +388,14 @@ async fn mcp_http_handler_supports_initialize_tools_list_and_pending_tool_call()
     assert_eq!(initialized.status, 202);
     assert!(initialized.body.is_empty());
 
-    let list = handle_http_request(
-        Arc::clone(&store),
-        tools.clone(),
-        "token-1",
-        authed_request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})),
+    let list_body = call_http_json(
+        &store,
+        &tools,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     )
-    .await
-    .expect("tools/list should handle");
-    let list_body: Value = serde_json::from_slice(&list.body).expect("json body");
-    let tool_names = list_body["result"]["tools"]
-        .as_array()
-        .expect("tools")
+    .await;
+    let listed_tools = list_body["result"]["tools"].as_array().expect("tools");
+    let tool_names = listed_tools
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect::<Vec<_>>();
@@ -361,29 +415,19 @@ async fn mcp_http_handler_supports_initialize_tools_list_and_pending_tool_call()
             "transfer.list",
         ]
     );
-    let listed_tools = list_body["result"]["tools"].as_array().expect("tools");
     for tool in listed_tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_ne!(tool["inputSchema"]["properties"], json!({}));
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     }
-    let call = handle_http_request(
-        store,
-        tools,
-        "token-1",
-        authed_request(json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/call",
-            "params": {
-                "name": "sessions.delete",
-                "arguments": { "id": "missing-session" }
-            }
-        })),
+    let (_, call_body) = call_http_tool(
+        &store,
+        &tools,
+        3,
+        "sessions.delete",
+        json!({ "id": "missing-session" }),
     )
-    .await
-    .expect("tools/call should handle");
-    let call_body: Value = serde_json::from_slice(&call.body).expect("json body");
+    .await;
     assert_eq!(call_body["error"]["code"], -32601);
     assert!(call_body["error"]["message"]
         .as_str()
@@ -393,9 +437,9 @@ async fn mcp_http_handler_supports_initialize_tools_list_and_pending_tool_call()
 
 #[tokio::test]
 async fn mcp_service_binds_localhost_and_serves_json_rpc() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let service = McpService::with_secret_store(Arc::new(MemorySecretStore::default()));
+    let service = common::new_memory_mcp_service();
     let status = service
         .start(store, tools, Some(0))
         .await
@@ -425,11 +469,9 @@ async fn mcp_service_binds_localhost_and_serves_json_rpc() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_mcp_starts_share_one_listener_and_concurrent_stops_wait_for_it() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let service = Arc::new(McpService::with_secret_store(Arc::new(
-        MemorySecretStore::default(),
-    )));
+    let service = Arc::new(common::new_memory_mcp_service());
 
     let mut starts = Vec::new();
     for _ in 0..12 {
@@ -467,20 +509,14 @@ async fn concurrent_mcp_starts_share_one_listener_and_concurrent_stops_wait_for_
 
 #[tokio::test]
 async fn stopped_mcp_listener_releases_port_for_immediate_restart() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let service = McpService::with_secret_store(Arc::new(MemorySecretStore::default()));
+    let service = common::new_memory_mcp_service();
     let first = service
         .ensure_running(Arc::clone(&store), tools.clone(), Some(0))
         .await
         .expect("first MCP start should succeed");
-    let port = first
-        .endpoint
-        .as_deref()
-        .and_then(|endpoint| endpoint.strip_prefix("http://127.0.0.1:"))
-        .and_then(|endpoint| endpoint.strip_suffix("/mcp"))
-        .and_then(|port| port.parse::<u16>().ok())
-        .expect("ephemeral endpoint port");
+    let port = parse_endpoint_port(first.endpoint.as_deref().expect("ephemeral endpoint"));
 
     service
         .stop_and_wait()
@@ -504,21 +540,17 @@ async fn stopped_mcp_listener_releases_port_for_immediate_restart() {
 
 #[tokio::test]
 async fn disabling_mcp_cancels_preaccepted_request_before_tool_execution() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let writer = Arc::new(CountingToolWriter::default());
     let tools = AiToolService::with_writer(writer.clone());
-    let service = McpService::with_secret_store(Arc::new(MemorySecretStore::default()));
+    let service = common::new_memory_mcp_service();
     let status = service
         .ensure_running(store, tools, Some(0))
         .await
         .expect("MCP start should succeed");
     let endpoint = status.endpoint.expect("endpoint");
     let token = status.token.expect("token");
-    let port = endpoint
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|endpoint| endpoint.strip_suffix("/mcp"))
-        .and_then(|port| port.parse::<u16>().ok())
-        .expect("endpoint port");
+    let port = parse_endpoint_port(&endpoint);
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("client should connect");
@@ -559,55 +591,43 @@ async fn disabling_mcp_cancels_preaccepted_request_before_tool_execution() {
 
 #[tokio::test]
 async fn sidebar_agent_token_is_scoped_to_visible_ssh_terminals() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     save_session(
         store.as_ref(),
-        SavedSessionDraft {
-            id: Some("session-1".to_string()),
-            name: "Production".to_string(),
-            session_type: SessionType::Ssh,
-            group_id: None,
-            host: "ssh.example.test".to_string(),
-            port: 22,
-            username: "ops".to_string(),
-            auth_mode: AuthMode::None,
-            credential_ref: None,
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            ssh_options: None,
-            rdp_options: None,
-            local_options: None,
-            ftp_options: None,
-        },
+        common::ssh_session_draft(
+            Some("session-1"),
+            "Production",
+            "ssh.example.test",
+            "ops",
+            AuthMode::None,
+            None,
+        ),
     )
     .expect("SSH session should save");
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let service = McpService::with_secret_store(Arc::new(MemorySecretStore::default()));
+    let service = common::new_memory_mcp_service();
     service
         .start(store, tools, Some(0))
         .await
         .expect("mcp service should start");
     let access = service
-        .register_agent_binding(AgentMcpBinding {
-            agent_session_id: "agent-1".to_string(),
-            runtime_session_id: "runtime-1".to_string(),
-            saved_session_id: Some("session-1".to_string()),
-            target_runtime_kind: RuntimeSessionKind::Ssh,
-            target_label: "Production".to_string(),
-        })
+        .register_agent_binding(common::agent_binding(
+            "agent-1",
+            "runtime-1",
+            Some("session-1"),
+            RuntimeSessionKind::Ssh,
+            "Production",
+        ))
         .expect("agent binding should register");
 
     let client = reqwest::Client::new();
-    let initialize = client
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize"}))
-        .send()
-        .await
-        .expect("initialize should send");
-    assert_eq!(initialize.status(), StatusCode::OK);
-    let initialize_body = initialize.json::<Value>().await.expect("initialize JSON");
+    let initialize_body = post_rpc(
+        &client,
+        &access.endpoint,
+        &access.token,
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize"}),
+    )
+    .await;
     assert_eq!(
         initialize_body["result"]["serverInfo"]["name"],
         "zTerm Visible Terminal"
@@ -630,28 +650,22 @@ async fn sidebar_agent_token_is_scoped_to_visible_ssh_terminals() {
     assert_eq!(initialized.status(), StatusCode::ACCEPTED);
     assert_eq!(initialized.bytes().await.expect("empty body").len(), 0);
 
-    let listed = client
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
-        .send()
-        .await
-        .expect("tools/list should send")
-        .json::<Value>()
-        .await
-        .expect("tools/list JSON");
-    let read_schema = &listed["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let listed = post_rpc(
+        &client,
+        &access.endpoint,
+        &access.token,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let listed_tools = listed["result"]["tools"].as_array().expect("tools");
+    let read_schema = &listed_tools
         .iter()
         .find(|tool| tool["name"] == "terminal.read")
         .unwrap()["inputSchema"]["properties"]["max_chars"];
     assert_eq!(read_schema["minimum"], 1);
     assert_eq!(read_schema["default"], 4000);
     assert!(read_schema.get("maximum").is_none());
-    let names = listed["result"]["tools"]
-        .as_array()
-        .expect("tools")
+    let names = listed_tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect::<Vec<_>>();
@@ -667,94 +681,64 @@ async fn sidebar_agent_token_is_scoped_to_visible_ssh_terminals() {
         ]
     );
 
-    let sessions = client
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({
-            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
-            "params": { "name": "sessions.list", "arguments": {} }
-        }))
-        .send()
-        .await
-        .expect("sessions.list should send")
-        .json::<Value>()
-        .await
-        .expect("sessions.list JSON");
+    let sessions = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        10,
+        "sessions.list",
+        json!({}),
+    )
+    .await;
     assert_eq!(
         sessions["result"]["structuredContent"]["result"]["sessions"][0]["id"],
         "session-1"
     );
 
-    let terminals = client
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({
-            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
-            "params": { "name": "terminal.list", "arguments": {} }
-        }))
-        .send()
-        .await
-        .expect("terminal.list should send")
-        .json::<Value>()
-        .await
-        .expect("terminal.list JSON");
+    let terminals = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        11,
+        "terminal.list",
+        json!({}),
+    )
+    .await;
+    let terminal_result = &terminals["result"]["structuredContent"]["result"];
+    assert_eq!(terminal_result["terminals"][0]["runtime_session_id"], "runtime-1");
     assert_eq!(
-        terminals["result"]["structuredContent"]["result"]["terminals"][0]["runtime_session_id"],
-        "runtime-1"
-    );
-    assert_eq!(
-        terminals["result"]["structuredContent"]["result"]["terminals"]
+        terminal_result["terminals"]
             .as_array()
             .expect("visible SSH terminals")
             .len(),
         1
     );
-
-    assert!(terminals["result"]["structuredContent"]["result"]
+    assert!(terminal_result
         .as_object()
         .unwrap()
         .contains_key("active_runtime_session_id"));
-    assert!(
-        terminals["result"]["structuredContent"]["result"]["active_runtime_session_id"].is_null()
-    );
+    assert!(terminal_result["active_runtime_session_id"].is_null());
 
-    let opened = client
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({
-            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
-            "params": {
-                "name": "terminal.open",
-                "arguments": {
-                    "saved_session_id": "session-1",
-                    "placement": "split_horizontal"
-                }
-            }
-        }))
-        .send()
-        .await
-        .expect("terminal.open should send")
-        .json::<Value>()
-        .await
-        .expect("terminal.open JSON");
+    let opened = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        12,
+        "terminal.open",
+        json!({ "saved_session_id": "session-1", "placement": "split_horizontal" }),
+    )
+    .await;
     assert_eq!(opened["result"]["structuredContent"]["status"], "succeeded");
 
-    let read = client
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {
-                "name": "terminal.read",
-                "arguments": { "runtime_session_id": "runtime-1" }
-            }
-        }))
-        .send()
-        .await
-        .expect("terminal.read should send")
-        .json::<Value>()
-        .await
-        .expect("terminal.read JSON");
+    let read = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        2,
+        "terminal.read",
+        json!({ "runtime_session_id": "runtime-1" }),
+    )
+    .await;
     assert_eq!(
         read["result"]["structuredContent"]["result"]["runtime_session_id"],
         "runtime-1"
@@ -777,37 +761,26 @@ async fn sidebar_agent_token_is_scoped_to_visible_ssh_terminals() {
         );
     }
 
-    let local_rejected = client
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({
-            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
-            "params": {
-                "name": "terminal.read",
-                "arguments": { "runtime_session_id": "runtime-local" }
-            }
-        }))
-        .send()
-        .await
-        .expect("local terminal rejection should send")
-        .json::<Value>()
-        .await
-        .expect("local terminal rejection JSON");
+    let local_rejected = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        13,
+        "terminal.read",
+        json!({ "runtime_session_id": "runtime-local" }),
+    )
+    .await;
     assert_eq!(local_rejected["error"]["code"], -32602);
 
-    let rejected = client
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({
-            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": { "name": "ssh.execute", "arguments": { "script": "pwd" } }
-        }))
-        .send()
-        .await
-        .expect("ssh.execute rejection should send")
-        .json::<Value>()
-        .await
-        .expect("ssh.execute rejection JSON");
+    let rejected = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        3,
+        "ssh.execute",
+        json!({ "script": "pwd" }),
+    )
+    .await;
     assert_eq!(rejected["error"]["code"], -32601);
 
     service.stop_and_wait().await.expect("service should stop");
@@ -815,7 +788,7 @@ async fn sidebar_agent_token_is_scoped_to_visible_ssh_terminals() {
 
 #[tokio::test]
 async fn sidebar_current_terminal_tracks_focus_without_retargeting_bound_commands() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = common::open_memory_store();
     let writer = Arc::new(MutableToolWriter::default());
     let first = ssh_runtime("first", "shared");
     let second = ssh_runtime("second", "shared");
@@ -826,16 +799,16 @@ async fn sidebar_current_terminal_tracks_focus_without_retargeting_bound_command
     };
     writer.set_terminals(vec![first.clone(), second.clone(), container, local]);
     let tools = AiToolService::with_writer(writer.clone());
-    let service = McpService::with_secret_store(Arc::new(MemorySecretStore::default()));
+    let service = common::new_memory_mcp_service();
     service.start(store, tools.clone(), Some(0)).await.unwrap();
     let access = service
-        .register_agent_binding(AgentMcpBinding {
-            agent_session_id: "focus-test".into(),
-            runtime_session_id: "first".into(),
-            saved_session_id: Some("shared".into()),
-            target_runtime_kind: RuntimeSessionKind::Ssh,
-            target_label: "shared".into(),
-        })
+        .register_agent_binding(common::agent_binding(
+            "focus-test",
+            "first",
+            Some("shared"),
+            RuntimeSessionKind::Ssh,
+            "shared",
+        ))
         .unwrap();
     let client = reqwest::Client::new();
     for target in ["first", "second", "container"] {
@@ -915,27 +888,17 @@ async fn sidebar_current_terminal_tracks_focus_without_retargeting_bound_command
 
 #[tokio::test]
 async fn sidebar_agent_default_runtime_falls_back_only_within_its_ssh_connection() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     save_session(
         store.as_ref(),
-        SavedSessionDraft {
-            id: Some("session-1".to_string()),
-            name: "Shared SSH".to_string(),
-            session_type: SessionType::Ssh,
-            group_id: None,
-            host: "ssh.example.test".to_string(),
-            port: 22,
-            username: "ops".to_string(),
-            auth_mode: AuthMode::None,
-            credential_ref: None,
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            ssh_options: None,
-            rdp_options: None,
-            local_options: None,
-            ftp_options: None,
-        },
+        common::ssh_session_draft(
+            Some("session-1"),
+            "Shared SSH",
+            "ssh.example.test",
+            "ops",
+            AuthMode::None,
+            None,
+        ),
     )
     .expect("SSH session should save");
     let writer = Arc::new(MutableToolWriter::default());
@@ -945,19 +908,19 @@ async fn sidebar_agent_default_runtime_falls_back_only_within_its_ssh_connection
         ssh_runtime("runtime-other", "session-2"),
     ]);
     let tools = AiToolService::with_writer(writer.clone());
-    let service = McpService::with_secret_store(Arc::new(MemorySecretStore::default()));
+    let service = common::new_memory_mcp_service();
     service
         .start(Arc::clone(&store), tools.clone(), Some(0))
         .await
         .expect("MCP service should start");
     let access = service
-        .register_agent_binding(AgentMcpBinding {
-            agent_session_id: "agent-shared-ssh".to_string(),
-            runtime_session_id: "runtime-original".to_string(),
-            saved_session_id: Some("session-1".to_string()),
-            target_runtime_kind: RuntimeSessionKind::Ssh,
-            target_label: "Shared SSH".to_string(),
-        })
+        .register_agent_binding(common::agent_binding(
+            "agent-shared-ssh",
+            "runtime-original",
+            Some("session-1"),
+            RuntimeSessionKind::Ssh,
+            "Shared SSH",
+        ))
         .expect("agent binding should register");
     let client = reqwest::Client::new();
 
@@ -1058,13 +1021,13 @@ async fn sidebar_agent_default_runtime_falls_back_only_within_its_ssh_connection
         ssh_runtime("runtime-fallback", "session-1"),
     ]);
     let container_access = service
-        .register_agent_binding(AgentMcpBinding {
-            agent_session_id: "agent-container".to_string(),
-            runtime_session_id: "container-original".to_string(),
-            saved_session_id: Some("session-1".to_string()),
-            target_runtime_kind: RuntimeSessionKind::SshContainer,
-            target_label: "Container SSH".to_string(),
-        })
+        .register_agent_binding(common::agent_binding(
+            "agent-container",
+            "container-original",
+            Some("session-1"),
+            RuntimeSessionKind::SshContainer,
+            "Container SSH",
+        ))
         .expect("container binding should register");
     let container_original = call_sidebar_tool(
         &client,
@@ -1094,7 +1057,7 @@ async fn sidebar_agent_default_runtime_falls_back_only_within_its_ssh_connection
     upsert_ai_connection_approval_policy(
         store.as_ref(),
         "session-1",
-        zterm_lib::models::ai::AiApprovalMode::RequestApproval,
+        AiApprovalMode::RequestApproval,
     )
     .expect("connection policy should save");
     let pending_client = reqwest::Client::new();
@@ -1111,36 +1074,14 @@ async fn sidebar_agent_default_runtime_falls_back_only_within_its_ssh_connection
         )
         .await
     });
-    let pending_id = timeout(Duration::from_secs(1), async {
-        loop {
-            if let Some(pending) = tools
-                .list_pending(store.as_ref())
-                .expect("pending tools should list")
-                .into_iter()
-                .find(|pending| pending.tool_id == "terminal.read")
-            {
-                break pending.id;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("fallback read should become pending");
+    let pending_id = wait_for_pending_tool(store.as_ref(), &tools, "terminal.read").await;
     let (_, pending_arguments) = get_ai_tool_pending_state(store.as_ref(), &pending_id)
         .expect("pending arguments should persist");
     assert_eq!(pending_arguments["runtime_session_id"], "runtime-fallback");
 
     writer.set_terminals(vec![ssh_runtime("runtime-other", "session-2")]);
     tools
-        .confirm(
-            store.as_ref(),
-            AiToolConfirmRequest {
-                invocation_id: pending_id,
-                approved: true,
-                audit_context_json: None,
-                secret_inputs: None,
-            },
-        )
+        .confirm(store.as_ref(), common::confirm_request(pending_id, true))
         .expect("approval should execute the resolved original target");
     let completed = pending_request
         .await
@@ -1160,21 +1101,21 @@ async fn sidebar_agent_default_runtime_falls_back_only_within_its_ssh_connection
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a locally logged-in Codex CLI and performs one model request"]
 async fn codex_cli_discovers_sidebar_tools_with_native_model_configuration() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let service = McpService::with_secret_store(Arc::new(MemorySecretStore::default()));
+    let service = common::new_memory_mcp_service();
     service
         .start(store, tools, Some(0))
         .await
         .expect("mcp service should start");
     let access = service
-        .register_agent_binding(AgentMcpBinding {
-            agent_session_id: "agent-codex-smoke".to_string(),
-            runtime_session_id: "runtime-1".to_string(),
-            saved_session_id: Some("session-1".to_string()),
-            target_runtime_kind: RuntimeSessionKind::Ssh,
-            target_label: "Codex smoke terminal".to_string(),
-        })
+        .register_agent_binding(common::agent_binding(
+            "agent-codex-smoke",
+            "runtime-1",
+            Some("session-1"),
+            RuntimeSessionKind::Ssh,
+            "Codex smoke terminal",
+        ))
         .expect("agent binding should register");
 
     let smoke_root = std::env::temp_dir().join(format!("zterm-codex-smoke-{}", Uuid::new_v4()));
@@ -1271,7 +1212,7 @@ fn visible_terminal_profile_rejects_local_runtimes() {
 #[tokio::test]
 async fn mcp_token_is_reused_and_rotation_persists_across_service_instances() {
     let secrets = Arc::new(MemorySecretStore::default());
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
 
     let first_service = McpService::with_secret_store(secrets.clone());
@@ -1316,7 +1257,7 @@ async fn mcp_token_is_reused_and_rotation_persists_across_service_instances() {
 
 #[tokio::test]
 async fn enabled_mcp_setting_starts_listener_without_opening_settings_page() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let mut settings = get_app_settings(store.as_ref()).expect("settings should load");
     let reserved = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("port should reserve");
     let port = reserved.local_addr().expect("local address").port();
@@ -1328,9 +1269,7 @@ async fn enabled_mcp_setting_starts_listener_without_opening_settings_page() {
     save_app_settings(store.as_ref(), settings).expect("settings should save");
 
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let service = Arc::new(McpService::with_secret_store(Arc::new(
-        MemorySecretStore::default(),
-    )));
+    let service = Arc::new(common::new_memory_mcp_service());
     let status = start_mcp_if_enabled(Arc::clone(&store), tools, Arc::clone(&service))
         .await
         .expect("enabled MCP should start");
@@ -1345,22 +1284,9 @@ async fn enabled_mcp_setting_starts_listener_without_opening_settings_page() {
 
 #[tokio::test]
 async fn headless_mcp_rejects_visible_terminal_listing() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let response = handle_http_request(
-        store,
-        tools,
-        "token-1",
-        authed_request(json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": { "name": "terminal.list", "arguments": {} }
-        })),
-    )
-    .await
-    .expect("terminal.list rejection should handle");
-    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    let (_, body) = call_http_tool(&store, &tools, 4, "terminal.list", json!({})).await;
     assert_eq!(body["error"]["code"], -32601);
     assert!(body["error"]["message"]
         .as_str()
@@ -1370,205 +1296,127 @@ async fn headless_mcp_rejects_visible_terminal_listing() {
 
 #[tokio::test]
 async fn mcp_rejects_plaintext_secrets_before_tool_preparation() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let response = handle_http_request(
-        store,
-        tools,
-        "token-1",
-        authed_request(json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "tools/call",
-            "params": {
-                "name": "sessions.save",
-                "arguments": {
-                    "draft": {
-                        "name": "secret-host",
-                        "type": "ssh",
-                        "host": "example.internal",
-                        "port": 22,
-                        "username": "ops",
-                        "auth_mode": "password",
-                        "password": "do-not-store"
-                    }
-                }
+    let (raw, body) = call_http_tool(
+        &store,
+        &tools,
+        5,
+        "sessions.save",
+        json!({
+            "draft": {
+                "name": "secret-host", "type": "ssh", "host": "example.internal",
+                "port": 22, "username": "ops", "auth_mode": "password", "password": "do-not-store"
             }
-        })),
+        }),
     )
-    .await
-    .expect("secret rejection should be a JSON-RPC response");
-    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    .await;
     assert_eq!(body["error"]["code"], -32602);
-    assert!(!String::from_utf8_lossy(&response.body).contains("do-not-store"));
+    assert!(!String::from_utf8_lossy(&raw).contains("do-not-store"));
 }
 
 #[tokio::test]
 async fn mcp_rejects_hidden_credential_reference_arguments() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let response = handle_http_request(
-        store,
-        tools,
-        "token-1",
-        authed_request(json!({
-            "jsonrpc": "2.0",
-            "id": 11,
-            "method": "tools/call",
-            "params": {
-                "name": "sessions.save",
-                "arguments": {
-                    "draft": {
-                        "name": "hidden-ref",
-                        "type": "ssh",
-                        "host": "example.internal",
-                        "port": 22,
-                        "username": "ops",
-                        "auth_mode": "password",
-                        "credential_ref": "credential-must-stay-private"
-                    }
-                }
+    let (raw, body) = call_http_tool(
+        &store,
+        &tools,
+        11,
+        "sessions.save",
+        json!({
+            "draft": {
+                "name": "hidden-ref", "type": "ssh", "host": "example.internal",
+                "port": 22, "username": "ops", "auth_mode": "password",
+                "credential_ref": "credential-must-stay-private"
             }
-        })),
+        }),
     )
-    .await
-    .expect("unknown argument should return JSON-RPC error");
-    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    .await;
     assert_eq!(body["error"]["code"], -32602);
     assert!(body["error"]["message"]
         .as_str()
         .expect("error message")
         .contains("unknown MCP tool argument"));
-    assert!(!String::from_utf8_lossy(&response.body).contains("credential-must-stay-private"));
+    assert!(!String::from_utf8_lossy(&raw).contains("credential-must-stay-private"));
 }
 
 #[tokio::test]
 async fn headless_mcp_rejects_visible_terminal_read_and_write() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let read = handle_http_request(
-        Arc::clone(&store),
-        tools.clone(),
-        "token-1",
-        authed_request(json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "tools/call",
-            "params": {
-                "name": "terminal.read",
-                "arguments": { "runtime_session_id": "runtime-1", "cursor": 10 }
-            }
-        })),
+    let (_, read_body) = call_http_tool(
+        &store,
+        &tools,
+        6,
+        "terminal.read",
+        json!({ "runtime_session_id": "runtime-1", "cursor": 10 }),
     )
-    .await
-    .expect("terminal.read rejection should handle");
-    let read_body: Value = serde_json::from_slice(&read.body).expect("json body");
+    .await;
     assert_eq!(read_body["error"]["code"], -32601);
 
-    let write = handle_http_request(
-        store,
-        tools,
-        "token-1",
-        authed_request(json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "tools/call",
-            "params": {
-                "name": "terminal.write",
-                "arguments": { "runtime_session_id": "runtime-1", "data": "pwd\r" }
-            }
-        })),
+    let (_, write_body) = call_http_tool(
+        &store,
+        &tools,
+        7,
+        "terminal.write",
+        json!({ "runtime_session_id": "runtime-1", "data": "pwd\r" }),
     )
-    .await
-    .expect("terminal.write rejection should handle");
-    let write_body: Value = serde_json::from_slice(&write.body).expect("json body");
+    .await;
     assert_eq!(write_body["error"]["code"], -32601);
 }
 
 #[tokio::test]
 async fn mcp_uses_the_target_ssh_connection_approval_policy() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     save_session(
         store.as_ref(),
-        SavedSessionDraft {
-            id: Some("session-1".to_string()),
-            name: "Policy SSH".to_string(),
-            session_type: SessionType::Ssh,
-            group_id: None,
-            host: "ssh.example.test".to_string(),
-            port: 22,
-            username: "ops".to_string(),
-            auth_mode: AuthMode::None,
-            credential_ref: None,
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            ssh_options: None,
-            rdp_options: None,
-            local_options: None,
-            ftp_options: None,
-        },
+        common::ssh_session_draft(
+            Some("session-1"),
+            "Policy SSH",
+            "ssh.example.test",
+            "ops",
+            AuthMode::None,
+            None,
+        ),
     )
     .expect("ssh session should save");
     upsert_ai_connection_approval_policy(
         store.as_ref(),
         "session-1",
-        zterm_lib::models::ai::AiApprovalMode::RequestApproval,
+        AiApprovalMode::RequestApproval,
     )
     .expect("connection policy should save");
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let service = McpService::with_secret_store(Arc::new(MemorySecretStore::default()));
+    let service = common::new_memory_mcp_service();
     service
         .start(Arc::clone(&store), tools.clone(), Some(0))
         .await
         .expect("MCP service should start");
     let access = service
-        .register_agent_binding(AgentMcpBinding {
-            agent_session_id: "agent-policy".to_string(),
-            runtime_session_id: "runtime-1".to_string(),
-            saved_session_id: Some("session-1".to_string()),
-            target_runtime_kind: RuntimeSessionKind::Ssh,
-            target_label: "Policy SSH".to_string(),
-        })
+        .register_agent_binding(common::agent_binding(
+            "agent-policy",
+            "runtime-1",
+            Some("session-1"),
+            RuntimeSessionKind::Ssh,
+            "Policy SSH",
+        ))
         .expect("agent binding should register");
     let client = reqwest::Client::new();
     let endpoint = access.endpoint.clone();
     let token = access.token.clone();
     let pending_request = tokio::spawn(async move {
-        client
-            .post(endpoint)
-            .bearer_auth(token)
-            .json(&json!({
-                "jsonrpc": "2.0",
-                "id": 30,
-                "method": "tools/call",
-                "params": {
-                    "name": "terminal.read",
-                    "arguments": { "runtime_session_id": "runtime-1" }
-                }
-            }))
-            .send()
-            .await
-            .expect("terminal.read should send")
-            .json::<Value>()
-            .await
-            .expect("terminal.read JSON")
+        call_sidebar_tool(
+            &client,
+            &endpoint,
+            &token,
+            30,
+            "terminal.read",
+            json!({ "runtime_session_id": "runtime-1" }),
+        )
+        .await
     });
-    let pending_id = timeout(Duration::from_secs(1), async {
-        loop {
-            if let Some(pending) = tools
-                .list_pending(store.as_ref())
-                .expect("pending tools should list")
-                .into_iter()
-                .find(|pending| pending.tool_id == "terminal.read")
-            {
-                break pending.id;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("terminal.read should become pending");
+    let pending_id = wait_for_pending_tool(store.as_ref(), &tools, "terminal.read").await;
     let (pending, arguments) = get_ai_tool_pending_state(store.as_ref(), &pending_id)
         .expect("resolved MCP pending arguments should persist");
     assert!(pending
@@ -1579,15 +1427,7 @@ async fn mcp_uses_the_target_ssh_connection_approval_policy() {
     assert_eq!(arguments["runtime_session_id"], "runtime-1");
 
     tools
-        .confirm(
-            store.as_ref(),
-            AiToolConfirmRequest {
-                invocation_id: pending_id,
-                approved: true,
-                audit_context_json: None,
-                secret_inputs: None,
-            },
-        )
+        .confirm(store.as_ref(), common::confirm_request(pending_id, true))
         .expect("zTerm approval should execute the original invocation");
     let approved_body = pending_request
         .await
@@ -1601,30 +1441,17 @@ async fn mcp_uses_the_target_ssh_connection_approval_policy() {
         "recent terminal output"
     );
 
-    upsert_ai_connection_approval_policy(
-        store.as_ref(),
-        "session-1",
-        zterm_lib::models::ai::AiApprovalMode::FullAccess,
+    upsert_ai_connection_approval_policy(store.as_ref(), "session-1", AiApprovalMode::FullAccess)
+        .expect("connection policy should update");
+    let executed_body = call_sidebar_tool(
+        &reqwest::Client::new(),
+        &access.endpoint,
+        &access.token,
+        31,
+        "terminal.read",
+        json!({ "runtime_session_id": "runtime-1" }),
     )
-    .expect("connection policy should update");
-    let executed_body = reqwest::Client::new()
-        .post(&access.endpoint)
-        .bearer_auth(&access.token)
-        .json(&json!({
-            "jsonrpc": "2.0",
-            "id": 31,
-            "method": "tools/call",
-            "params": {
-                "name": "terminal.read",
-                "arguments": { "runtime_session_id": "runtime-1" }
-            }
-        }))
-        .send()
-        .await
-        .expect("terminal.read should send")
-        .json::<Value>()
-        .await
-        .expect("terminal.read JSON");
+    .await;
     assert_eq!(
         executed_body["result"]["structuredContent"]["status"],
         "succeeded"
@@ -1634,72 +1461,45 @@ async fn mcp_uses_the_target_ssh_connection_approval_policy() {
 
 #[tokio::test]
 async fn mcp_session_save_reuses_auth_without_exposing_credential_reference() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let source = save_session(
         store.as_ref(),
-        SavedSessionDraft {
-            id: Some("source-session".to_string()),
-            name: "Source".to_string(),
-            session_type: SessionType::Ssh,
-            group_id: None,
-            host: "source.internal".to_string(),
-            port: 22,
-            username: "ops".to_string(),
-            auth_mode: AuthMode::Password,
-            credential_ref: Some("credential-source".to_string()),
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            ssh_options: None,
-            rdp_options: None,
-            local_options: None,
-            ftp_options: None,
-        },
+        common::ssh_session_draft(
+            Some("source-session"),
+            "Source",
+            "source.internal",
+            "ops",
+            AuthMode::Password,
+            Some("credential-source".to_string()),
+        ),
     )
     .expect("source session should save");
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let response = handle_http_request(
-        Arc::clone(&store),
-        tools.clone(),
-        "token-1",
-        authed_async_request(json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "tools/call",
-            "params": {
-                "name": "sessions.save",
-                "arguments": {
-                    "draft": {
-                        "name": "Target",
-                        "type": "ssh",
-                        "host": "target.internal",
-                        "port": 22,
-                        "username": "ops"
-                    },
-                    "reuse_auth_from_session_id": source.id
-                }
-            }
-        })),
+    let (raw, body) = call_http_tool_async_raw(
+        &store,
+        &tools,
+        8,
+        "sessions.save",
+        json!({
+            "draft": {
+                "name": "Target", "type": "ssh", "host": "target.internal",
+                "port": 22, "username": "ops"
+            },
+            "reuse_auth_from_session_id": source.id
+        }),
     )
-    .await
-    .expect("sessions.save should handle");
-    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    .await;
     assert_eq!(body["result"]["structuredContent"]["status"], "pending");
     assert_eq!(body["result"]["structuredContent"]["risk_level"], "high");
     let invocation_id = body["result"]["structuredContent"]["invocation_id"]
         .as_str()
         .expect("invocation id")
         .to_string();
-    assert!(!String::from_utf8_lossy(&response.body).contains("credential-source"));
+    assert!(!String::from_utf8_lossy(&raw).contains("credential-source"));
     let audit = tools
         .confirm(
             store.as_ref(),
-            AiToolConfirmRequest {
-                invocation_id: invocation_id.clone(),
-                approved: true,
-                audit_context_json: None,
-                secret_inputs: None,
-            },
+            common::confirm_request(invocation_id.clone(), true),
         )
         .expect("confirmed reuse_auth_from_session_id should succeed");
     assert_eq!(audit.status, AiToolInvocationStatus::Succeeded);
@@ -1722,41 +1522,13 @@ async fn call_mcp_tool_async(
     name: &str,
     arguments: Value,
 ) -> Value {
-    let response = handle_http_request(
-        store.clone(),
-        tools.clone(),
-        "token-1",
-        authed_async_request(json!({
-            "jsonrpc": "2.0",
-            "id": 9,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments }
-        })),
-    )
-    .await
-    .expect("MCP request should return a response");
-    let body: Value = serde_json::from_slice(&response.body).expect("MCP JSON response");
+    let (_, body) = call_http_tool_async_raw(store, tools, 9, name, arguments).await;
     assert!(body.get("error").is_none(), "{body}");
     body["result"]["structuredContent"].clone()
 }
 
-fn password_confirmation(
-    invocation_id: &str,
-    approved: bool,
-    password: &str,
-) -> AiToolConfirmRequest {
-    AiToolConfirmRequest {
-        invocation_id: invocation_id.to_string(),
-        approved,
-        audit_context_json: None,
-        secret_inputs: Some(AiToolSecretInputs {
-            password: Some(password.to_string()),
-        }),
-    }
-}
-
 fn password_mcp_fixture() -> (Arc<SqliteStore>, AiToolService, CredentialService) {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let credentials =
         CredentialService::with_secret_store(store.clone(), Arc::new(MemorySecretStore::default()));
     let tools =
@@ -1803,17 +1575,7 @@ fn mcp_password_rdp_context_matches_effective_login_account() {
 #[tokio::test]
 async fn mcp_password_confirmations_bind_passwords_and_results_to_distinct_invocations() {
     let (store, tools, credentials) = password_mcp_fixture();
-    save_session_group(
-        &store,
-        SessionGroupDraft {
-            id: Some("test-servers".into()),
-            parent_id: None,
-            name: "Test Servers".into(),
-            expanded: true,
-            sort_order: 0,
-        },
-    )
-    .unwrap();
+    save_session_group(&store, common::group_draft(Some("test-servers"), "Test Servers")).unwrap();
 
     let ssh_draft = json!({"draft": {
         "name": "Fixture!Connection", "type": "ssh",
@@ -1889,7 +1651,7 @@ async fn mcp_password_confirmations_bind_passwords_and_results_to_distinct_invoc
     let ssh_password = "fixture-ssh-password";
     let rdp_password = "fixture-rdp-password";
     let rdp_audit = tools
-        .confirm(&store, password_confirmation(rdp_id, true, rdp_password))
+        .confirm(&store, common::secret_confirm_request(rdp_id, true, rdp_password))
         .unwrap();
     assert_eq!(rdp_audit.status, AiToolInvocationStatus::Succeeded);
     assert_eq!(tools.list_pending(&store).unwrap()[0].id, ssh_id);
@@ -1897,12 +1659,12 @@ async fn mcp_password_confirmations_bind_passwords_and_results_to_distinct_invoc
     let rdp_retry = tools
         .confirm(
             &store,
-            password_confirmation(rdp_id, true, "fixture-overwrite"),
+            common::secret_confirm_request(rdp_id, true, "fixture-overwrite"),
         )
         .unwrap();
     assert_eq!(rdp_retry.id, rdp_audit.id);
     let ssh_audit = tools
-        .confirm(&store, password_confirmation(ssh_id, true, ssh_password))
+        .confirm(&store, common::secret_confirm_request(ssh_id, true, ssh_password))
         .unwrap();
     assert_eq!(ssh_audit.status, AiToolInvocationStatus::Succeeded);
 
@@ -1955,7 +1717,7 @@ async fn mcp_password_update_keeps_reused_credentials_and_rejection_writes_nothi
         tools
             .confirm(
                 &store,
-                password_confirmation(original_id, true, original_password)
+                common::secret_confirm_request(original_id, true, original_password)
             )
             .unwrap()
             .status,
@@ -1976,15 +1738,7 @@ async fn mcp_password_update_keeps_reused_credentials_and_rejection_writes_nothi
     let reused_id = reused["invocation_id"].as_str().unwrap();
     assert_eq!(
         tools
-            .confirm(
-                &store,
-                AiToolConfirmRequest {
-                    invocation_id: reused_id.to_string(),
-                    approved: true,
-                    audit_context_json: None,
-                    secret_inputs: None,
-                }
-            )
+            .confirm(&store, common::confirm_request(reused_id, true))
             .unwrap()
             .status,
         AiToolInvocationStatus::Succeeded
@@ -2013,14 +1767,14 @@ async fn mcp_password_update_keeps_reused_credentials_and_rejection_writes_nothi
     let rejected = tools
         .confirm(
             &store,
-            password_confirmation(update_id, false, "fixture-rejected"),
+            common::secret_confirm_request(update_id, false, "fixture-rejected"),
         )
         .unwrap();
     assert_eq!(rejected.status, AiToolInvocationStatus::Rejected);
     let repeated = tools
         .confirm(
             &store,
-            password_confirmation(update_id, true, "fixture-replay"),
+            common::secret_confirm_request(update_id, true, "fixture-replay"),
         )
         .unwrap();
     assert_eq!(repeated.id, rejected.id);
@@ -2032,7 +1786,7 @@ async fn mcp_password_update_keeps_reused_credentials_and_rejection_writes_nothi
     let updated = tools
         .confirm(
             &store,
-            password_confirmation(
+            common::secret_confirm_request(
                 update["invocation_id"].as_str().unwrap(),
                 true,
                 new_password,
@@ -2068,7 +1822,7 @@ async fn mcp_password_confirmation_removes_new_credential_when_session_save_fail
     let id = pending["invocation_id"].as_str().unwrap();
     let password = "fixture-failed-password";
     let failed = tools
-        .confirm(&store, password_confirmation(id, true, password))
+        .confirm(&store, common::secret_confirm_request(id, true, password))
         .unwrap();
     assert_eq!(failed.status, AiToolInvocationStatus::Failed);
     assert!(!serde_json::to_string(&failed).unwrap().contains(password));
@@ -2079,28 +1833,13 @@ async fn mcp_password_confirmation_removes_new_credential_when_session_save_fail
 
 #[tokio::test]
 async fn mcp_ssh_execute_keeps_high_risk_scripts_pending() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let response = handle_http_request(
-        Arc::clone(&store),
-        tools.clone(),
-        "token-1",
-        authed_async_request(json!({
-            "jsonrpc": "2.0",
-            "id": 12,
-            "method": "tools/call",
-            "params": {
-                "name": "ssh.execute",
-                "arguments": {
-                    "saved_session_id": "missing-session",
-                    "script": "rm -rf /tmp/zterm-risk-check"
-                }
-            }
-        })),
-    )
-    .await
-    .expect("high risk ssh.execute should create pending");
-    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    let args = json!({
+        "saved_session_id": "missing-session",
+        "script": "rm -rf /tmp/zterm-risk-check"
+    });
+    let (_, body) = call_http_tool_async_raw(&store, &tools, 12, "ssh.execute", args.clone()).await;
     assert_eq!(body["result"]["structuredContent"]["status"], "pending");
     assert_eq!(
         body["result"]["structuredContent"]["tool_id"],
@@ -2114,26 +1853,7 @@ async fn mcp_ssh_execute_keeps_high_risk_scripts_pending() {
         .as_str()
         .expect("pending invocation ID")
         .to_string();
-    let retried = handle_http_request(
-        Arc::clone(&store),
-        tools.clone(),
-        "token-1",
-        authed_async_request(json!({
-            "jsonrpc": "2.0",
-            "id": 13,
-            "method": "tools/call",
-            "params": {
-                "name": "ssh.execute",
-                "arguments": {
-                    "saved_session_id": "missing-session",
-                    "script": "rm -rf /tmp/zterm-risk-check"
-                }
-            }
-        })),
-    )
-    .await
-    .expect("identical pending retry should handle");
-    let retried_body: Value = serde_json::from_slice(&retried.body).expect("json body");
+    let (_, retried_body) = call_http_tool_async_raw(&store, &tools, 13, "ssh.execute", args).await;
     assert_eq!(
         retried_body["result"]["structuredContent"]["invocation_id"],
         invocation_id
@@ -2148,33 +1868,19 @@ async fn mcp_ssh_execute_keeps_high_risk_scripts_pending() {
     let audit = tools
         .confirm(
             store.as_ref(),
-            AiToolConfirmRequest {
-                invocation_id: invocation_id.clone(),
-                approved: true,
-                audit_context_json: None,
-                secret_inputs: None,
-            },
+            common::confirm_request(invocation_id.clone(), true),
         )
         .expect("approval should produce a failed audit for the missing test session");
     assert_eq!(audit.status.as_str(), "failed");
 
-    let waited = handle_http_request(
-        store,
-        tools,
-        "token-1",
-        authed_request(json!({
-            "jsonrpc": "2.0",
-            "id": 14,
-            "method": "tools/call",
-            "params": {
-                "name": "approval.wait",
-                "arguments": { "invocation_id": invocation_id }
-            }
-        })),
+    let (_, waited_body) = call_http_tool(
+        &store,
+        &tools,
+        14,
+        "approval.wait",
+        json!({ "invocation_id": invocation_id }),
     )
-    .await
-    .expect("approval.wait should return the original completion");
-    let waited_body: Value = serde_json::from_slice(&waited.body).expect("json body");
+    .await;
     assert_eq!(
         waited_body["result"]["structuredContent"]["status"],
         "failed"
@@ -2183,56 +1889,37 @@ async fn mcp_ssh_execute_keeps_high_risk_scripts_pending() {
 
 #[tokio::test]
 async fn mcp_full_automation_executes_critical_commands_without_pending() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     save_session(
         store.as_ref(),
         SavedSessionDraft {
-            id: Some("critical-session".to_string()),
-            name: "Critical SSH".to_string(),
-            session_type: SessionType::Ssh,
-            group_id: None,
-            host: "127.0.0.1".to_string(),
             port: 1,
-            username: "ops".to_string(),
-            auth_mode: AuthMode::None,
-            credential_ref: None,
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            ssh_options: None,
-            rdp_options: None,
-            local_options: None,
-            ftp_options: None,
+            ..common::ssh_session_draft(
+                Some("critical-session"),
+                "Critical SSH",
+                "127.0.0.1",
+                "ops",
+                AuthMode::None,
+                None,
+            )
         },
     )
     .expect("SSH session should save");
     upsert_ai_connection_approval_policy(
         store.as_ref(),
         "critical-session",
-        zterm_lib::models::ai::AiApprovalMode::FullAccess,
+        AiApprovalMode::FullAccess,
     )
     .expect("full automation policy should save");
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let response = handle_http_request(
-        Arc::clone(&store),
-        tools.clone(),
-        "token-1",
-        authed_request(json!({
-            "jsonrpc": "2.0",
-            "id": 13,
-            "method": "tools/call",
-            "params": {
-                "name": "ssh.execute",
-                "arguments": {
-                    "saved_session_id": "critical-session",
-                    "script": "rm -rf /"
-                }
-            }
-        })),
+    let (_, body) = call_http_tool(
+        &store,
+        &tools,
+        13,
+        "ssh.execute",
+        json!({ "saved_session_id": "critical-session", "script": "rm -rf /" }),
     )
-    .await
-    .expect("critical ssh.execute should execute without approval");
-    let body: Value = serde_json::from_slice(&response.body).expect("json body");
+    .await;
     assert_eq!(body["result"]["structuredContent"]["status"], "failed");
     assert_eq!(
         body["result"]["structuredContent"]["tool_id"],
@@ -2246,25 +1933,23 @@ async fn mcp_full_automation_executes_critical_commands_without_pending() {
 
 #[tokio::test]
 async fn mcp_file_transfers_expose_complete_schemas_for_efficient_approval() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
-    let list = handle_http_request(
-        Arc::clone(&store),
-        tools.clone(),
-        "token-1",
-        authed_request(json!({"jsonrpc": "2.0", "id": 20, "method": "tools/list"})),
+    let list_body = call_http_json(
+        &store,
+        &tools,
+        json!({"jsonrpc": "2.0", "id": 20, "method": "tools/list"}),
     )
-    .await
-    .expect("tools/list should handle");
-    let list_body: Value = serde_json::from_slice(&list.body).expect("json body");
-    for name in [
+    .await;
+    let transfer_tools = [
         "ssh.upload",
         "ssh.download",
         "sftp.upload",
         "sftp.download",
         "ftp.upload",
         "ftp.download",
-    ] {
+    ];
+    for name in transfer_tools {
         let tool = list_body["result"]["tools"]
             .as_array()
             .expect("tools")
@@ -2282,14 +1967,7 @@ async fn mcp_file_transfers_expose_complete_schemas_for_efficient_approval() {
     }
 
     let catalog = mcp_tool_catalog();
-    for name in [
-        "ssh.upload",
-        "ssh.download",
-        "sftp.upload",
-        "sftp.download",
-        "ftp.upload",
-        "ftp.download",
-    ] {
+    for name in transfer_tools {
         let tool = catalog
             .iter()
             .find(|tool| tool.id == name)

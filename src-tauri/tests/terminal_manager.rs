@@ -229,33 +229,39 @@ fn child_pid_read_waits_for_exclusive_writer_and_complete_contents() {
     fs::remove_file(path).unwrap();
 }
 
-#[test]
-fn local_cmd_runtime_executes_basic_command() {
+fn assert_local_shell_runs_echo(
+    profile: &TerminalProfile,
+    pane_id: &str,
+    expected_scope_id: &str,
+    marker: &str,
+    allow_prompt_gt: bool,
+) {
     let manager = TerminalManager::default();
-    let profile = cmd_profile();
     let opened = manager
         .open_local_session(
-            &profile,
+            profile,
             Some(&LocalOptions {
                 profile_id: Some(profile.id.clone()),
                 working_directory: None,
                 environment: Vec::new(),
             }),
-            "pane-local-smoke".to_string(),
+            pane_id.to_string(),
             None,
             profile.name.clone(),
             100,
             30,
         )
-        .expect("local cmd runtime should open");
+        .expect("local runtime should open");
     let runtime_id = opened.info.runtime_session_id.clone();
     let (sender, receiver) = mpsc::channel::<Option<String>>();
     thread::spawn(move || read_terminal(opened.reader, sender));
 
     assert_eq!(opened.info.kind.as_str(), "local");
-    assert_eq!(opened.info.history_scope_id.as_deref(), Some("cmd"));
+    assert_eq!(
+        opened.info.history_scope_id.as_deref(),
+        Some(expected_scope_id)
+    );
 
-    let marker = "ZTERM_LOCAL_CMD_SMOKE_OK";
     let mut output = String::new();
     let mut cursor_queries = CursorPositionQueries::default();
     let mut answered_cpr = false;
@@ -266,11 +272,11 @@ fn local_cmd_runtime_executes_basic_command() {
             Ok(Some(chunk)) => {
                 answered_cpr |= cursor_queries.answer(&manager, &runtime_id, &chunk);
                 output.push_str(&chunk);
-                if !sent_command && (answered_cpr || output.contains('>')) {
+                if !sent_command && (answered_cpr || (allow_prompt_gt && output.contains('>'))) {
                     sent_command = true;
                     manager
                         .write(&runtime_id, &format!("echo {marker}\r\nexit\r\n"))
-                        .expect("local cmd runtime should accept input");
+                        .expect("local runtime should accept input");
                 }
                 if output.contains(marker) {
                     let _ = manager.close(&runtime_id);
@@ -279,14 +285,25 @@ fn local_cmd_runtime_executes_basic_command() {
             }
             Ok(None) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(error) => panic!("local cmd reader channel failed: {error}"),
+            Err(error) => panic!("local reader channel failed: {error}"),
         }
     }
 
     let _ = manager.close(&runtime_id);
     panic!(
-        "local cmd runtime did not produce marker; tail={}",
+        "local runtime ({expected_scope_id}) did not produce marker; tail={}",
         terminal_tail(&output)
+    );
+}
+
+#[test]
+fn local_cmd_runtime_executes_basic_command() {
+    assert_local_shell_runs_echo(
+        &cmd_profile(),
+        "pane-local-smoke",
+        "cmd",
+        "ZTERM_LOCAL_CMD_SMOKE_OK",
+        true,
     );
 }
 
@@ -296,61 +313,12 @@ fn local_git_bash_runtime_executes_basic_command_when_available() {
         eprintln!("Git Bash is not installed in a known path; skipping local Git Bash smoke");
         return;
     };
-    let manager = TerminalManager::default();
-    let opened = manager
-        .open_local_session(
-            &profile,
-            Some(&LocalOptions {
-                profile_id: Some(profile.id.clone()),
-                working_directory: None,
-                environment: Vec::new(),
-            }),
-            "pane-git-bash-smoke".to_string(),
-            None,
-            profile.name.clone(),
-            100,
-            30,
-        )
-        .expect("local Git Bash runtime should open");
-    let runtime_id = opened.info.runtime_session_id.clone();
-    let (sender, receiver) = mpsc::channel::<Option<String>>();
-    thread::spawn(move || read_terminal(opened.reader, sender));
-
-    assert_eq!(opened.info.kind.as_str(), "local");
-    assert_eq!(opened.info.history_scope_id.as_deref(), Some("git-bash"));
-
-    let marker = "ZTERM_LOCAL_GIT_BASH_SMOKE_OK";
-    let mut output = String::new();
-    let mut cursor_queries = CursorPositionQueries::default();
-    let mut answered_cpr = false;
-    let mut sent_command = false;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        match receiver.recv_timeout(Duration::from_millis(200)) {
-            Ok(Some(chunk)) => {
-                output.push_str(&chunk);
-                answered_cpr |= cursor_queries.answer(&manager, &runtime_id, &chunk);
-                if !sent_command && answered_cpr {
-                    sent_command = true;
-                    manager
-                        .write(&runtime_id, &format!("echo {marker}\r\nexit\r\n"))
-                        .expect("local Git Bash runtime should accept input");
-                }
-                if output.contains(marker) {
-                    let _ = manager.close(&runtime_id);
-                    return;
-                }
-            }
-            Ok(None) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(error) => panic!("local Git Bash reader channel failed: {error}"),
-        }
-    }
-
-    let _ = manager.close(&runtime_id);
-    panic!(
-        "local Git Bash runtime did not produce marker; tail={}",
-        terminal_tail(&output)
+    assert_local_shell_runs_echo(
+        &profile,
+        "pane-git-bash-smoke",
+        "git-bash",
+        "ZTERM_LOCAL_GIT_BASH_SMOKE_OK",
+        false,
     );
 }
 
@@ -430,17 +398,22 @@ fn local_powershell_history_hook_reports_recalled_commands_when_available() {
     );
 }
 
-#[test]
-fn rdp_open_creates_placeholder_runtime_without_pty() {
-    let manager = TerminalManager::default();
-
-    let info = manager
+fn open_test_rdp_placeholder(
+    manager: &TerminalManager,
+) -> zterm_lib::models::terminal::RuntimeSessionInfo {
+    manager
         .open_rdp_placeholder(
             "saved-rdp".to_string(),
             "pane-1".to_string(),
             "办公 RDP".to_string(),
         )
-        .expect("rdp placeholder should open");
+        .expect("rdp placeholder should open")
+}
+
+#[test]
+fn rdp_open_creates_placeholder_runtime_without_pty() {
+    let manager = TerminalManager::default();
+    let info = open_test_rdp_placeholder(&manager);
 
     assert_eq!(info.saved_session_id.as_deref(), Some("saved-rdp"));
     assert_eq!(info.pane_id, "pane-1");
@@ -452,13 +425,7 @@ fn rdp_open_creates_placeholder_runtime_without_pty() {
 #[test]
 fn closing_placeholder_runtime_removes_it_from_manager() {
     let manager = TerminalManager::default();
-    let info = manager
-        .open_rdp_placeholder(
-            "saved-rdp".to_string(),
-            "pane-1".to_string(),
-            "办公 RDP".to_string(),
-        )
-        .expect("rdp placeholder should open");
+    let info = open_test_rdp_placeholder(&manager);
 
     let closed = manager
         .close(&info.runtime_session_id)
@@ -503,19 +470,26 @@ fn closing_external_process_runtime_terminates_its_child() {
 #[test]
 fn placeholder_runtime_rejects_raw_byte_writes() {
     let manager = TerminalManager::default();
-    let info = manager
-        .open_rdp_placeholder(
-            "saved-rdp".to_string(),
-            "pane-1".to_string(),
-            "办公 RDP".to_string(),
-        )
-        .expect("rdp placeholder should open");
+    let info = open_test_rdp_placeholder(&manager);
 
     let error = manager
         .write_bytes(&info.runtime_session_id, &[0, 255, b'Z'])
         .expect_err("placeholder should reject raw terminal bytes");
 
     assert!(error.to_string().contains("RDP placeholder"));
+}
+
+fn detected_profile(id: &str, name: &str, path: PathBuf, args: &[&str]) -> TerminalProfile {
+    TerminalProfile {
+        id: id.to_string(),
+        name: name.to_string(),
+        path: path.to_string_lossy().to_string(),
+        args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        detected: true,
+        is_default: true,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
 }
 
 fn cmd_profile() -> TerminalProfile {
@@ -528,17 +502,7 @@ fn cmd_profile() -> TerminalProfile {
         "cmd.exe is required for local terminal smoke: {}",
         path.display()
     );
-
-    TerminalProfile {
-        id: "cmd".to_string(),
-        name: "Command Prompt".to_string(),
-        path: path.to_string_lossy().to_string(),
-        args: vec!["/Q".to_string()],
-        detected: true,
-        is_default: true,
-        created_at_ms: 0,
-        updated_at_ms: 0,
-    }
+    detected_profile("cmd", "Command Prompt", path, &["/Q"])
 }
 
 fn git_bash_profile() -> Option<TerminalProfile> {
@@ -551,16 +515,12 @@ fn git_bash_profile() -> Option<TerminalProfile> {
             .join(r"Programs\Git\bin\bash.exe"),
     ];
     let path = candidates.into_iter().find(|path| path.is_file())?;
-    Some(TerminalProfile {
-        id: "git-bash".to_string(),
-        name: "Git Bash".to_string(),
-        path: path.to_string_lossy().to_string(),
-        args: vec!["--login".to_string(), "-i".to_string()],
-        detected: true,
-        is_default: true,
-        created_at_ms: 0,
-        updated_at_ms: 0,
-    })
+    Some(detected_profile(
+        "git-bash",
+        "Git Bash",
+        path,
+        &["--login", "-i"],
+    ))
 }
 
 fn pwsh_profile() -> Option<TerminalProfile> {
@@ -576,16 +536,7 @@ fn pwsh_profile() -> Option<TerminalProfile> {
                 .find(|line| !line.is_empty())
                 .map(PathBuf::from)
         })?;
-    Some(TerminalProfile {
-        id: "pwsh".to_string(),
-        name: "PowerShell 7".to_string(),
-        path: path.to_string_lossy().to_string(),
-        args: vec!["-NoLogo".to_string()],
-        detected: true,
-        is_default: true,
-        created_at_ms: 0,
-        updated_at_ms: 0,
-    })
+    Some(detected_profile("pwsh", "PowerShell 7", path, &["-NoLogo"]))
 }
 
 #[derive(Default)]

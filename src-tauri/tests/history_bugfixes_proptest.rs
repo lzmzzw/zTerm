@@ -1,16 +1,17 @@
 // Author: Liz
 // Comprehensive property-based regression suite covering historical bug families:
 // PBT-1.1, PBT-3.1, PBT-3.2, PBT-3.4, PBT-4.1, PBT-4.2, PBT-5.2, PBT-5.3, PBT-8.1.
+mod common;
+
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use proptest::prelude::*;
-use russh::keys::{self, PublicKey};
 use russh_sftp::protocol::FileAttributes;
 use zterm_lib::{
     models::{
         history::{HistoryScopeKind, HistorySearchOptions},
-        session::{effective_rdp_username, AuthMode, RdpOptions, SavedSession, SessionType},
+        session::{effective_rdp_username, RdpOptions},
     },
     services::{
         command_history_service::CommandHistoryService,
@@ -31,45 +32,17 @@ use zterm_lib::{
     },
 };
 
-fn test_ed25519_key(seed: u8) -> PublicKey {
-    keys::PrivateKey::new(
-        keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]).into(),
-        "proptest",
-    )
-    .expect("test key should generate")
-    .public_key()
-    .clone()
-}
-
-fn rdp_session(host: &str, port: u16, username: &str, domain: Option<String>) -> SavedSession {
-    SavedSession {
-        id: "rdp-pbt".to_string(),
-        name: "RDP".to_string(),
-        session_type: SessionType::Rdp,
-        group_id: None,
-        host: host.to_string(),
-        port,
-        username: username.to_string(),
-        auth_mode: AuthMode::Password,
-        credential_ref: Some("credential:rdp".to_string()),
-        description: None,
-        tags: Vec::new(),
-        sort_order: 0,
-        created_at_ms: 1,
-        updated_at_ms: 1,
-        last_used_at_ms: None,
-        ssh_options: None,
-        rdp_options: Some(RdpOptions {
-            domain,
-            width: 1280,
-            height: 720,
-            color_depth: 32,
-            redirect_clipboard: true,
-            fullscreen: false,
-        }),
-        local_options: None,
-        ftp_options: None,
-    }
+fn new_pwsh_history_service() -> (Arc<SqliteStore>, CommandHistoryService) {
+    let store = common::open_memory_store();
+    let service = CommandHistoryService::new(Arc::clone(&store));
+    service.register_runtime(
+        "rt",
+        None,
+        Some(HistoryScopeKind::LocalProfile),
+        Some("pwsh".into()),
+    );
+    service.enable_shell_integration("rt");
+    (store, service)
 }
 
 proptest! {
@@ -133,7 +106,7 @@ proptest! {
     ) {
         let host = format!("{label}.{tld}");
         let other = format!("other-{label}.{tld}");
-        let public = test_ed25519_key(42).to_openssh().expect("openssh key");
+        let public = common::test_ed25519_key(42).to_openssh().expect("openssh key");
 
         // Any @marker line must fail closed.
         let marked = format!("{marker} {host} {public}\n");
@@ -217,7 +190,7 @@ proptest! {
 
         // IPv6 addresses must be bracketed once in both credential target and .rdp file.
         let ipv6 = format!("2001:db8:{seg1:x}::{seg2:x}");
-        let session = rdp_session(&ipv6, port, &user, Some(domain.clone()));
+        let session = common::rdp_saved_session(&ipv6, port, &user, Some(domain.clone()));
         let expected_addr = format!("[{ipv6}]:{port}");
         prop_assert_eq!(
             rdp_password_credential_target(&session).expect("target"),
@@ -230,7 +203,7 @@ proptest! {
         prop_assert!(content.contains(&expected_username_line));
 
         // Already bracketed IPv6 must not double-bracket.
-        let bracketed_session = rdp_session(&format!("[{ipv6}]"), port, &user, None);
+        let bracketed_session = common::rdp_saved_session(&format!("[{ipv6}]"), port, &user, None);
         prop_assert_eq!(
             rdp_password_credential_target(&bracketed_session).expect("bracketed target"),
             format!("TERMSRV/{expected_addr}")
@@ -338,15 +311,7 @@ proptest! {
         let bytes = stream.as_bytes();
 
         // Whole-stream reference
-        let whole_store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-        let whole_service = CommandHistoryService::new(Arc::clone(&whole_store));
-        whole_service.register_runtime(
-            "rt",
-            None,
-            Some(HistoryScopeKind::LocalProfile),
-            Some("pwsh".into()),
-        );
-        whole_service.enable_shell_integration("rt");
+        let (whole_store, whole_service) = new_pwsh_history_service();
         let (whole_visible, whole_changed) = whole_service
             .consume_output_bytes("rt", bytes)
             .expect("whole consume");
@@ -354,15 +319,7 @@ proptest! {
         // Arbitrarily byte-split stream
         cuts.sort_unstable();
         cuts.dedup();
-        let split_store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-        let split_service = CommandHistoryService::new(Arc::clone(&split_store));
-        split_service.register_runtime(
-            "rt",
-            None,
-            Some(HistoryScopeKind::LocalProfile),
-            Some("pwsh".into()),
-        );
-        split_service.enable_shell_integration("rt");
+        let (split_store, split_service) = new_pwsh_history_service();
         let mut split_visible = Vec::new();
         let mut split_changed = false;
         let mut start = 0usize;
@@ -390,28 +347,12 @@ proptest! {
             format!("{prefix}{middle}{suffix}")
         );
 
-        let whole_entries = search_command_history(
-            whole_store.as_ref(),
-            HistorySearchOptions {
-                query: None,
-                scope_kind: Some(HistoryScopeKind::LocalProfile),
-                scope_id: Some("pwsh".into()),
-                limit: Some(10),
-                deduplicate: None,
-            },
-        )
-        .expect("whole history");
-        let split_entries = search_command_history(
-            split_store.as_ref(),
-            HistorySearchOptions {
-                query: None,
-                scope_kind: Some(HistoryScopeKind::LocalProfile),
-                scope_id: Some("pwsh".into()),
-                limit: Some(10),
-                deduplicate: None,
-            },
-        )
-        .expect("split history");
+        let search = || HistorySearchOptions {
+            limit: Some(10),
+            ..common::history_search(HistoryScopeKind::LocalProfile, "pwsh")
+        };
+        let whole_entries = search_command_history(whole_store.as_ref(), search()).expect("whole history");
+        let split_entries = search_command_history(split_store.as_ref(), search()).expect("split history");
         let mut whole_cmds: Vec<_> = whole_entries.iter().map(|e| e.command.as_str()).collect();
         let mut split_cmds: Vec<_> = split_entries.iter().map(|e| e.command.as_str()).collect();
         whole_cmds.sort_unstable();

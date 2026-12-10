@@ -14,13 +14,22 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use uuid::Uuid;
 
-use super::{sftp_service::TransferProgressUpdate, transfer_resume::TransferResumeContext};
+use super::{
+    credential_service::CredentialService,
+    ftp_service,
+    sftp_service::{SftpService, TransferProgressUpdate},
+    ssh_command_service::SshCommandSecretResolver,
+    transfer_resume::TransferResumeContext,
+};
 
 use crate::{
     error::{AppError, AppResult},
-    models::sftp::{
-        TransferConflictPolicy, TransferDirection, TransferDoneEvent, TransferEndpoint,
-        TransferEndpointKind, TransferKind, TransferStatus, TransferTask, TransferTaskOrigin,
+    models::{
+        session::{SavedSession, SessionType},
+        sftp::{
+            TransferConflictPolicy, TransferDirection, TransferDoneEvent, TransferEndpoint,
+            TransferEndpointKind, TransferKind, TransferStatus, TransferTask, TransferTaskOrigin,
+        },
     },
     security::redaction::redact_sensitive,
     storage::{sqlite::SqliteStore, transfers},
@@ -447,48 +456,13 @@ impl TransferQueue {
         group_id: Option<&str>,
         group_name: Option<&str>,
     ) -> AppResult<TransferTask> {
-        let source_endpoint = match direction {
-            TransferDirection::Upload => TransferEndpoint {
-                kind: crate::models::sftp::TransferEndpointKind::Local,
-                saved_session_id: None,
-                path: local_path.to_string(),
-            },
-            TransferDirection::Download => TransferEndpoint {
-                kind: crate::models::sftp::TransferEndpointKind::SavedSession,
-                saved_session_id: Some(saved_session_id.to_string()),
-                path: remote_path.to_string(),
-            },
-        };
-        let destination_endpoint = match direction {
-            TransferDirection::Upload => TransferEndpoint {
-                kind: crate::models::sftp::TransferEndpointKind::SavedSession,
-                saved_session_id: Some(saved_session_id.to_string()),
-                path: remote_path.to_string(),
-            },
-            TransferDirection::Download => TransferEndpoint {
-                kind: crate::models::sftp::TransferEndpointKind::Local,
-                saved_session_id: None,
-                path: local_path.to_string(),
-            },
-        };
-        if is_external_session_id(saved_session_id) {
-            return self.enqueue_transient(
-                saved_session_id,
-                direction,
-                local_path,
-                remote_path,
-                kind,
-                conflict_policy,
-                total_bytes,
-                TransferTaskOrigin::SftpPanel,
-                &source_endpoint,
-                &destination_endpoint,
-                group_id,
-                group_name,
-            );
-        }
-        transfers::insert_transfer_task_with_endpoints(
-            self.store.as_ref(),
+        let (source_endpoint, destination_endpoint) = TransferEndpoint::pair_for_direction(
+            direction,
+            saved_session_id,
+            local_path,
+            remote_path,
+        );
+        self.enqueue_with_endpoints_grouped(
             saved_session_id,
             direction,
             local_path,
@@ -1273,6 +1247,141 @@ where
         emit_transfer_done(app.as_ref(), &task.id, done);
     });
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_endpoint_transfer<S>(
+    app: Option<AppHandle>,
+    service: SftpService,
+    queue: TransferQueue,
+    source_session: Option<SavedSession>,
+    destination_session: Option<SavedSession>,
+    all_sessions: Vec<SavedSession>,
+    ssh_secrets: S,
+    ftp_secret: Option<String>,
+    ftp_credentials: CredentialService,
+    task: TransferTask,
+) -> AppResult<()>
+where
+    S: SshCommandSecretResolver + 'static,
+{
+    let endpoint_sessions = source_session
+        .iter()
+        .chain(destination_session.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let task_for_run = task.clone();
+    spawn_managed_transfer(
+        app,
+        queue,
+        task,
+        endpoint_sessions,
+        move |control, mut progress| async move {
+            match (
+                task_for_run.source_endpoint.kind,
+                task_for_run.destination_endpoint.kind,
+            ) {
+                (TransferEndpointKind::Local, TransferEndpointKind::SavedSession) => {
+                    let Some(destination_session) = destination_session.as_ref() else {
+                        return Err(AppError::sftp("目标远程会话不存在"));
+                    };
+                    if destination_session.session_type == SessionType::Ftp {
+                        ftp_service::upload_path(
+                            destination_session,
+                            &ftp_credentials,
+                            ftp_secret.as_deref(),
+                            &task_for_run.source_endpoint.path,
+                            &task_for_run.destination_endpoint.path,
+                            task_for_run.kind,
+                            task_for_run.conflict_policy,
+                            Some(control),
+                            &mut progress,
+                        )
+                        .await
+                    } else {
+                        service
+                            .upload_path(
+                                destination_session,
+                                &all_sessions,
+                                &ssh_secrets,
+                                &task_for_run.source_endpoint.path,
+                                &task_for_run.destination_endpoint.path,
+                                task_for_run.kind,
+                                task_for_run.conflict_policy,
+                                Some(control),
+                                &mut progress,
+                            )
+                            .await
+                    }
+                }
+                (TransferEndpointKind::SavedSession, TransferEndpointKind::Local) => {
+                    let Some(source_session) = source_session.as_ref() else {
+                        return Err(AppError::sftp("来源远程会话不存在"));
+                    };
+                    if source_session.session_type == SessionType::Ftp {
+                        ftp_service::download_path(
+                            source_session,
+                            &ftp_credentials,
+                            ftp_secret.as_deref(),
+                            &task_for_run.source_endpoint.path,
+                            &task_for_run.destination_endpoint.path,
+                            task_for_run.kind,
+                            task_for_run.conflict_policy,
+                            Some(control),
+                            &mut progress,
+                        )
+                        .await
+                    } else {
+                        service
+                            .download_path(
+                                source_session,
+                                &all_sessions,
+                                &ssh_secrets,
+                                &task_for_run.source_endpoint.path,
+                                &task_for_run.destination_endpoint.path,
+                                task_for_run.kind,
+                                task_for_run.conflict_policy,
+                                Some(control),
+                                &mut progress,
+                            )
+                            .await
+                    }
+                }
+                (TransferEndpointKind::SavedSession, TransferEndpointKind::SavedSession) => {
+                    let Some(source_session) = source_session.as_ref() else {
+                        return Err(AppError::sftp("来源远程会话不存在"));
+                    };
+                    let Some(destination_session) = destination_session.as_ref() else {
+                        return Err(AppError::sftp("目标远程会话不存在"));
+                    };
+                    if source_session.session_type == SessionType::Ftp
+                        || destination_session.session_type == SessionType::Ftp
+                    {
+                        Err(AppError::unsupported("FTP 远程端点之间暂不支持直接中转"))
+                    } else {
+                        service
+                            .copy_remote_to_remote_path(
+                                source_session,
+                                &all_sessions,
+                                &task_for_run.source_endpoint.path,
+                                destination_session,
+                                &all_sessions,
+                                &ssh_secrets,
+                                &task_for_run.destination_endpoint.path,
+                                task_for_run.kind,
+                                task_for_run.conflict_policy,
+                                Some(control),
+                                &mut progress,
+                            )
+                            .await
+                    }
+                }
+                (TransferEndpointKind::Local, TransferEndpointKind::Local) => Err(
+                    AppError::validation("文件传输栏暂不支持本机到本机复制"),
+                ),
+            }
+        },
+    )
 }
 
 fn reject_unknown_publish_retry(task: &TransferTask) -> AppResult<()> {

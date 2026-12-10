@@ -1,10 +1,12 @@
 // Author: Liz
+mod common;
+
 use std::{env, fs, path::Path};
 
 use uuid::Uuid;
 use zterm_lib::{
     models::{
-        session::{AuthMode, SavedSession, SessionType},
+        session::SavedSession,
         sftp::{TransferConflictPolicy, TransferKind},
     },
     services::{
@@ -53,25 +55,11 @@ async fn run_sftp_smoke(
 ) -> Result<(), String> {
     let service = SftpService::new();
     let session = SavedSession {
-        id: "sftp-smoke".to_string(),
-        name: "SFTP Smoke".to_string(),
-        session_type: SessionType::Ssh,
-        group_id: None,
-        host,
         port,
-        username,
-        auth_mode: AuthMode::Password,
         credential_ref: Some(credential_ref),
-        description: None,
-        tags: Vec::new(),
-        sort_order: 0,
         created_at_ms: 0,
         updated_at_ms: 0,
-        last_used_at_ms: None,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: None,
-        ftp_options: None,
+        ..common::ssh_saved_session("sftp-smoke", "SFTP Smoke", &host, &username)
     };
     let all_sessions = vec![session.clone()];
     let secrets = SmokeSecretResolver;

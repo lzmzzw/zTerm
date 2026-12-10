@@ -3,12 +3,13 @@
 // SFTP/transfer invariants, container parsing, and WebView2 compatibility.
 // Covers: PBT-1.1, PBT-3.1, PBT-3.2, PBT-3.3, PBT-3.4, PBT-4.1, PBT-4.2, PBT-5.3, PBT-8.1
 // (PBT-4.3 white-box TransferExecutionScheduler conservation runs in services::transfer_queue::tests::pbt_scheduler).
+mod common;
+
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use proptest::prelude::*;
 use ring::hmac;
-use russh::keys::{self, PublicKey};
 use zterm_lib::{
-    models::session::{effective_rdp_username, AuthMode, RdpOptions, SavedSession, SessionType},
+    models::session::{effective_rdp_username, RdpOptions},
     services::{
         external_launch_service::{
             external_ssh_channel_policy_for_username, parse_external_file_transfer_launch_args,
@@ -32,16 +33,6 @@ use zterm_lib::{
     },
 };
 
-fn test_ed25519_key(seed: u8) -> PublicKey {
-    keys::PrivateKey::new(
-        keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]).into(),
-        "proptest",
-    )
-    .expect("test ed25519 key should generate")
-    .public_key()
-    .clone()
-}
-
 fn hashed_known_host_pattern(host: &str, port: u16, salt: &[u8]) -> String {
     let host_port = if port == 22 {
         host.to_owned()
@@ -55,37 +46,6 @@ fn hashed_known_host_pattern(host: &str, port: u16, salt: &[u8]) -> String {
         BASE64_STANDARD.encode(salt),
         BASE64_STANDARD.encode(tag.as_ref())
     )
-}
-
-fn rdp_session(host: &str, port: u16, username: &str, domain: Option<String>) -> SavedSession {
-    SavedSession {
-        id: "rdp-pbt".to_string(),
-        name: "RDP".to_string(),
-        session_type: SessionType::Rdp,
-        group_id: None,
-        host: host.to_string(),
-        port,
-        username: username.to_string(),
-        auth_mode: AuthMode::Password,
-        credential_ref: Some("credential:rdp".to_string()),
-        description: None,
-        tags: Vec::new(),
-        sort_order: 0,
-        created_at_ms: 1,
-        updated_at_ms: 1,
-        last_used_at_ms: None,
-        ssh_options: None,
-        rdp_options: Some(RdpOptions {
-            domain,
-            width: 1280,
-            height: 720,
-            color_depth: 32,
-            redirect_clipboard: true,
-            fullscreen: false,
-        }),
-        local_options: None,
-        ftp_options: None,
-    }
 }
 
 proptest! {
@@ -214,8 +174,8 @@ proptest! {
     ) {
         let host = format!("{label}.{tld}");
         let other_host = format!("other-{label}.{tld}");
-        let key_a = test_ed25519_key(seed_a);
-        let key_b = test_ed25519_key(seed_b);
+        let key_a = common::test_ed25519_key(seed_a);
+        let key_b = common::test_ed25519_key(seed_b);
         let key_a_str = key_a.to_openssh().expect("openssh key a");
 
         // Fail-closed on @revoked and <3-field corrupted lines.
@@ -358,7 +318,7 @@ proptest! {
 
         let ipv6 = format!("fd00:{seg1:x}::{seg2:x}");
         let expected_addr = format!("[{ipv6}]:{port}");
-        let session = rdp_session(&ipv6, port, &user, Some(domain));
+        let session = common::rdp_saved_session(&ipv6, port, &user, Some(domain));
         let content = build_rdp_file_content(&session).expect("rdp file");
         let expected_line = format!("full address:s:{expected_addr}");
         prop_assert!(content.contains(&expected_line));
@@ -367,7 +327,7 @@ proptest! {
             format!("TERMSRV/{expected_addr}")
         );
         // Pre-bracketed IPv6 does not double-bracket.
-        let pre_bracketed = rdp_session(&format!("[{ipv6}]"), port, &user, None);
+        let pre_bracketed = common::rdp_saved_session(&format!("[{ipv6}]"), port, &user, None);
         prop_assert_eq!(
             rdp_password_credential_target(&pre_bracketed).expect("pre-bracketed target"),
             format!("TERMSRV/{expected_addr}")

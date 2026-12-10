@@ -1,108 +1,74 @@
 // Author: Liz
+mod common;
+
 use zterm_lib::{
     error::AppError,
     models::session::{
         AuthMode, FtpOptions, LocalEnvironmentVariable, LocalOptions, RdpOptions,
-        SavedSessionDraft, SessionGroupDraft, SessionType, SshContainerOptions, SshOptions,
-        SshTunnel, SshTunnelKind,
+        SavedSessionDraft, SessionType, SshContainerOptions, SshOptions, SshTunnel, SshTunnelKind,
     },
-    storage::{
-        sessions::{delete_session_group, list_sessions, save_session, save_session_group},
-        sqlite::SqliteStore,
-    },
+    storage::sessions::{delete_session_group, list_sessions, save_session, save_session_group},
 };
-
-fn group_draft(name: &str) -> SessionGroupDraft {
-    SessionGroupDraft {
-        id: None,
-        parent_id: None,
-        name: name.to_string(),
-        expanded: true,
-        sort_order: 0,
-    }
-}
 
 fn ssh_draft(group_id: Option<String>) -> SavedSessionDraft {
     SavedSessionDraft {
-        id: None,
-        name: "生产跳板机".to_string(),
-        session_type: SessionType::Ssh,
         group_id,
-        host: "10.0.0.10".to_string(),
-        port: 22,
-        username: "deploy".to_string(),
-        auth_mode: AuthMode::Key,
-        credential_ref: Some("cred-prod".to_string()),
-        description: None,
         tags: vec!["prod".to_string(), "ops".to_string()],
-        sort_order: 0,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: None,
-        ftp_options: None,
+        ..common::ssh_session_draft(
+            None,
+            "生产跳板机",
+            "10.0.0.10",
+            "deploy",
+            AuthMode::Key,
+            Some("cred-prod".to_string()),
+        )
     }
 }
 
 fn rdp_draft() -> SavedSessionDraft {
     SavedSessionDraft {
-        id: None,
-        name: "办公 RDP".to_string(),
-        session_type: SessionType::Rdp,
-        group_id: None,
-        host: "rdp.example.test".to_string(),
-        port: 3389,
-        username: "ops".to_string(),
-        auth_mode: AuthMode::Password,
         credential_ref: Some("cred-rdp".to_string()),
-        description: None,
         tags: vec!["windows".to_string()],
         sort_order: 1,
-        ssh_options: None,
-        rdp_options: Some(RdpOptions {
-            domain: Some("CORP".to_string()),
-            width: 1440,
-            height: 900,
-            color_depth: 24,
-            redirect_clipboard: true,
-            fullscreen: false,
-        }),
-        local_options: None,
-        ftp_options: None,
+        ..common::rdp_session_draft(
+            "办公 RDP",
+            "rdp.example.test",
+            "ops",
+            Some(RdpOptions {
+                domain: Some("CORP".to_string()),
+                width: 1440,
+                height: 900,
+                color_depth: 24,
+                redirect_clipboard: true,
+                fullscreen: false,
+            }),
+        )
     }
 }
 
 fn local_draft() -> SavedSessionDraft {
     SavedSessionDraft {
-        id: None,
-        name: "本机 PowerShell".to_string(),
-        session_type: SessionType::Local,
-        group_id: None,
-        host: "localhost".to_string(),
-        port: 1,
-        username: String::new(),
-        auth_mode: AuthMode::None,
-        credential_ref: None,
-        description: None,
         tags: vec!["local".to_string()],
         sort_order: 2,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: Some(LocalOptions {
-            profile_id: Some("pwsh".to_string()),
-            working_directory: Some("C:\\Users\\ops".to_string()),
-            environment: vec![LocalEnvironmentVariable {
-                name: "ZTERM_ENV".to_string(),
-                value: "enabled".to_string(),
-            }],
-        }),
-        ftp_options: None,
+        ..common::local_session_draft(
+            "本机 PowerShell",
+            Some(LocalOptions {
+                profile_id: Some("pwsh".to_string()),
+                working_directory: Some("C:\\Users\\ops".to_string()),
+                environment: vec![LocalEnvironmentVariable {
+                    name: "ZTERM_ENV".to_string(),
+                    value: "enabled".to_string(),
+                }],
+            }),
+        )
     }
 }
 
 #[test]
 fn sessions_can_save_and_list_ssh_and_rdp_entries() {
-    let store = SqliteStore::open_in_memory().expect("sqlite store should open");
-    let group = save_session_group(&store, group_draft("生产环境")).expect("group should save");
+    let store = common::open_memory_store();
+    let group =
+        save_session_group(&store, common::group_draft(None, "生产环境")).expect("group should save");
 
     let ssh =
         save_session(&store, ssh_draft(Some(group.id.clone()))).expect("ssh session should save");
@@ -133,7 +99,7 @@ fn sessions_can_save_and_list_ssh_and_rdp_entries() {
 
 #[test]
 fn sessions_can_save_local_entries_and_ssh_tunnels() {
-    let store = SqliteStore::open_in_memory().expect("sqlite store should open");
+    let store = common::open_memory_store();
     let mut ssh_draft = ssh_draft(None);
     ssh_draft.ssh_options = Some(SshOptions {
         connect_timeout_ms: Some(10_000),
@@ -256,8 +222,9 @@ fn sessions_can_save_local_entries_and_ssh_tunnels() {
 
 #[test]
 fn non_empty_group_delete_returns_validation_error() {
-    let store = SqliteStore::open_in_memory().expect("sqlite store should open");
-    let group = save_session_group(&store, group_draft("生产环境")).expect("group should save");
+    let store = common::open_memory_store();
+    let group =
+        save_session_group(&store, common::group_draft(None, "生产环境")).expect("group should save");
     save_session(&store, ssh_draft(Some(group.id.clone()))).expect("ssh session should save");
 
     let error =
@@ -268,59 +235,31 @@ fn non_empty_group_delete_returns_validation_error() {
 
 #[test]
 fn ftp_and_sftp_sessions_persist_protocol_types_and_ftp_options() {
-    let store = SqliteStore::open_in_memory().expect("sqlite store should open");
+    let store = common::open_memory_store();
     let ftp = save_session(
         &store,
         SavedSessionDraft {
-            id: None,
-            name: "FTP Upload".to_string(),
-            session_type: SessionType::Ftp,
-            group_id: None,
-            host: "ftp.example.test".to_string(),
-            port: 21,
-            username: "ops".to_string(),
-            auth_mode: AuthMode::Password,
             credential_ref: Some("credential:ftp".to_string()),
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            ssh_options: None,
-            rdp_options: None,
-            local_options: None,
-            ftp_options: Some(FtpOptions {
-                connect_timeout_ms: Some(10_000),
-                initial_directory: Some("/incoming".to_string()),
-                passive_mode: true,
-                anonymous: false,
-            }),
+            ..common::ftp_session_draft(
+                "FTP Upload",
+                "ftp.example.test",
+                "ops",
+                Some(FtpOptions {
+                    connect_timeout_ms: Some(10_000),
+                    initial_directory: Some("/incoming".to_string()),
+                    passive_mode: true,
+                    anonymous: false,
+                }),
+            )
         },
     )
     .expect("FTP session should save");
     let sftp = save_session(
         &store,
         SavedSessionDraft {
-            session_type: SessionType::Sftp,
-            name: "SFTP Upload".to_string(),
-            port: 22,
-            ftp_options: None,
-            ..SavedSessionDraft {
-                id: None,
-                name: String::new(),
-                session_type: SessionType::Sftp,
-                group_id: None,
-                host: "sftp.example.test".to_string(),
-                port: 22,
-                username: "ops".to_string(),
-                auth_mode: AuthMode::Password,
-                credential_ref: Some("credential:sftp".to_string()),
-                description: None,
-                tags: Vec::new(),
-                sort_order: 1,
-                ssh_options: None,
-                rdp_options: None,
-                local_options: None,
-                ftp_options: None,
-            }
+            credential_ref: Some("credential:sftp".to_string()),
+            sort_order: 1,
+            ..common::sftp_session_draft("SFTP Upload", "sftp.example.test", "ops")
         },
     )
     .expect("SFTP session should save");

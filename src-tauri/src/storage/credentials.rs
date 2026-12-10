@@ -1,5 +1,5 @@
 // Author: Liz
-use rusqlite::{params, types::Type, OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row};
 
 use crate::{
     error::{AppError, AppResult},
@@ -7,7 +7,7 @@ use crate::{
         credential::{CredentialKind, CredentialRecord},
         session::DeleteResult,
     },
-    storage::sqlite::SqliteStore,
+    storage::sqlite::{decode_enum_col, SqliteStore},
     time::now_ms,
     validation::required_text,
 };
@@ -106,22 +106,12 @@ pub fn delete_credential_record(store: &SqliteStore, id: &str) -> AppResult<Dele
 }
 
 fn map_credential_record(row: &Row<'_>) -> rusqlite::Result<CredentialRecord> {
-    let kind_value: String = row.get(2)?;
     Ok(CredentialRecord {
         id: row.get(0)?,
         name: row.get(1)?,
-        kind: CredentialKind::from_db(&kind_value)
-            .ok_or_else(|| conversion_error(2, format!("invalid credential kind: {kind_value}")))?,
+        kind: decode_enum_col(row, 2, "credential kind", CredentialKind::from_db)?,
         credential_ref: row.get(3)?,
         created_at_ms: row.get(4)?,
         updated_at_ms: row.get(5)?,
     })
-}
-
-fn conversion_error(column: usize, message: String) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        column,
-        Type::Text,
-        Box::new(AppError::storage(message)),
-    )
 }

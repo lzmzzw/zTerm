@@ -17,12 +17,11 @@ use crate::{
         credential_service::{read_system_secret, CredentialService},
         ssh_host_key::VerifiedHostKey,
         ssh_transport::{
-            authenticate_agent, authenticate_password, authenticate_private_key_path,
-            connect_hop_direct_or_proxy, connect_hop_through, required_credential_ref, russh_error,
-            ssh_client_config, SshClientHandler,
+            authenticate_session_auth, connect_hop_direct_or_proxy, connect_hop_through,
+            disconnect_ssh_handles, resolve_ssh_session_endpoint, russh_error, ssh_auth_failed,
+            ssh_client_config, SshClientHandler, SshSessionAuth,
         },
     },
-    validation::required_text,
 };
 
 pub use super::ssh_native_proxy::validate_proxy_substitution_value;
@@ -438,7 +437,7 @@ impl fmt::Debug for SshCommandExecution {
 
 #[derive(Clone)]
 pub struct SshCommandHop {
-    auth: SshCommandAuth,
+    auth: SshSessionAuth,
     auth_mode: AuthMode,
     connect_timeout_ms: Option<u64>,
     credential_ref: Option<String>,
@@ -469,41 +468,6 @@ impl fmt::Debug for SshCommandHop {
             .field("updated_at_ms", &self.updated_at_ms)
             .field("username", &self.username)
             .finish()
-    }
-}
-
-#[derive(Clone)]
-enum SshCommandAuth {
-    Agent,
-    None,
-    Password(String),
-    PrivateKey {
-        identity_file: PathBuf,
-        passphrase: Option<String>,
-    },
-}
-
-impl fmt::Debug for SshCommandAuth {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Agent => formatter.write_str("Agent"),
-            Self::None => formatter.write_str("None"),
-            Self::Password(_) => formatter.write_str("Password(<redacted>)"),
-            Self::PrivateKey {
-                identity_file,
-                passphrase,
-            } => formatter
-                .debug_struct("PrivateKey")
-                .field("identity_file", identity_file)
-                .field(
-                    "passphrase",
-                    &passphrase
-                        .as_ref()
-                        .map(|_| "<redacted>")
-                        .unwrap_or("<none>"),
-                )
-                .finish(),
-        }
     }
 }
 
@@ -694,71 +658,26 @@ fn build_hop(
     if !matches!(session.session_type, SessionType::Ssh | SessionType::Sftp) {
         return Err(AppError::validation("SSH 连接链只支持 SSH/SFTP 会话"));
     }
-    let host = required_text("主机", &session.host)?;
-    let username = required_text("用户名", &session.username)?;
-    if session.port == 0 {
-        return Err(AppError::validation("端口必须大于 0"));
-    }
-    let mut credential_ref = None;
-    let mut identity_file_for_key = None;
-    let auth = match session.auth_mode {
-        AuthMode::Password => {
-            let required = required_credential_ref(session, "密码认证需要凭据引用")?;
-            credential_ref = Some(required.to_string());
-            SshCommandAuth::Password(secrets.secret_for(required)?)
-        }
-        AuthMode::Key => {
-            let identity_file = session
-                .ssh_options
-                .as_ref()
-                .and_then(|options| options.identity_file.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| AppError::validation("密钥认证需要 ssh_options.identity_file"))?;
-            if identity_file.contains('\n')
-                || identity_file.contains('\r')
-                || identity_file.contains('\0')
-            {
-                return Err(AppError::validation("identity_file 不能包含控制字符"));
-            }
-            identity_file_for_key = Some(PathBuf::from(identity_file));
-            let passphrase = session
-                .credential_ref
-                .as_deref()
-                .map(|credential_ref| credential_ref.to_string());
-            credential_ref = passphrase.clone();
-            let passphrase = session
-                .credential_ref
-                .as_deref()
-                .map(|credential_ref| secrets.secret_for(credential_ref))
-                .transpose()?;
-            SshCommandAuth::PrivateKey {
-                identity_file: PathBuf::from(identity_file),
-                passphrase,
-            }
-        }
-        AuthMode::Agent => SshCommandAuth::Agent,
-        AuthMode::None => SshCommandAuth::None,
-    };
+    let resolved = resolve_ssh_session_endpoint(session, secrets)?;
     let ssh_options = session.ssh_options.as_ref();
     let proxy_command = ssh_options
         .and_then(|options| options.proxy_command.as_deref())
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| value.to_string());
+        .map(str::to_string);
     Ok(SshCommandHop {
-        auth,
+        auth: resolved.auth,
         auth_mode: session.auth_mode,
         connect_timeout_ms: ssh_options.and_then(|options| options.connect_timeout_ms),
-        credential_ref,
-        host,
-        identity_file: identity_file_for_key,
+        credential_ref: resolved.credential_ref,
+        host: resolved.host,
+        identity_file: resolved.identity_file,
         keepalive_interval_ms: ssh_options.and_then(|options| options.keepalive_interval_ms),
-        port: session.port,
+        port: resolved.port,
         proxy_command,
         session_id: session.id.clone(),
         updated_at_ms: session.updated_at_ms,
-        username,
+        username: resolved.username,
     })
 }
 
@@ -881,50 +800,26 @@ pub(crate) async fn connect_chain(
     execution: &SshCommandExecution,
 ) -> AppResult<SshConnectionChain> {
     let verified_keys = Arc::new(Mutex::new(Vec::new()));
-    if execution.jumps.is_empty() {
-        let mut target = connect_hop(
-            &execution.target,
-            execution.timeout_seconds,
-            Arc::clone(&verified_keys),
-        )
-        .await?;
-        authenticate(&mut target, &execution.target).await?;
-        return Ok(SshConnectionChain {
-            jumps: Vec::new(),
-            target,
-            verified_keys,
-        });
-    }
-
-    let mut jumps = Vec::new();
-    let mut upstream = connect_hop(
-        &execution.jumps[0],
-        execution.timeout_seconds,
-        Arc::clone(&verified_keys),
-    )
-    .await?;
-    authenticate(&mut upstream, &execution.jumps[0]).await?;
-    for jump in execution.jumps.iter().skip(1) {
-        let mut next = connect_hop_through_upstream(
-            &upstream,
+    let mut jumps = Vec::with_capacity(execution.jumps.len());
+    for jump in &execution.jumps {
+        let mut handle = connect_command_hop(
+            jumps.last(),
             jump,
             execution.timeout_seconds,
             Arc::clone(&verified_keys),
         )
         .await?;
-        authenticate(&mut next, jump).await?;
-        jumps.push(upstream);
-        upstream = next;
+        authenticate(&mut handle, jump).await?;
+        jumps.push(handle);
     }
-    let mut target = connect_hop_through_upstream(
-        &upstream,
+    let mut target = connect_command_hop(
+        jumps.last(),
         &execution.target,
         execution.timeout_seconds,
         Arc::clone(&verified_keys),
     )
     .await?;
     authenticate(&mut target, &execution.target).await?;
-    jumps.push(upstream);
     Ok(SshConnectionChain {
         jumps,
         target,
@@ -932,7 +827,8 @@ pub(crate) async fn connect_chain(
     })
 }
 
-async fn connect_hop(
+async fn connect_command_hop(
+    upstream: Option<&client::Handle<SshClientHandler>>,
     hop: &SshCommandHop,
     timeout_seconds: u64,
     verified_keys: Arc<Mutex<Vec<VerifiedHostKey>>>,
@@ -943,76 +839,36 @@ async fn connect_hop(
         None,
     );
     let handler = SshClientHandler::for_command(hop.host.clone(), hop.port, verified_keys);
-    connect_hop_direct_or_proxy(
-        &hop.host,
-        hop.port,
-        &hop.username,
-        hop.proxy_command.as_deref(),
-        &[],
-        config,
-        handler,
-    )
-    .await
-}
-
-async fn connect_hop_through_upstream(
-    upstream: &client::Handle<SshClientHandler>,
-    hop: &SshCommandHop,
-    timeout_seconds: u64,
-    verified_keys: Arc<Mutex<Vec<VerifiedHostKey>>>,
-) -> AppResult<client::Handle<SshClientHandler>> {
-    let config = ssh_client_config(
-        Some(Duration::from_secs(timeout_seconds)),
-        hop.keepalive_interval_ms.map(Duration::from_millis),
-        None,
-    );
-    let handler = SshClientHandler::for_command(hop.host.clone(), hop.port, verified_keys);
-    connect_hop_through(upstream, &hop.host, hop.port, config, handler).await
+    match upstream {
+        Some(upstream) => connect_hop_through(upstream, &hop.host, hop.port, config, handler).await,
+        None => {
+            connect_hop_direct_or_proxy(
+                &hop.host,
+                hop.port,
+                &hop.username,
+                hop.proxy_command.as_deref(),
+                &[],
+                config,
+                handler,
+            )
+            .await
+        }
+    }
 }
 
 async fn authenticate(
     handle: &mut client::Handle<SshClientHandler>,
     hop: &SshCommandHop,
 ) -> AppResult<()> {
-    let username = hop.username.clone();
-    let authenticated = match &hop.auth {
-        SshCommandAuth::Password(password) => {
-            authenticate_password(handle, username, password.clone()).await?
-        }
-        SshCommandAuth::PrivateKey {
-            identity_file,
-            passphrase,
-        } => {
-            authenticate_private_key_path(handle, username, identity_file, passphrase.as_deref())
-                .await?
-        }
-        SshCommandAuth::Agent => authenticate_agent(handle, username).await?,
-        SshCommandAuth::None => handle
-            .authenticate_none(username)
-            .await
-            .map_err(russh_error)?
-            .success(),
-    };
-    if authenticated {
+    if authenticate_session_auth(handle, hop.username.clone(), &hop.auth).await? {
         Ok(())
     } else {
-        Err(AppError::credential(format!(
-            "SSH 认证失败: {}@{}:{}",
-            hop.username, hop.host, hop.port
-        )))
+        Err(ssh_auth_failed(&hop.username, &hop.host, hop.port))
     }
 }
 
 async fn disconnect_chain(connection: SshConnectionChain, message: &str) {
-    let _ = connection
-        .target
-        .disconnect(russh::Disconnect::ByApplication, message, "")
-        .await;
-    for jump in connection.jumps.into_iter().rev() {
-        let _ = jump
-            .disconnect(russh::Disconnect::ByApplication, message, "")
-            .await;
-    }
+    disconnect_ssh_handles(&connection.target, &connection.jumps, message).await;
 }
 
 #[cfg(test)]
@@ -1070,7 +926,7 @@ mod tests {
     #[test]
     fn proxy_command_expands_open_ssh_host_port_user_tokens() {
         let hop = SshCommandHop {
-            auth: SshCommandAuth::None,
+            auth: SshSessionAuth::None,
             auth_mode: AuthMode::None,
             connect_timeout_ms: None,
             credential_ref: None,

@@ -20,7 +20,7 @@ use tokio::sync::{mpsc as tokio_mpsc, Notify};
 
 use crate::{
     error::{AppError, AppResult},
-    models::session::{AuthMode, SavedSession, SessionType, SshTunnel},
+    models::session::{SavedSession, SessionType, SshTunnel},
     services::{
         local_pty_service::PtySpawn,
         ssh_command_service::{SshCommandSecretResolver, SystemSshSecretResolver},
@@ -29,12 +29,11 @@ use crate::{
         ssh_transport::{
             authenticate_agent, authenticate_agent_matching, authenticate_keyboard_password,
             authenticate_password, authenticate_private_key, authenticate_private_key_path,
-            connect_hop_direct_or_proxy, connect_hop_through, key_error, matching_jump_session,
-            required_credential_ref, russh_error, ssh_client_config, NativeAuthInteraction,
-            SshClientHandler,
+            connect_hop_direct_or_proxy, connect_hop_through, disconnect_ssh_handles, key_error,
+            matching_jump_session, resolve_ssh_session_endpoint, russh_error, ssh_auth_failed,
+            ssh_client_config, NativeAuthInteraction, SshClientHandler, SshSessionAuth,
         },
     },
-    validation::required_text,
 };
 
 const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -541,14 +540,7 @@ async fn run_native_ssh_terminal(
     }
 
     tunnels.shutdown().await;
-    let _ = handle
-        .disconnect(russh::Disconnect::ByApplication, "terminal closed", "")
-        .await;
-    for hop in jumps.into_iter().rev() {
-        let _ = hop
-            .disconnect(russh::Disconnect::ByApplication, "terminal closed", "")
-            .await;
-    }
+    disconnect_ssh_handles(&handle, &jumps, "terminal closed").await;
     Ok(())
 }
 
@@ -715,17 +707,11 @@ enum NativeSshHop {
 
 #[derive(Clone)]
 enum NativeSshAuth {
-    Agent,
+    Session(SshSessionAuth),
     OpenSsh {
         paths: Vec<PathBuf>,
         use_agent: bool,
         identities_only: bool,
-    },
-    None,
-    Password(String),
-    PrivateKey {
-        identity_file: PathBuf,
-        passphrase: Option<String>,
     },
 }
 
@@ -734,70 +720,20 @@ impl NativeSshTarget {
         session: &SavedSession,
         secrets: &dyn SshCommandSecretResolver,
     ) -> AppResult<Self> {
-        let host = required_text("主机", &session.host)?;
-        let username = required_text("用户名", &session.username)?;
-        if session.port == 0 {
-            return Err(AppError::validation("端口必须大于 0"));
-        }
-        let auth = match session.auth_mode {
-            AuthMode::Password => {
-                let credential_ref = required_credential_ref(session, "密码认证需要凭据引用")?;
-                NativeSshAuth::Password(secrets.secret_for(credential_ref)?)
-            }
-            AuthMode::Key => {
-                let identity_file = session
-                    .ssh_options
-                    .as_ref()
-                    .and_then(|options| options.identity_file.as_deref())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        AppError::validation("密钥认证需要 ssh_options.identity_file")
-                    })?;
-                if identity_file.contains('\n')
-                    || identity_file.contains('\r')
-                    || identity_file.contains('\0')
-                {
-                    return Err(AppError::validation("identity_file 不能包含控制字符"));
-                }
-                let passphrase = session
-                    .credential_ref
-                    .as_deref()
-                    .map(|credential_ref| secrets.secret_for(credential_ref))
-                    .transpose()?;
-                NativeSshAuth::PrivateKey {
-                    identity_file: PathBuf::from(identity_file),
-                    passphrase,
-                }
-            }
-            AuthMode::Agent => NativeSshAuth::Agent,
-            AuthMode::None => NativeSshAuth::None,
-        };
+        let resolved = resolve_ssh_session_endpoint(session, secrets)?;
+        let options = session.ssh_options.as_ref();
         Ok(Self {
-            auth,
-            connect_timeout: session
-                .ssh_options
-                .as_ref()
-                .and_then(|options| options.connect_timeout_ms)
+            auth: NativeSshAuth::Session(resolved.auth),
+            connect_timeout: options
+                .and_then(|o| o.connect_timeout_ms)
                 .map(Duration::from_millis),
-            host,
+            host: resolved.host,
             keepalive_interval: effective_keepalive_interval(session),
-            port: session.port,
-            username,
-            tunnels: session
-                .ssh_options
-                .as_ref()
-                .map(|o| o.tunnels.clone())
-                .unwrap_or_default(),
-            proxy_command: session
-                .ssh_options
-                .as_ref()
-                .and_then(|o| o.proxy_command.clone()),
-            jump_hosts: session
-                .ssh_options
-                .as_ref()
-                .map(|o| o.jump_hosts.clone())
-                .unwrap_or_default(),
+            port: resolved.port,
+            username: resolved.username,
+            tunnels: options.map(|o| o.tunnels.clone()).unwrap_or_default(),
+            proxy_command: options.and_then(|o| o.proxy_command.clone()),
+            jump_hosts: options.map(|o| o.jump_hosts.clone()).unwrap_or_default(),
             resolved_jumps: Vec::new(),
         })
     }
@@ -905,7 +841,7 @@ async fn authenticate_native_ssh(
 ) -> AppResult<()> {
     let username = target.username.clone();
     let authenticated = match &target.auth {
-        NativeSshAuth::Password(password) => {
+        NativeSshAuth::Session(SshSessionAuth::Password(password)) => {
             if authenticate_password(handle, username.clone(), password.clone()).await? {
                 true
             } else {
@@ -913,14 +849,16 @@ async fn authenticate_native_ssh(
                     .await?
             }
         }
-        NativeSshAuth::PrivateKey {
+        NativeSshAuth::Session(SshSessionAuth::PrivateKey {
             identity_file,
             passphrase,
-        } => {
+        }) => {
             authenticate_private_key_path(handle, username, identity_file, passphrase.as_deref())
                 .await?
         }
-        NativeSshAuth::Agent => authenticate_agent(handle, username).await.unwrap_or(false),
+        NativeSshAuth::Session(SshSessionAuth::Agent) => {
+            authenticate_agent(handle, username).await.unwrap_or(false)
+        }
         NativeSshAuth::OpenSsh {
             paths,
             use_agent,
@@ -994,7 +932,7 @@ async fn authenticate_native_ssh(
             }
             authenticated
         }
-        NativeSshAuth::None => handle
+        NativeSshAuth::Session(SshSessionAuth::None) => handle
             .authenticate_none(username)
             .await
             .map_err(russh_error)?
@@ -1003,7 +941,7 @@ async fn authenticate_native_ssh(
     let authenticated = if !authenticated
         && matches!(
             target.auth,
-            NativeSshAuth::PrivateKey { .. } | NativeSshAuth::Agent
+            NativeSshAuth::Session(SshSessionAuth::PrivateKey { .. } | SshSessionAuth::Agent)
         ) {
         authenticate_keyboard_password(handle, target.username.clone(), None, interaction).await?
     } else {
@@ -1012,10 +950,7 @@ async fn authenticate_native_ssh(
     if authenticated {
         Ok(())
     } else {
-        Err(AppError::credential(format!(
-            "SSH 认证失败: {}@{}:{}",
-            target.username, target.host, target.port
-        )))
+        Err(ssh_auth_failed(&target.username, &target.host, target.port))
     }
 }
 

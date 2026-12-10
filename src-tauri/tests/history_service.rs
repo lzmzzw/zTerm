@@ -7,10 +7,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use zterm_lib::{
     error::AppError,
     models::{
-        history::{
-            CommandHistoryDraft, HistoryScopeKind, HistorySearchOptions, SessionCommandGroupDraft,
-        },
-        session::{AuthMode, SavedSessionDraft, SessionType},
+        history::{HistoryScopeKind, HistorySearchOptions},
+        session::{AuthMode, LocalOptions, SavedSession, SavedSessionDraft, SessionType},
     },
     services::command_history_service::CommandHistoryService,
     storage::{
@@ -28,10 +26,23 @@ fn ssh_draft(name: &str) -> SavedSessionDraft {
     common::ssh_session_draft(None, name, "example.test", "ops", AuthMode::Agent, None)
 }
 
+fn save_ssh(store: &SqliteStore, name: &str) -> SavedSession {
+    save_session(store, ssh_draft(name)).expect("session should save")
+}
+
+fn search_scope(
+    store: &SqliteStore,
+    kind: HistoryScopeKind,
+    scope_id: &str,
+) -> Vec<zterm_lib::models::history::CommandHistoryEntry> {
+    search_command_history(store, common::history_search(kind, scope_id))
+        .expect("history should search")
+}
+
 #[test]
 fn command_history_captures_completed_commands_and_filters_invalid_input() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let session = save_session(store.as_ref(), ssh_draft("开发机")).expect("session should save");
+    let store = common::open_memory_store();
+    let session = save_ssh(&store, "开发机");
     let service = CommandHistoryService::new(Arc::clone(&store));
 
     service.register_runtime(
@@ -53,17 +64,7 @@ fn command_history_captures_completed_commands_and_filters_invalid_input() {
         .capture_input("runtime-1", "d\rwhoami\n")
         .expect("complete commands should save");
 
-    let entries = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session.id.clone()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("history should search");
+    let entries = search_scope(&store, HistoryScopeKind::SavedSession, &session.id);
     let commands = entries
         .iter()
         .map(|entry| entry.command.as_str())
@@ -80,11 +81,9 @@ fn command_history_captures_completed_commands_and_filters_invalid_input() {
 
 #[test]
 fn command_history_search_filters_limits_and_clears_by_session() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let session_a =
-        save_session(store.as_ref(), ssh_draft("开发机 A")).expect("session should save");
-    let session_b =
-        save_session(store.as_ref(), ssh_draft("开发机 B")).expect("session should save");
+    let store = common::open_memory_store();
+    let session_a = save_ssh(&store, "开发机 A");
+    let session_b = save_ssh(&store, "开发机 B");
     let service = CommandHistoryService::new(Arc::clone(&store));
     service.register_runtime(
         "runtime-a",
@@ -110,13 +109,11 @@ fn command_history_search_filters_limits_and_clears_by_session() {
         .expect("save session b");
 
     let filtered = search_command_history(
-        store.as_ref(),
+        &store,
         HistorySearchOptions {
             query: Some("who".to_string()),
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_a.id.clone()),
             limit: Some(5000),
-            deduplicate: None,
+            ..common::history_search(HistoryScopeKind::SavedSession, &session_a.id)
         },
     )
     .expect("history should search");
@@ -125,24 +122,14 @@ fn command_history_search_filters_limits_and_clears_by_session() {
     assert_eq!(filtered[0].command, "whoami");
 
     let cleared = clear_command_history(
-        store.as_ref(),
+        &store,
         Some(HistoryScopeKind::SavedSession),
         Some(session_a.id.as_str()),
     )
     .expect("session history should clear");
     assert!(cleared.cleared);
 
-    let remaining = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_b.id.clone()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("remaining history should search");
+    let remaining = search_scope(&store, HistoryScopeKind::SavedSession, &session_b.id);
 
     assert_eq!(remaining.len(), 1);
     assert_eq!(
@@ -157,56 +144,45 @@ fn command_history_search_filters_limits_and_clears_by_session() {
 
 #[test]
 fn command_history_deletes_only_selected_entries_in_the_active_scope() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let session_a =
-        save_session(store.as_ref(), ssh_draft("开发机 A")).expect("session should save");
-    let session_b =
-        save_session(store.as_ref(), ssh_draft("开发机 B")).expect("session should save");
+    let store = common::open_memory_store();
+    let session_a = save_ssh(&store, "开发机 A");
+    let session_b = save_ssh(&store, "开发机 B");
     let first = insert_command_history(
-        store.as_ref(),
-        CommandHistoryDraft {
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_a.id.clone()),
-            runtime_session_id: "runtime-a".to_string(),
-            command: "pwd".to_string(),
-            cwd: None,
-            exit_code: None,
-            started_at_ms: 1,
-            finished_at_ms: None,
-        },
+        &store,
+        common::history_draft(
+            HistoryScopeKind::SavedSession,
+            &session_a.id,
+            "runtime-a",
+            "pwd",
+            1,
+        ),
     )
     .expect("first history should save");
     let second = insert_command_history(
-        store.as_ref(),
-        CommandHistoryDraft {
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_a.id.clone()),
-            runtime_session_id: "runtime-a".to_string(),
-            command: "whoami".to_string(),
-            cwd: None,
-            exit_code: None,
-            started_at_ms: 2,
-            finished_at_ms: None,
-        },
+        &store,
+        common::history_draft(
+            HistoryScopeKind::SavedSession,
+            &session_a.id,
+            "runtime-a",
+            "whoami",
+            2,
+        ),
     )
     .expect("second history should save");
     let other_scope = insert_command_history(
-        store.as_ref(),
-        CommandHistoryDraft {
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_b.id.clone()),
-            runtime_session_id: "runtime-b".to_string(),
-            command: "hostname".to_string(),
-            cwd: None,
-            exit_code: None,
-            started_at_ms: 3,
-            finished_at_ms: None,
-        },
+        &store,
+        common::history_draft(
+            HistoryScopeKind::SavedSession,
+            &session_b.id,
+            "runtime-b",
+            "hostname",
+            3,
+        ),
     )
     .expect("other scope history should save");
 
     let result = delete_command_history_entries(
-        store.as_ref(),
+        &store,
         Some(HistoryScopeKind::SavedSession),
         Some(session_a.id.as_str()),
         &[first.id, other_scope.id],
@@ -214,17 +190,7 @@ fn command_history_deletes_only_selected_entries_in_the_active_scope() {
     .expect("selected entries should delete");
     assert_eq!(result.deleted_count, 1);
 
-    let remaining = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_a.id),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("remaining history should search");
+    let remaining = search_scope(&store, HistoryScopeKind::SavedSession, &session_a.id);
     assert_eq!(
         remaining
             .iter()
@@ -236,37 +202,24 @@ fn command_history_deletes_only_selected_entries_in_the_active_scope() {
 
 #[test]
 fn command_history_defaults_to_recent_1000_and_prunes_per_session() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let session = save_session(store.as_ref(), ssh_draft("开发机")).expect("session should save");
+    let store = common::open_memory_store();
+    let session = save_ssh(&store, "开发机");
 
     for index in 0..1002 {
         insert_command_history(
-            store.as_ref(),
-            CommandHistoryDraft {
-                scope_kind: Some(HistoryScopeKind::SavedSession),
-                scope_id: Some(session.id.clone()),
-                runtime_session_id: format!("runtime-{index:04}"),
-                command: format!("cmd-{index:04}"),
-                cwd: None,
-                exit_code: None,
-                started_at_ms: index,
-                finished_at_ms: None,
-            },
+            &store,
+            common::history_draft(
+                HistoryScopeKind::SavedSession,
+                &session.id,
+                format!("runtime-{index:04}"),
+                format!("cmd-{index:04}"),
+                index,
+            ),
         )
         .expect("command should save");
     }
 
-    let entries = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session.id.clone()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("history should search");
+    let entries = search_scope(&store, HistoryScopeKind::SavedSession, &session.id);
 
     assert_eq!(entries.len(), 1000);
     assert_eq!(
@@ -283,34 +236,28 @@ fn command_history_defaults_to_recent_1000_and_prunes_per_session() {
 
 #[test]
 fn command_history_deduplicates_by_most_recent_trimmed_command() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let session = save_session(store.as_ref(), ssh_draft("开发机")).expect("session should save");
+    let store = common::open_memory_store();
+    let session = save_ssh(&store, "开发机");
 
     for (command, started_at_ms) in [("whoami", 10), ("pwd", 20), ("  whoami  ", 30)] {
         insert_command_history(
-            store.as_ref(),
-            CommandHistoryDraft {
-                scope_kind: Some(HistoryScopeKind::SavedSession),
-                scope_id: Some(session.id.clone()),
-                runtime_session_id: format!("runtime-{started_at_ms}"),
-                command: command.to_string(),
-                cwd: None,
-                exit_code: None,
+            &store,
+            common::history_draft(
+                HistoryScopeKind::SavedSession,
+                &session.id,
+                format!("runtime-{started_at_ms}"),
+                command,
                 started_at_ms,
-                finished_at_ms: None,
-            },
+            ),
         )
         .expect("history should insert");
     }
 
     let entries = search_command_history(
-        store.as_ref(),
+        &store,
         HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session.id.clone()),
-            limit: None,
             deduplicate: Some(true),
+            ..common::history_search(HistoryScopeKind::SavedSession, &session.id)
         },
     )
     .expect("deduplicated history should search");
@@ -323,36 +270,30 @@ fn command_history_deduplicates_by_most_recent_trimmed_command() {
 
 #[test]
 fn command_history_search_and_clear_scope_to_local_profile() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     for (profile_id, runtime_session_id, command, started_at_ms) in [
         ("pwsh", "runtime-a", "pwd", 10),
         ("pwsh", "runtime-b", "whoami", 20),
         ("git-bash", "runtime-c", "hostname", 30),
     ] {
         insert_command_history(
-            store.as_ref(),
-            CommandHistoryDraft {
-                scope_kind: Some(HistoryScopeKind::LocalProfile),
-                scope_id: Some(profile_id.to_string()),
-                runtime_session_id: runtime_session_id.to_string(),
-                command: command.to_string(),
-                cwd: None,
-                exit_code: None,
+            &store,
+            common::history_draft(
+                HistoryScopeKind::LocalProfile,
+                profile_id,
+                runtime_session_id,
+                command,
                 started_at_ms,
-                finished_at_ms: None,
-            },
+            ),
         )
         .expect("history should insert");
     }
 
     let runtime_entries = search_command_history(
-        store.as_ref(),
+        &store,
         HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::LocalProfile),
-            scope_id: Some("pwsh".to_string()),
-            limit: None,
             deduplicate: Some(true),
+            ..common::history_search(HistoryScopeKind::LocalProfile, "pwsh")
         },
     )
     .expect("runtime history should search");
@@ -365,25 +306,12 @@ fn command_history_search_and_clear_scope_to_local_profile() {
         vec!["whoami", "pwd"]
     );
 
-    let cleared = clear_command_history(
-        store.as_ref(),
-        Some(HistoryScopeKind::LocalProfile),
-        Some("pwsh"),
-    )
-    .expect("local profile history should clear");
+    let cleared =
+        clear_command_history(&store, Some(HistoryScopeKind::LocalProfile), Some("pwsh"))
+            .expect("local profile history should clear");
     assert!(cleared.cleared);
 
-    let remaining = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::LocalProfile),
-            scope_id: Some("git-bash".to_string()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("remaining history should search");
+    let remaining = search_scope(&store, HistoryScopeKind::LocalProfile, "git-bash");
 
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].runtime_session_id, "runtime-c");
@@ -391,69 +319,54 @@ fn command_history_search_and_clear_scope_to_local_profile() {
 
 #[test]
 fn command_history_search_for_saved_session_uses_connection_scope_only() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let session_a =
-        save_session(store.as_ref(), ssh_draft("开发机 A")).expect("session should save");
-    let session_b =
-        save_session(store.as_ref(), ssh_draft("开发机 B")).expect("session should save");
+    let store = common::open_memory_store();
+    let session_a = save_ssh(&store, "开发机 A");
+    let session_b = save_ssh(&store, "开发机 B");
 
     for (scope_kind, scope_id, runtime_session_id, command, started_at_ms) in [
         (
             HistoryScopeKind::SavedSession,
-            session_a.id.clone(),
-            "runtime-old-a".to_string(),
-            "uptime".to_string(),
+            session_a.id.as_str(),
+            "runtime-old-a",
+            "uptime",
             10,
         ),
         (
             HistoryScopeKind::SavedSession,
-            session_a.id.clone(),
-            "runtime-current".to_string(),
-            "df -h".to_string(),
+            session_a.id.as_str(),
+            "runtime-current",
+            "df -h",
             30,
         ),
         (
             HistoryScopeKind::SavedSession,
-            session_b.id.clone(),
-            "runtime-b".to_string(),
-            "hostname".to_string(),
+            session_b.id.as_str(),
+            "runtime-b",
+            "hostname",
             20,
         ),
         (
             HistoryScopeKind::LocalProfile,
-            "pwsh".to_string(),
-            "runtime-local".to_string(),
-            "whoami".to_string(),
+            "pwsh",
+            "runtime-local",
+            "whoami",
             40,
         ),
     ] {
         insert_command_history(
-            store.as_ref(),
-            CommandHistoryDraft {
-                scope_kind: Some(scope_kind),
-                scope_id: Some(scope_id),
+            &store,
+            common::history_draft(
+                scope_kind,
+                scope_id,
                 runtime_session_id,
                 command,
-                cwd: None,
-                exit_code: None,
                 started_at_ms,
-                finished_at_ms: None,
-            },
+            ),
         )
         .expect("history should insert");
     }
 
-    let entries = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_a.id.clone()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("history should search");
+    let entries = search_scope(&store, HistoryScopeKind::SavedSession, &session_a.id);
 
     assert_eq!(
         entries
@@ -464,24 +377,14 @@ fn command_history_search_for_saved_session_uses_connection_scope_only() {
     );
 
     let cleared = clear_command_history(
-        store.as_ref(),
+        &store,
         Some(HistoryScopeKind::SavedSession),
         Some(session_a.id.as_str()),
     )
     .expect("active tab history should clear");
     assert!(cleared.cleared);
 
-    let remaining = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_b.id.clone()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("remaining history should search");
+    let remaining = search_scope(&store, HistoryScopeKind::SavedSession, &session_b.id);
 
     assert_eq!(
         remaining
@@ -491,17 +394,7 @@ fn command_history_search_for_saved_session_uses_connection_scope_only() {
         vec!["hostname"]
     );
 
-    let local_entries = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::LocalProfile),
-            scope_id: Some("pwsh".to_string()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("local profile history should remain");
+    let local_entries = search_scope(&store, HistoryScopeKind::LocalProfile, "pwsh");
     assert_eq!(
         local_entries
             .iter()
@@ -513,8 +406,8 @@ fn command_history_search_for_saved_session_uses_connection_scope_only() {
 
 #[test]
 fn command_history_ignores_terminal_control_responses() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let session = save_session(store.as_ref(), ssh_draft("开发机")).expect("session should save");
+    let store = common::open_memory_store();
+    let session = save_ssh(&store, "开发机");
     let service = CommandHistoryService::new(Arc::clone(&store));
 
     service.register_runtime(
@@ -530,17 +423,7 @@ fn command_history_ignores_terminal_control_responses() {
         .capture_input("runtime-1", "\u{1b}[1;1R\u{1b}[Ill\u{1b}[O\r")
         .expect("command mixed with control input should save only command text");
 
-    let entries = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session.id),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("history should search");
+    let entries = search_scope(&store, HistoryScopeKind::SavedSession, &session.id);
 
     assert_eq!(
         entries
@@ -553,7 +436,7 @@ fn command_history_ignores_terminal_control_responses() {
 
 #[test]
 fn command_history_uses_shell_submitted_commands_for_integrated_runtimes() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let service = CommandHistoryService::new(Arc::clone(&store));
 
     service.register_runtime(
@@ -591,17 +474,7 @@ fn command_history_uses_shell_submitted_commands_for_integrated_runtimes() {
     assert_eq!(second, "\r\ncommand output");
     assert!(!first_changed);
     assert!(second_changed);
-    let entries = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::LocalProfile),
-            scope_id: Some("pwsh".to_string()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("integrated history should search");
+    let entries = search_scope(&store, HistoryScopeKind::LocalProfile, "pwsh");
     assert_eq!(
         entries
             .iter()
@@ -613,7 +486,7 @@ fn command_history_uses_shell_submitted_commands_for_integrated_runtimes() {
 
 #[test]
 fn command_history_strips_invalid_shell_markers_without_persisting_them() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let service = CommandHistoryService::new(Arc::clone(&store));
     service.register_runtime(
         "runtime-pwsh",
@@ -632,23 +505,12 @@ fn command_history_strips_invalid_shell_markers_without_persisting_them() {
 
     assert_eq!(visible, "beforeafter");
     assert!(!history_changed);
-    let entries = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::LocalProfile),
-            scope_id: Some("pwsh".to_string()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("history should search");
-    assert!(entries.is_empty());
+    assert!(search_scope(&store, HistoryScopeKind::LocalProfile, "pwsh").is_empty());
 }
 
 #[test]
 fn command_history_skips_runtime_without_history_scope() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let service = CommandHistoryService::new(Arc::clone(&store));
 
     service.register_runtime("runtime-legacy", None, None, None);
@@ -656,22 +518,10 @@ fn command_history_skips_runtime_without_history_scope() {
         .capture_input("runtime-legacy", "pwd\r")
         .expect("missing history scope should not break terminal input");
 
-    let entries = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::LocalProfile),
-            scope_id: Some("pwsh".to_string()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("history should search");
-
-    assert!(entries.is_empty());
+    assert!(search_scope(&store, HistoryScopeKind::LocalProfile, "pwsh").is_empty());
 
     let search_error = search_command_history(
-        store.as_ref(),
+        &store,
         HistorySearchOptions {
             query: None,
             scope_kind: None,
@@ -683,34 +533,30 @@ fn command_history_skips_runtime_without_history_scope() {
     .expect_err("history search without scope should fail");
     assert!(matches!(search_error, AppError::Validation(_)));
 
-    let clear_error = clear_command_history(store.as_ref(), None, None)
+    let clear_error = clear_command_history(&store, None, None)
         .expect_err("history clear without scope should fail");
     assert!(matches!(clear_error, AppError::Validation(_)));
 }
 
 #[test]
 fn session_command_groups_round_trip_and_stay_scoped_to_saved_session() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
-    let session_a =
-        save_session(store.as_ref(), ssh_draft("开发机 A")).expect("session should save");
-    let session_b =
-        save_session(store.as_ref(), ssh_draft("开发机 B")).expect("session should save");
+    let store = common::open_memory_store();
+    let session_a = save_ssh(&store, "开发机 A");
+    let session_b = save_ssh(&store, "开发机 B");
 
     let saved = save_session_command_group(
-        store.as_ref(),
-        SessionCommandGroupDraft {
-            id: None,
-            saved_session_id: Some(session_a.id.clone()),
-            scope_kind: HistoryScopeKind::SavedSession,
-            scope_id: session_a.id.clone(),
-            name: "巡检".to_string(),
-            commands: vec![
+        &store,
+        common::command_group_draft(
+            None,
+            &session_a.id,
+            "巡检",
+            vec![
                 " uptime ".to_string(),
                 "".to_string(),
                 "df -h".to_string(),
                 "   ".to_string(),
             ],
-        },
+        ),
     )
     .expect("command group should save");
 
@@ -724,31 +570,23 @@ fn session_command_groups_round_trip_and_stay_scoped_to_saved_session() {
         vec!["uptime", "df -h"]
     );
 
-    let session_a_groups = list_session_command_groups(
-        store.as_ref(),
-        HistoryScopeKind::SavedSession,
-        &session_a.id,
-    )
-    .expect("groups should list");
-    let session_b_groups = list_session_command_groups(
-        store.as_ref(),
-        HistoryScopeKind::SavedSession,
-        &session_b.id,
-    )
-    .expect("groups should list");
+    let session_a_groups =
+        list_session_command_groups(&store, HistoryScopeKind::SavedSession, &session_a.id)
+            .expect("groups should list");
+    let session_b_groups =
+        list_session_command_groups(&store, HistoryScopeKind::SavedSession, &session_b.id)
+            .expect("groups should list");
     assert_eq!(session_a_groups.len(), 1);
     assert_eq!(session_b_groups.len(), 0);
 
     let updated = save_session_command_group(
-        store.as_ref(),
-        SessionCommandGroupDraft {
-            id: Some(saved.id.clone()),
-            saved_session_id: Some(session_a.id.clone()),
-            scope_kind: HistoryScopeKind::SavedSession,
-            scope_id: session_a.id.clone(),
-            name: "快速巡检".to_string(),
-            commands: vec!["whoami".to_string()],
-        },
+        &store,
+        common::command_group_draft(
+            Some(saved.id.clone()),
+            &session_a.id,
+            "快速巡检",
+            vec!["whoami".to_string()],
+        ),
     )
     .expect("command group should update");
 
@@ -757,31 +595,29 @@ fn session_command_groups_round_trip_and_stay_scoped_to_saved_session() {
     assert_eq!(updated.items.len(), 1);
     assert_eq!(updated.items[0].command, "whoami");
 
-    let deleted = delete_session_command_group(store.as_ref(), &updated.id)
+    let deleted = delete_session_command_group(&store, &updated.id)
         .expect("command group should delete");
     assert!(deleted.deleted);
-    assert!(list_session_command_groups(
-        store.as_ref(),
-        HistoryScopeKind::SavedSession,
-        &session_a.id,
-    )
-    .expect("groups should list")
-    .is_empty());
+    assert!(
+        list_session_command_groups(&store, HistoryScopeKind::SavedSession, &session_a.id)
+            .expect("groups should list")
+            .is_empty()
+    );
 }
 
 #[test]
 fn saved_local_connections_isolate_history_and_command_groups() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
+    let store = common::open_memory_store();
     let service = CommandHistoryService::new(Arc::clone(&store));
     let sessions = ["project-a", "project-b"].map(|name| {
         let mut draft = ssh_draft(name);
         draft.session_type = SessionType::Local;
-        draft.local_options = Some(zterm_lib::models::session::LocalOptions {
+        draft.local_options = Some(LocalOptions {
             profile_id: Some("pwsh".to_string()),
             working_directory: Some(format!("C:\\{name}")),
             environment: Vec::new(),
         });
-        save_session(store.as_ref(), draft).expect("local session should save")
+        save_session(&store, draft).expect("local session should save")
     });
     for session in &sessions {
         service.register_runtime(
@@ -794,38 +630,23 @@ fn saved_local_connections_isolate_history_and_command_groups() {
             .capture_input(&session.id, &format!("echo {}\r", session.name))
             .expect("history should save");
         save_session_command_group(
-            store.as_ref(),
-            SessionCommandGroupDraft {
-                id: None,
-                saved_session_id: Some(session.id.clone()),
-                scope_kind: HistoryScopeKind::SavedSession,
-                scope_id: session.id.clone(),
-                name: "build".to_string(),
-                commands: vec![format!("echo {}", session.name)],
-            },
+            &store,
+            common::command_group_draft(
+                None,
+                &session.id,
+                "build",
+                vec![format!("echo {}", session.name)],
+            ),
         )
         .expect("local command group should save");
     }
     for session in &sessions {
-        let entries = search_command_history(
-            store.as_ref(),
-            HistorySearchOptions {
-                query: None,
-                scope_kind: Some(HistoryScopeKind::SavedSession),
-                scope_id: Some(session.id.clone()),
-                limit: None,
-                deduplicate: None,
-            },
-        )
-        .expect("history should search");
+        let entries = search_scope(&store, HistoryScopeKind::SavedSession, &session.id);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].command, format!("echo {}", session.name));
-        let groups = list_session_command_groups(
-            store.as_ref(),
-            HistoryScopeKind::SavedSession,
-            &session.id,
-        )
-        .expect("groups should list");
+        let groups =
+            list_session_command_groups(&store, HistoryScopeKind::SavedSession, &session.id)
+                .expect("groups should list");
         assert_eq!(groups.len(), 1);
         assert_eq!(
             groups[0].saved_session_id.as_deref(),
@@ -834,31 +655,17 @@ fn saved_local_connections_isolate_history_and_command_groups() {
         assert_eq!(groups[0].items[0].command, entries[0].command);
     }
     clear_command_history(
-        store.as_ref(),
+        &store,
         Some(HistoryScopeKind::SavedSession),
         Some(&sessions[0].id),
     )
     .expect("first connection history should clear");
-    let remaining = search_command_history(
-        store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(sessions[1].id.clone()),
-            limit: None,
-            deduplicate: None,
-        },
-    )
-    .expect("second connection history should remain");
+    let remaining = search_scope(&store, HistoryScopeKind::SavedSession, &sessions[1].id);
     assert_eq!(remaining.len(), 1);
     assert_eq!(
-        list_session_command_groups(
-            store.as_ref(),
-            HistoryScopeKind::SavedSession,
-            &sessions[0].id
-        )
-        .expect("clear must retain groups")
-        .len(),
+        list_session_command_groups(&store, HistoryScopeKind::SavedSession, &sessions[0].id)
+            .expect("clear must retain groups")
+            .len(),
         1
     );
 }

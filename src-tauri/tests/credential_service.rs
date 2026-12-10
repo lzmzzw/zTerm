@@ -1,35 +1,27 @@
 // Author: Liz
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+mod common;
+
+use std::sync::{Arc, Mutex};
 
 use zterm_lib::{
     error::{AppError, AppResult},
     models::credential::{CredentialDraft, CredentialKind},
-    services::credential_service::{CredentialService, SecretStore},
+    services::credential_service::{CredentialService, MemorySecretStore, SecretStore},
     storage::{credentials::list_credentials, sqlite::SqliteStore},
 };
 
 #[derive(Default)]
 struct FakeSecretStore {
-    values: Mutex<HashMap<String, String>>,
+    inner: MemorySecretStore,
     fail_set: Mutex<Option<String>>,
 }
 
 impl FakeSecretStore {
     fn failing(message: &str) -> Self {
         Self {
-            values: Mutex::new(HashMap::new()),
+            inner: MemorySecretStore::default(),
             fail_set: Mutex::new(Some(message.to_string())),
         }
-    }
-
-    fn remove_secret(&self, credential_ref: &str) {
-        self.values
-            .lock()
-            .expect("fake lock")
-            .remove(credential_ref);
     }
 }
 
@@ -38,51 +30,37 @@ impl SecretStore for FakeSecretStore {
         if let Some(message) = self.fail_set.lock().expect("fake lock").clone() {
             return Err(AppError::credential(message));
         }
-        self.values
-            .lock()
-            .expect("fake lock")
-            .insert(credential_ref.to_string(), secret.to_string());
-        Ok(())
+        self.inner.set_secret(credential_ref, secret)
     }
 
     fn get_secret(&self, credential_ref: &str) -> AppResult<String> {
-        self.values
-            .lock()
-            .expect("fake lock")
-            .get(credential_ref)
-            .cloned()
-            .ok_or_else(|| {
-                AppError::not_found(format!("credential secret not found: {credential_ref}"))
-            })
+        self.inner.get_secret(credential_ref)
     }
 
     fn delete_secret(&self, credential_ref: &str) -> AppResult<()> {
-        self.values
-            .lock()
-            .expect("fake lock")
-            .remove(credential_ref)
-            .map(|_| ())
-            .ok_or_else(|| {
-                AppError::not_found(format!("credential secret not found: {credential_ref}"))
-            })
+        self.inner.delete_secret(credential_ref)
+    }
+}
+
+fn ssh_password_draft(id: &str, name: &str, secret: &str) -> CredentialDraft {
+    CredentialDraft {
+        id: Some(id.to_string()),
+        name: name.to_string(),
+        kind: CredentialKind::SshPassword,
+        secret: secret.to_string(),
     }
 }
 
 #[test]
 fn credential_save_returns_error_when_keyring_write_fails() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
+    let store = common::open_memory_store();
     let secrets = Arc::new(FakeSecretStore::failing(
         "secret backend rejected password=do-not-leak",
     ));
     let service = CredentialService::with_secret_store(Arc::clone(&store), secrets);
 
     let error = service
-        .save_credential(CredentialDraft {
-            id: Some("ssh-prod".to_string()),
-            name: "生产 SSH 密码".to_string(),
-            kind: CredentialKind::SshPassword,
-            secret: "do-not-leak".to_string(),
-        })
+        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码", "do-not-leak"))
         .expect_err("keyring write failure should reject the save");
 
     assert!(matches!(error, AppError::Credential(message) if !message.contains("do-not-leak")));
@@ -93,10 +71,10 @@ fn credential_save_returns_error_when_keyring_write_fails() {
 
 #[test]
 fn credential_read_missing_does_not_return_empty_secret() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
+    let store = common::open_memory_store();
     let service = CredentialService::with_secret_store(
         Arc::clone(&store),
-        Arc::new(FakeSecretStore::default()),
+        Arc::new(MemorySecretStore::default()),
     );
 
     let error = service
@@ -108,20 +86,15 @@ fn credential_read_missing_does_not_return_empty_secret() {
 
 #[test]
 fn credential_metadata_never_persists_plain_secret() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
+    let store = common::open_memory_store();
     let secret = "phase8-plain-secret";
     let service = CredentialService::with_secret_store(
         Arc::clone(&store),
-        Arc::new(FakeSecretStore::default()),
+        Arc::new(MemorySecretStore::default()),
     );
 
     let record = service
-        .save_credential(CredentialDraft {
-            id: Some("ssh-prod".to_string()),
-            name: "生产 SSH 密码".to_string(),
-            kind: CredentialKind::SshPassword,
-            secret: secret.to_string(),
-        })
+        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码", secret))
         .expect("credential should save");
 
     assert_ne!(record.credential_ref, secret);
@@ -136,16 +109,13 @@ fn credential_metadata_never_persists_plain_secret() {
 
 #[test]
 fn credential_update_failure_restores_existing_secret() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
-    let secrets = Arc::new(FakeSecretStore::default());
-    let service = CredentialService::with_secret_store(Arc::clone(&store), secrets);
+    let store = common::open_memory_store();
+    let service = CredentialService::with_secret_store(
+        Arc::clone(&store),
+        Arc::new(MemorySecretStore::default()),
+    );
     let record = service
-        .save_credential(CredentialDraft {
-            id: Some("ssh-prod".to_string()),
-            name: "生产 SSH 密码".to_string(),
-            kind: CredentialKind::SshPassword,
-            secret: "old-secret".to_string(),
-        })
+        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码", "old-secret"))
         .expect("initial credential should save");
 
     store
@@ -164,12 +134,7 @@ fn credential_update_failure_restores_existing_secret() {
         .expect("failure trigger should install");
 
     let error = service
-        .save_credential(CredentialDraft {
-            id: Some("ssh-prod".to_string()),
-            name: "生产 SSH 密码 2".to_string(),
-            kind: CredentialKind::SshPassword,
-            secret: "new-secret".to_string(),
-        })
+        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码 2", "new-secret"))
         .expect_err("metadata failure should reject update");
 
     assert!(matches!(error, AppError::Storage(_)));
@@ -183,19 +148,15 @@ fn credential_update_failure_restores_existing_secret() {
 
 #[test]
 fn credential_delete_removes_metadata_when_secret_is_already_missing() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
-    let secrets = Arc::new(FakeSecretStore::default());
-    let secret_store: Arc<dyn SecretStore> = secrets.clone();
-    let service = CredentialService::with_secret_store(Arc::clone(&store), secret_store);
+    let store = common::open_memory_store();
+    let secrets = Arc::new(MemorySecretStore::default());
+    let service = CredentialService::with_secret_store(Arc::clone(&store), secrets.clone());
     let record = service
-        .save_credential(CredentialDraft {
-            id: Some("ssh-prod".to_string()),
-            name: "生产 SSH 密码".to_string(),
-            kind: CredentialKind::SshPassword,
-            secret: "old-secret".to_string(),
-        })
+        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码", "old-secret"))
         .expect("credential should save");
-    secrets.remove_secret(&record.credential_ref);
+    secrets
+        .delete_secret(&record.credential_ref)
+        .expect("secret should remove");
 
     service
         .delete_credential(&record.id)

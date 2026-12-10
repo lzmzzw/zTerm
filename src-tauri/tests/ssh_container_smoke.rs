@@ -1,7 +1,8 @@
 // Author: Liz
+mod common;
+
 use std::{
     env,
-    io::Read,
     sync::{mpsc, Arc},
     thread,
     time::{Duration, Instant},
@@ -127,7 +128,7 @@ fn enter_container_smoke(
     let auth_secret = opened.auth_secret.clone();
     let (sender, receiver) = mpsc::channel::<Option<String>>();
 
-    thread::spawn(move || read_terminal(opened.reader, sender));
+    thread::spawn(move || common::read_terminal(opened.reader, sender));
 
     let mut output = String::new();
     let mut answered_auth = false;
@@ -137,7 +138,7 @@ fn enter_container_smoke(
     while Instant::now() < deadline {
         match receiver.recv_timeout(Duration::from_millis(500)) {
             Ok(Some(chunk)) => {
-                if !answered_auth && should_answer_auth_prompt(&chunk) {
+                if !answered_auth && common::should_answer_auth_prompt(&chunk) {
                     if let Some(secret) = auth_secret.as_deref() {
                         answered_auth = true;
                         manager
@@ -151,7 +152,7 @@ fn enter_container_smoke(
                         .write(&runtime_id, "\u{1b}[1;1R")
                         .map_err(|error| error.to_string())?;
                 }
-                if !sent_marker && shell_prompt_is_visible(&output) {
+                if !sent_marker && common::shell_prompt_is_visible(&output) {
                     sent_marker = true;
                     manager
                         .write(
@@ -179,28 +180,8 @@ fn enter_container_smoke(
     let _ = manager.close(&runtime_id);
     Err(format!(
         "container smoke timed out before marker was observed; tail={}",
-        terminal_tail(&output)
+        common::terminal_tail(&output)
     ))
-}
-
-fn read_terminal(mut reader: Box<dyn Read + Send>, sender: mpsc::Sender<Option<String>>) {
-    let mut buffer = [0_u8; 8192];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => {
-                let _ = sender.send(None);
-                return;
-            }
-            Ok(read) => {
-                let chunk = String::from_utf8_lossy(&buffer[..read]).to_string();
-                let _ = sender.send(Some(chunk));
-            }
-            Err(_) => {
-                let _ = sender.send(None);
-                return;
-            }
-        }
-    }
 }
 
 fn first_non_empty<'a>(left: &'a str, right: &'a str) -> &'a str {
@@ -209,54 +190,4 @@ fn first_non_empty<'a>(left: &'a str, right: &'a str) -> &'a str {
     } else {
         left.trim()
     }
-}
-
-fn should_answer_auth_prompt(data: &str) -> bool {
-    let normalized = data.to_ascii_lowercase();
-    normalized.contains("password:") || normalized.contains("passphrase for key")
-}
-
-fn shell_prompt_is_visible(output: &str) -> bool {
-    let plain = strip_terminal_controls(output);
-    plain.ends_with("$ ") || plain.ends_with("# ") || plain.contains("\r\n$ ")
-}
-
-fn terminal_tail(output: &str) -> String {
-    let mut chars: Vec<char> = output.chars().rev().take(600).collect();
-    chars.reverse();
-    chars.into_iter().collect::<String>()
-}
-
-fn strip_terminal_controls(input: &str) -> String {
-    let mut output = String::new();
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch != '\u{1b}' {
-            output.push(ch);
-            continue;
-        }
-
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                for next in chars.by_ref() {
-                    if next == '\u{7}' {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    output
 }

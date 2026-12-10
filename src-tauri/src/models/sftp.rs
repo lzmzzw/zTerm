@@ -187,6 +187,38 @@ pub struct TransferEndpoint {
     pub path: String,
 }
 
+impl TransferEndpoint {
+    pub fn local(path: impl Into<String>) -> Self {
+        Self {
+            kind: TransferEndpointKind::Local,
+            saved_session_id: None,
+            path: path.into(),
+        }
+    }
+
+    pub fn saved_session(saved_session_id: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            kind: TransferEndpointKind::SavedSession,
+            saved_session_id: Some(saved_session_id.into()),
+            path: path.into(),
+        }
+    }
+
+    pub fn pair_for_direction(
+        direction: TransferDirection,
+        saved_session_id: &str,
+        local_path: &str,
+        remote_path: &str,
+    ) -> (Self, Self) {
+        let local = Self::local(local_path);
+        let remote = Self::saved_session(saved_session_id, remote_path);
+        match direction {
+            TransferDirection::Upload => (local, remote),
+            TransferDirection::Download => (remote, local),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTransferViewState {
     pub left: TransferEndpoint,

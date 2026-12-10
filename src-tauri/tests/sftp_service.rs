@@ -16,13 +16,8 @@ fn sftp_cache_key_tracks_safe_session_fingerprint_without_secrets() {
     session.updated_at_ms = 100;
     session.credential_ref = Some("credential:sftp-password".to_string());
     session.ssh_options = Some(SshOptions {
-        connect_timeout_ms: Some(15_000),
-        keepalive_interval_ms: Some(30_000),
-        proxy_command: None,
         identity_file: Some("C:/Users/Ops/.ssh/id_ed25519".to_string()),
-        jump_hosts: vec!["jump".to_string()],
-        tunnels: Vec::new(),
-        container: None,
+        ..common::ssh_options_with_jumps(vec!["jump".to_string()])
     });
 
     let key = build_sftp_cache_key(&session).expect("sftp cache key should build");
@@ -76,13 +71,8 @@ fn sftp_key_auth_material_requires_identity_file_and_accepts_agent() {
     assert!(missing_identity.to_string().contains("identity_file"));
 
     key_session.ssh_options = Some(SshOptions {
-        connect_timeout_ms: None,
-        keepalive_interval_ms: None,
-        proxy_command: None,
         identity_file: Some("C:/Users/Ops/.ssh/id_ed25519".to_string()),
-        jump_hosts: Vec::new(),
-        tunnels: Vec::new(),
-        container: None,
+        ..SshOptions::default()
     });
     assert_eq!(
         build_sftp_auth_material(&key_session).expect("key auth material should build"),
@@ -105,13 +95,8 @@ fn sftp_auth_material_does_not_reject_jump_or_proxy_options() {
     let mut session = ssh_session("sftp-jump", "files.example.test", "ops");
     session.auth_mode = AuthMode::None;
     session.ssh_options = Some(SshOptions {
-        connect_timeout_ms: None,
-        keepalive_interval_ms: None,
         proxy_command: Some("ssh -W %h:%p jump".to_string()),
-        identity_file: None,
-        jump_hosts: Vec::new(),
-        tunnels: Vec::new(),
-        container: None,
+        ..SshOptions::default()
     });
     assert_eq!(
         build_sftp_auth_material(&session).expect("proxy command should not be rejected here"),

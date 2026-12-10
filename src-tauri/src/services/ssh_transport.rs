@@ -3,6 +3,8 @@
 //! and authentication helpers shared by interactive terminals, command execution,
 //! and SFTP connections.
 use std::{
+    fmt,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -20,12 +22,14 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::{
     error::{AppError, AppResult},
-    models::session::{SavedSession, SessionType},
+    models::session::{AuthMode, SavedSession, SessionType},
     services::{
+        ssh_command_service::SshCommandSecretResolver,
         ssh_host_key::VerifiedHostKey,
         ssh_native_proxy::spawn_target_stream,
         ssh_native_tunnels::ForwardedTcpip,
     },
+    validation::required_text,
 };
 
 pub(crate) const SSH_WINDOW_SIZE: u32 = 16 * 1024 * 1024;
@@ -468,7 +472,7 @@ pub(crate) fn matching_jump_session<'a>(
     })
 }
 
-fn ssh_prompt_target(session: &SavedSession) -> String {
+pub(crate) fn ssh_prompt_target(session: &SavedSession) -> String {
     if session.username.trim().is_empty() {
         session.host.trim().to_string()
     } else {
@@ -499,4 +503,149 @@ pub(crate) fn key_error(error: keys::Error) -> AppError {
 
 pub(crate) fn agent_error(error: keys::Error) -> AppError {
     AppError::credential(format!("SSH agent 连接失败: {error}"))
+}
+
+#[derive(Clone)]
+pub(crate) enum SshSessionAuth {
+    Agent,
+    None,
+    Password(String),
+    PrivateKey {
+        identity_file: PathBuf,
+        passphrase: Option<String>,
+    },
+}
+
+impl fmt::Debug for SshSessionAuth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Agent => formatter.write_str("Agent"),
+            Self::None => formatter.write_str("None"),
+            Self::Password(_) => formatter.write_str("Password(<redacted>)"),
+            Self::PrivateKey {
+                identity_file,
+                passphrase,
+            } => formatter
+                .debug_struct("PrivateKey")
+                .field("identity_file", identity_file)
+                .field(
+                    "passphrase",
+                    &passphrase
+                        .as_ref()
+                        .map(|_| "<redacted>")
+                        .unwrap_or("<none>"),
+                )
+                .finish(),
+        }
+    }
+}
+
+pub(crate) struct ResolvedSshEndpoint {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) username: String,
+    pub(crate) auth: SshSessionAuth,
+    pub(crate) credential_ref: Option<String>,
+    pub(crate) identity_file: Option<PathBuf>,
+}
+
+pub(crate) fn resolve_ssh_session_endpoint(
+    session: &SavedSession,
+    secrets: &dyn SshCommandSecretResolver,
+) -> AppResult<ResolvedSshEndpoint> {
+    let host = required_text("主机", &session.host)?;
+    let username = required_text("用户名", &session.username)?;
+    if session.port == 0 {
+        return Err(AppError::validation("端口必须大于 0"));
+    }
+    let mut credential_ref = None;
+    let mut identity_file_for_key = None;
+    let auth = match session.auth_mode {
+        AuthMode::Password => {
+            let required = required_credential_ref(session, "密码认证需要凭据引用")?;
+            credential_ref = Some(required.to_string());
+            SshSessionAuth::Password(secrets.secret_for(required)?)
+        }
+        AuthMode::Key => {
+            let identity_file = session
+                .ssh_options
+                .as_ref()
+                .and_then(|options| options.identity_file.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| AppError::validation("密钥认证需要 ssh_options.identity_file"))?;
+            if identity_file.contains('\n')
+                || identity_file.contains('\r')
+                || identity_file.contains('\0')
+            {
+                return Err(AppError::validation("identity_file 不能包含控制字符"));
+            }
+            let identity_path = PathBuf::from(identity_file);
+            identity_file_for_key = Some(identity_path.clone());
+            credential_ref = session.credential_ref.clone();
+            let passphrase = session
+                .credential_ref
+                .as_deref()
+                .map(|credential_ref| secrets.secret_for(credential_ref))
+                .transpose()?;
+            SshSessionAuth::PrivateKey {
+                identity_file: identity_path,
+                passphrase,
+            }
+        }
+        AuthMode::Agent => SshSessionAuth::Agent,
+        AuthMode::None => SshSessionAuth::None,
+    };
+    Ok(ResolvedSshEndpoint {
+        host,
+        port: session.port,
+        username,
+        auth,
+        credential_ref,
+        identity_file: identity_file_for_key,
+    })
+}
+
+pub(crate) async fn authenticate_session_auth<H: client::Handler>(
+    handle: &mut client::Handle<H>,
+    username: String,
+    auth: &SshSessionAuth,
+) -> AppResult<bool> {
+    match auth {
+        SshSessionAuth::Password(password) => {
+            authenticate_password(handle, username, password.clone()).await
+        }
+        SshSessionAuth::PrivateKey {
+            identity_file,
+            passphrase,
+        } => {
+            authenticate_private_key_path(handle, username, identity_file, passphrase.as_deref())
+                .await
+        }
+        SshSessionAuth::Agent => authenticate_agent(handle, username).await,
+        SshSessionAuth::None => handle
+            .authenticate_none(username)
+            .await
+            .map_err(russh_error)
+            .map(|result| result.success()),
+    }
+}
+
+pub(crate) fn ssh_auth_failed(username: &str, host: &str, port: u16) -> AppError {
+    AppError::credential(format!("SSH 认证失败: {username}@{host}:{port}"))
+}
+
+pub(crate) async fn disconnect_ssh_handles(
+    target: &client::Handle<SshClientHandler>,
+    jumps: &[client::Handle<SshClientHandler>],
+    message: &str,
+) {
+    let _ = target
+        .disconnect(russh::Disconnect::ByApplication, message, "")
+        .await;
+    for jump in jumps.iter().rev() {
+        let _ = jump
+            .disconnect(russh::Disconnect::ByApplication, message, "")
+            .await;
+    }
 }

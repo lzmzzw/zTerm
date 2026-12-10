@@ -2,24 +2,52 @@
 use rusqlite::Connection;
 use zterm_lib::storage::migrations::run_migrations;
 
-fn table_exists(connection: &Connection, table_name: &str) -> bool {
+const PHASE_TWO_TABLES: &[&str] = &[
+    "app_settings",
+    "terminal_layout",
+    "file_transfer_view_state",
+    "terminal_profiles",
+    "session_groups",
+    "saved_sessions",
+    "command_history",
+    "transfer_tasks",
+    "transfer_resume",
+    "credential_records",
+    "ai_connection_approval_policies",
+    "ai_tool_pending",
+    "ai_tool_audits",
+    "session_command_groups",
+    "session_command_group_items",
+];
+
+fn sqlite_master_exists(connection: &Connection, kind: &str, name: &str) -> bool {
     connection
         .query_row(
-            "select exists(select 1 from sqlite_master where type = 'table' and name = ?1)",
-            [table_name],
+            "select exists(select 1 from sqlite_master where type = ?1 and name = ?2)",
+            [kind, name],
             |row| row.get::<_, bool>(0),
         )
-        .expect("table existence query should run")
+        .expect("sqlite_master existence query should run")
+}
+
+fn table_exists(connection: &Connection, table_name: &str) -> bool {
+    sqlite_master_exists(connection, "table", table_name)
 }
 
 fn index_exists(connection: &Connection, index_name: &str) -> bool {
+    sqlite_master_exists(connection, "index", index_name)
+}
+
+fn open_migrated() -> Connection {
+    let mut connection = Connection::open_in_memory().expect("in-memory sqlite should open");
+    run_migrations(&mut connection).expect("migrations should run on an empty database");
     connection
-        .query_row(
-            "select exists(select 1 from sqlite_master where type = 'index' and name = ?1)",
-            [index_name],
-            |row| row.get::<_, bool>(0),
-        )
-        .expect("index existence query should run")
+}
+
+fn query_i64(connection: &Connection, sql: &str) -> i64 {
+    connection
+        .query_row(sql, [], |row| row.get(0))
+        .expect("i64 query should run")
 }
 
 fn column_exists(connection: &Connection, table_name: &str, column_name: &str) -> bool {
@@ -38,27 +66,9 @@ fn column_exists(connection: &Connection, table_name: &str, column_name: &str) -
 
 #[test]
 fn migrations_create_all_phase_two_tables() {
-    let mut connection = Connection::open_in_memory().expect("in-memory sqlite should open");
+    let connection = open_migrated();
 
-    run_migrations(&mut connection).expect("migrations should run on an empty database");
-
-    for table_name in [
-        "app_settings",
-        "terminal_layout",
-        "file_transfer_view_state",
-        "terminal_profiles",
-        "session_groups",
-        "saved_sessions",
-        "command_history",
-        "transfer_tasks",
-        "transfer_resume",
-        "credential_records",
-        "ai_connection_approval_policies",
-        "ai_tool_pending",
-        "ai_tool_audits",
-        "session_command_groups",
-        "session_command_group_items",
-    ] {
+    for table_name in PHASE_TWO_TABLES {
         assert!(
             table_exists(&connection, table_name),
             "expected table {table_name} to exist after migrations"
@@ -69,55 +79,28 @@ fn migrations_create_all_phase_two_tables() {
 
 #[test]
 fn migrations_are_idempotent() {
-    let mut connection = Connection::open_in_memory().expect("in-memory sqlite should open");
-
-    run_migrations(&mut connection).expect("first migration run should succeed");
+    let mut connection = open_migrated();
     run_migrations(&mut connection).expect("second migration run should succeed");
 
-    let table_count: i64 = connection
-        .query_row(
-            "select count(*) from sqlite_master where type = 'table' and name in (
-                'app_settings',
-                'terminal_layout',
-                'file_transfer_view_state',
-                'terminal_profiles',
-                'session_groups',
-                'saved_sessions',
-                'command_history',
-                'transfer_tasks',
-                'transfer_resume',
-                'credential_records',
-                'ai_connection_approval_policies',
-                'ai_tool_pending',
-                'ai_tool_audits',
-                'session_command_groups',
-                'session_command_group_items'
-            )",
-            [],
-            |row| row.get(0),
-        )
-        .expect("table count query should run");
+    let table_count = PHASE_TWO_TABLES
+        .iter()
+        .filter(|table_name| table_exists(&connection, table_name))
+        .count();
 
     assert_eq!(table_count, 15);
-    assert!(index_exists(
-        &connection,
-        "idx_session_command_groups_session_sort"
-    ));
-    assert!(index_exists(&connection, "idx_command_history_scope_time"));
-    assert!(index_exists(
-        &connection,
-        "idx_session_command_groups_scope_sort"
-    ));
-    assert!(index_exists(
-        &connection,
-        "idx_session_command_group_items_group_sort"
-    ));
+    for index in [
+        "idx_session_command_groups_session_sort",
+        "idx_command_history_scope_time",
+        "idx_session_command_groups_scope_sort",
+        "idx_session_command_group_items_group_sort",
+    ] {
+        assert!(index_exists(&connection, index));
+    }
 }
 
 #[test]
 fn existing_database_gains_resume_table_without_changing_transfer_schema() {
-    let mut connection = Connection::open_in_memory().unwrap();
-    run_migrations(&mut connection).unwrap();
+    let mut connection = open_migrated();
     connection
         .execute_batch("drop table transfer_resume; pragma user_version = 1;")
         .unwrap();
@@ -138,37 +121,25 @@ fn existing_database_gains_resume_table_without_changing_transfer_schema() {
 
 #[test]
 fn migrations_add_history_scope_columns() {
-    let mut connection = Connection::open_in_memory().expect("in-memory sqlite should open");
+    let connection = open_migrated();
 
-    run_migrations(&mut connection).expect("migrations should run on an empty database");
-
-    assert!(column_exists(&connection, "command_history", "scope_kind"));
-    assert!(column_exists(&connection, "command_history", "scope_id"));
-    assert!(column_exists(
-        &connection,
-        "session_command_groups",
-        "scope_kind"
-    ));
-    assert!(column_exists(
-        &connection,
-        "session_command_groups",
-        "scope_id"
-    ));
+    for (table, column) in [
+        ("command_history", "scope_kind"),
+        ("command_history", "scope_id"),
+        ("session_command_groups", "scope_kind"),
+        ("session_command_groups", "scope_id"),
+    ] {
+        assert!(column_exists(&connection, table, column));
+    }
 }
 
 #[test]
 fn transfer_tasks_schema_adds_strategy_and_endpoint_columns() {
-    let mut connection = Connection::open_in_memory().expect("in-memory sqlite should open");
+    let connection = open_migrated();
 
-    run_migrations(&mut connection).expect("migrations should run on an empty database");
-
-    assert!(column_exists(&connection, "transfer_tasks", "kind"));
-    assert!(column_exists(
-        &connection,
-        "transfer_tasks",
-        "conflict_policy"
-    ));
     for column in [
+        "kind",
+        "conflict_policy",
         "task_origin",
         "source_kind",
         "source_session_id",
@@ -300,9 +271,7 @@ fn migrations_upgrade_legacy_transfer_tasks_with_default_conflict_policy() {
 
 #[test]
 fn command_history_schema_uses_scope_without_saved_session_column() {
-    let mut connection = Connection::open_in_memory().expect("in-memory sqlite should open");
-
-    run_migrations(&mut connection).expect("migrations should run on an empty database");
+    let connection = open_migrated();
 
     assert!(column_exists(&connection, "command_history", "scope_kind"));
     assert!(column_exists(&connection, "command_history", "scope_id"));
@@ -422,16 +391,8 @@ fn migrations_purge_legacy_model_data_and_fields() {
         "ai_tool_pending",
         "conversation_id"
     ));
-    let credentials: i64 = connection
-        .query_row("select count(*) from credential_records", [], |row| {
-            row.get(0)
-        })
-        .expect("credential count should read");
-    let pending: i64 = connection
-        .query_row("select count(*) from ai_tool_pending", [], |row| row.get(0))
-        .expect("pending count should read");
-    assert_eq!(credentials, 1);
-    assert_eq!(pending, 1);
+    assert_eq!(query_i64(&connection, "select count(*) from credential_records"), 1);
+    assert_eq!(query_i64(&connection, "select count(*) from ai_tool_pending"), 1);
 }
 
 #[test]
@@ -468,9 +429,7 @@ fn migrations_drop_source_reuse_records() {
 
 #[test]
 fn saved_sessions_accept_local_type_after_migration() {
-    let mut connection = Connection::open_in_memory().expect("in-memory sqlite should open");
-
-    run_migrations(&mut connection).expect("migrations should run on an empty database");
+    let connection = open_migrated();
     connection
         .execute(
             "
@@ -490,8 +449,7 @@ fn saved_sessions_accept_local_type_after_migration() {
 
 #[test]
 fn saved_sessions_accept_ftp_and_sftp_types_after_migration() {
-    let mut connection = rusqlite::Connection::open_in_memory().expect("database should open");
-    run_migrations(&mut connection).expect("migrations should run on an empty database");
+    let connection = open_migrated();
 
     for (id, session_type, port) in [("ftp-1", "ftp", 21), ("sftp-1", "sftp", 22)] {
         connection
@@ -505,14 +463,13 @@ fn saved_sessions_accept_ftp_and_sftp_types_after_migration() {
             .expect("FTP/SFTP session type should satisfy the schema constraint");
     }
 
-    let count: i64 = connection
-        .query_row(
-            "select count(*) from saved_sessions where type in ('ftp', 'sftp')",
-            [],
-            |row| row.get(0),
-        )
-        .expect("new session types should be queryable");
-    assert_eq!(count, 2);
+    assert_eq!(
+        query_i64(
+            &connection,
+            "select count(*) from saved_sessions where type in ('ftp', 'sftp')"
+        ),
+        2
+    );
 }
 
 #[test]

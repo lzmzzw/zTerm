@@ -2,7 +2,6 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::atomic::{AtomicU32, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{params, params_from_iter, types::Value, OptionalExtension, Row};
@@ -15,10 +14,16 @@ use crate::{
         DeleteCommandHistoryEntriesResult, HistoryScopeKind, HistorySearchOptions,
         SessionCommandGroup, SessionCommandGroupDraft, SessionCommandGroupItem,
     },
-    storage::sqlite::SqliteStore,
+    storage::sqlite::{decode_enum_col, SqliteStore},
+    time::now_ms,
 };
 
 pub const COMMAND_HISTORY_TABLE: &str = "command_history";
+const COMMAND_HISTORY_SELECT: &str = "
+    select id, scope_kind, scope_id, runtime_session_id, command, cwd, exit_code,
+           started_at_ms, finished_at_ms
+    from command_history
+";
 const DEFAULT_HISTORY_LIMIT: usize = 1000;
 const MAX_HISTORY_LIMIT: usize = 1000;
 const MAX_COMMAND_LENGTH: usize = 4096;
@@ -136,13 +141,7 @@ pub(crate) fn search_command_history_prefix(
         }
         let where_clause = filters.where_clause();
         let sql = format!(
-            "
-            select id, scope_kind, scope_id, runtime_session_id, command, cwd, exit_code,
-                   started_at_ms, finished_at_ms
-            from command_history
-            {where_clause}
-            order by started_at_ms desc, id desc
-            "
+            "{COMMAND_HISTORY_SELECT} {where_clause} order by started_at_ms desc, id desc"
         );
         let mut statement = connection.prepare(&sql)?;
         // Apply the limit after deduplication, retaining the latest record for
@@ -182,14 +181,7 @@ fn search_command_history_for_scope(
         let filters = history_filters(scope, query);
         let where_clause = filters.where_clause();
         let sql = format!(
-            "
-            select id, scope_kind, scope_id, runtime_session_id, command, cwd, exit_code,
-                   started_at_ms, finished_at_ms
-            from command_history
-            {where_clause}
-            order by started_at_ms desc, id desc
-            limit ?
-            "
+            "{COMMAND_HISTORY_SELECT} {where_clause} order by started_at_ms desc, id desc limit ?"
         );
         let mut params = filters.into_params();
         params.push(Value::Integer(limit));
@@ -210,14 +202,7 @@ fn search_deduplicated_command_history(
         let where_clause = filters.where_clause();
         let scan_limit = limit.saturating_mul(8).clamp(limit, 8_000) as i64;
         let sql = format!(
-            "
-            select id, scope_kind, scope_id, runtime_session_id, command, cwd, exit_code,
-                   started_at_ms, finished_at_ms
-            from command_history
-            {where_clause}
-            order by started_at_ms desc, id desc
-            limit ?
-            "
+            "{COMMAND_HISTORY_SELECT} {where_clause} order by started_at_ms desc, id desc limit ?"
         );
         let mut params = filters.into_params();
         params.push(Value::Integer(scan_limit));
@@ -388,7 +373,7 @@ pub fn save_session_command_group(
         return Err(AppError::validation("指令组名称不能为空"));
     }
     let commands = normalize_group_commands(draft.commands)?;
-    let now = now_ms()?;
+    let now = now_ms();
     let requested_group_id = draft.id.is_some();
     let group_id = draft
         .id
@@ -575,19 +560,10 @@ fn map_entry(row: &Row<'_>) -> rusqlite::Result<CommandHistoryEntry> {
 }
 
 fn map_command_group_without_items(row: &Row<'_>) -> rusqlite::Result<SessionCommandGroup> {
-    let scope_kind_value: String = row.get(2)?;
     Ok(SessionCommandGroup {
         id: row.get(0)?,
         saved_session_id: row.get(1)?,
-        scope_kind: HistoryScopeKind::from_db(&scope_kind_value).ok_or_else(|| {
-            rusqlite::Error::FromSqlConversionFailure(
-                2,
-                rusqlite::types::Type::Text,
-                Box::new(AppError::storage(format!(
-                    "invalid history scope kind: {scope_kind_value}"
-                ))),
-            )
-        })?,
+        scope_kind: decode_enum_col(row, 2, "history scope kind", HistoryScopeKind::from_db)?,
         scope_id: row.get(3)?,
         name: row.get(4)?,
         items: Vec::new(),
@@ -689,13 +665,6 @@ fn prune_history_for_scope(
         ],
     )?;
     Ok(())
-}
-
-fn now_ms() -> AppResult<i64> {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| AppError::storage(error.to_string()))?;
-    Ok(duration.as_millis() as i64)
 }
 
 #[cfg(test)]

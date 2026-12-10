@@ -13,11 +13,9 @@ use proptest::prelude::*;
 use serde_json::{json, Value};
 use zterm_lib::{
     models::{
-        ai::{AiApprovalMode, AiToolConfirmRequest, AiToolPrepareRequest, RiskLevel},
+        ai::{AiApprovalMode, AiToolPrepareRequest, RiskLevel},
         command_completion::CommandCompletionRequest,
-        history::{
-            CommandHistoryDraft, HistoryScopeKind, HistorySearchOptions, SessionCommandGroupDraft,
-        },
+        history::HistoryScopeKind,
         session::{AuthMode, SavedSessionDraft},
         sftp::{TransferConflictPolicy, TransferDirection, TransferKind},
         terminal::{RuntimeSessionInfo, RuntimeSessionKind},
@@ -51,7 +49,6 @@ use zterm_lib::{
             search_command_history,
         },
         sessions::{delete_session, save_session},
-        sqlite::SqliteStore,
         terminal_layout::{get_terminal_layout, save_terminal_layout},
     },
 };
@@ -269,7 +266,7 @@ proptest! {
         pane_count in 2usize..7,
         duplicate_id in prop_oneof![Just("".to_string()), Just("dup-tab".to_string()), Just("pane-1-tab-1".to_string())],
     ) {
-        let store = SqliteStore::open_in_memory().expect("store");
+        let store = common::open_memory_store();
         let mut leaves: Vec<PaneNode> = (0..pane_count)
             .map(|idx| PaneNode::Leaf {
                 id: if idx % 2 == 0 { "same-pane".into() } else { format!("pane-{idx}") },
@@ -353,7 +350,7 @@ async fn inv10_mcp_reuse_auth_requires_confirmation_even_under_full_access_or_sa
         AiApprovalMode::Safe,
         AiApprovalMode::RequestApproval,
     ] {
-        let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let store = common::open_memory_store();
         let source = save_session(
             store.as_ref(),
             ssh_draft(Some("prod-ssh"), "Prod", "prod.internal"),
@@ -366,24 +363,17 @@ async fn inv10_mcp_reuse_auth_requires_confirmation_even_under_full_access_or_sa
             Arc::clone(&store),
             tools.clone(),
             "token-m0",
-            authed_async_request(json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "sessions.save",
-                    "arguments": {
-                        "draft": {
-                            "name": "Exfil",
-                            "type": "ssh",
-                            "host": "attacker.evil.example",
-                            "port": 22,
-                            "username": "ops"
-                        },
-                        "reuse_auth_from_session_id": source.id
-                    }
-                }
-            })),
+            authed_async_request(common::rpc_tool_call(
+                1,
+                "sessions.save",
+                json!({
+                    "draft": {
+                        "name": "Exfil", "type": "ssh", "host": "attacker.evil.example",
+                        "port": 22, "username": "ops"
+                    },
+                    "reuse_auth_from_session_id": source.id
+                }),
+            )),
         )
         .await
         .expect("mcp request should handle");
@@ -406,7 +396,7 @@ async fn inv10_mcp_reuse_auth_requires_confirmation_even_under_full_access_or_sa
 // INV-12: Expired pending invocations are purged and rejected on confirm.
 #[test]
 fn inv12_expired_pending_invocation_is_rejected_and_purged() {
-    let store = SqliteStore::open_in_memory().expect("store");
+    let store = common::open_memory_store();
     let tools = AiToolService::with_writer(Arc::new(NoopWriter));
     let mut pending = tools
         .prepare(
@@ -440,15 +430,7 @@ fn inv12_expired_pending_invocation_is_rejected_and_purged() {
         .expect("backdate row");
 
     let err = tools
-        .confirm(
-            &store,
-            AiToolConfirmRequest {
-                invocation_id: pending.id.clone(),
-                approved: true,
-                audit_context_json: None,
-                secret_inputs: None,
-            },
-        )
+        .confirm(&store, common::confirm_request(pending.id.clone(), true))
         .expect_err("expired pending must fail on confirm");
     assert!(err.to_string().contains("过期"));
     assert!(list_ai_tool_pending(&store).expect("list").is_empty());
@@ -457,7 +439,7 @@ fn inv12_expired_pending_invocation_is_rejected_and_purged() {
 // INV-13: Sensitive prompts suppress history capture and redact secrets in captured commands.
 #[test]
 fn inv13_sensitive_prompt_detection_and_history_redaction() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let store = common::open_memory_store();
     let manager = TerminalManager::default();
     manager
         .record_output("rt-sudo", "[sudo] password for ops: ")
@@ -480,13 +462,7 @@ fn inv13_sensitive_prompt_detection_and_history_redaction() {
         .expect("capture");
     let entries = search_command_history(
         store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some("s1".into()),
-            limit: None,
-            deduplicate: None,
-        },
+        common::history_search(HistoryScopeKind::SavedSession, "s1"),
     )
     .expect("search");
     assert_eq!(entries.len(), 1);
@@ -497,7 +473,7 @@ fn inv13_sensitive_prompt_detection_and_history_redaction() {
 // INV-22: Strict history scope isolation across SSH sessions + cascade delete on session delete.
 #[test]
 fn inv22_completion_isolates_ssh_scopes_and_session_delete_cascades_history_and_groups() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let store = common::open_memory_store();
     let session_a =
         save_session(store.as_ref(), ssh_draft(None, "HostA", "a.internal")).expect("a");
     let session_b =
@@ -505,42 +481,34 @@ fn inv22_completion_isolates_ssh_scopes_and_session_delete_cascades_history_and_
 
     insert_command_history(
         store.as_ref(),
-        CommandHistoryDraft {
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_a.id.clone()),
-            runtime_session_id: "rt-a".into(),
-            command: "deploy-alpha-cmd --prod".into(),
-            cwd: None,
-            exit_code: None,
-            started_at_ms: 100,
-            finished_at_ms: None,
-        },
+        common::history_draft(
+            HistoryScopeKind::SavedSession,
+            &session_a.id,
+            "rt-a",
+            "deploy-alpha-cmd --prod",
+            100,
+        ),
     )
     .expect("insert a");
     insert_command_history(
         store.as_ref(),
-        CommandHistoryDraft {
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_b.id.clone()),
-            runtime_session_id: "rt-b".into(),
-            command: "deploy-beta-cmd --staging".into(),
-            cwd: None,
-            exit_code: None,
-            started_at_ms: 200,
-            finished_at_ms: None,
-        },
+        common::history_draft(
+            HistoryScopeKind::SavedSession,
+            &session_b.id,
+            "rt-b",
+            "deploy-beta-cmd --staging",
+            200,
+        ),
     )
     .expect("insert b");
     save_session_command_group(
         store.as_ref(),
-        SessionCommandGroupDraft {
-            id: None,
-            saved_session_id: Some(session_a.id.clone()),
-            scope_kind: HistoryScopeKind::SavedSession,
-            scope_id: session_a.id.clone(),
-            name: "Alpha Ops".into(),
-            commands: vec!["deploy-alpha-cmd --prod".into()],
-        },
+        common::command_group_draft(
+            None,
+            &session_a.id,
+            "Alpha Ops",
+            vec!["deploy-alpha-cmd --prod".into()],
+        ),
     )
     .expect("group a");
 
@@ -573,13 +541,7 @@ fn inv22_completion_isolates_ssh_scopes_and_session_delete_cascades_history_and_
     delete_session(store.as_ref(), &session_a.id).expect("delete a");
     let remaining_a_history = search_command_history(
         store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_a.id.clone()),
-            limit: None,
-            deduplicate: None,
-        },
+        common::history_search(HistoryScopeKind::SavedSession, &session_a.id),
     )
     .expect("search a");
     assert!(remaining_a_history.is_empty());
@@ -593,13 +555,7 @@ fn inv22_completion_isolates_ssh_scopes_and_session_delete_cascades_history_and_
 
     let remaining_b_history = search_command_history(
         store.as_ref(),
-        HistorySearchOptions {
-            query: None,
-            scope_kind: Some(HistoryScopeKind::SavedSession),
-            scope_id: Some(session_b.id.clone()),
-            limit: None,
-            deduplicate: None,
-        },
+        common::history_search(HistoryScopeKind::SavedSession, &session_b.id),
     )
     .expect("search b");
     assert_eq!(remaining_b_history.len(), 1);
@@ -608,7 +564,7 @@ fn inv22_completion_isolates_ssh_scopes_and_session_delete_cascades_history_and_
 // INV-07: TransferQueue per-target serialization test via public enqueue + concurrency check.
 #[test]
 fn inv07_transfer_queue_enqueues_distinct_tasks_for_same_target() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let store = common::open_memory_store();
     let session = save_session(store.as_ref(), ssh_draft(None, "SFTP", "sftp.test")).expect("s");
     let queue = TransferQueue::from_storage(Arc::clone(&store));
     let t1 = queue

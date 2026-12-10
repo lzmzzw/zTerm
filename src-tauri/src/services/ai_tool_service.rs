@@ -16,11 +16,10 @@ use crate::services::{
     ai_tool_catalog::{tool_definition, tool_definitions},
     command_history_service::CommandHistoryService,
     credential_service::CredentialService,
-    ftp_service,
     sftp_service::{local_path_total_bytes, SftpService},
     ssh_command_service::SshCommandService,
     terminal_manager::TerminalManager,
-    transfer_queue::{spawn_managed_transfer, TransferQueue},
+    transfer_queue::{spawn_endpoint_transfer, TransferQueue},
 };
 use crate::{
     error::{AppError, AppResult},
@@ -33,8 +32,8 @@ use crate::{
         credential::{CredentialDraft, CredentialKind, CredentialRecord},
         session::{AuthMode, SavedSession, SavedSessionDraft, SessionType},
         sftp::{
-            TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferEndpointKind,
-            TransferKind, TransferTask, TransferTaskOrigin,
+            TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferKind,
+            TransferTask, TransferTaskOrigin,
         },
         terminal::{RuntimeSessionInfo, RuntimeSessionKind},
     },
@@ -388,13 +387,8 @@ impl AiToolService {
         credential_service: CredentialService,
     ) -> Self {
         Self {
-            writer,
             credential_service: Some(credential_service),
-            transfer_queue: None,
-            sftp_service: None,
-            ssh_command_service: None,
-            completion_broker: Arc::new(AiToolCompletionBroker::default()),
-            active_terminal: Arc::new(Mutex::new(None)),
+            ..Self::with_writer(writer)
         }
     }
 
@@ -406,13 +400,11 @@ impl AiToolService {
         ssh_command_service: SshCommandService,
     ) -> Self {
         Self {
-            writer,
             credential_service: Some(credential_service),
             transfer_queue: Some(transfer_queue),
             sftp_service: Some(sftp_service),
             ssh_command_service: Some(ssh_command_service),
-            completion_broker: Arc::new(AiToolCompletionBroker::default()),
-            active_terminal: Arc::new(Mutex::new(None)),
+            ..Self::with_writer(writer)
         }
     }
 
@@ -1331,30 +1323,12 @@ impl AiToolService {
         } else {
             0
         };
-        let source_endpoint = match direction {
-            TransferDirection::Upload => TransferEndpoint {
-                kind: TransferEndpointKind::Local,
-                saved_session_id: None,
-                path: local_path.clone(),
-            },
-            TransferDirection::Download => TransferEndpoint {
-                kind: TransferEndpointKind::SavedSession,
-                saved_session_id: Some(saved_session_id.clone()),
-                path: remote_path.clone(),
-            },
-        };
-        let destination_endpoint = match direction {
-            TransferDirection::Upload => TransferEndpoint {
-                kind: TransferEndpointKind::SavedSession,
-                saved_session_id: Some(saved_session_id.clone()),
-                path: remote_path.clone(),
-            },
-            TransferDirection::Download => TransferEndpoint {
-                kind: TransferEndpointKind::Local,
-                saved_session_id: None,
-                path: local_path.clone(),
-            },
-        };
+        let (source_endpoint, destination_endpoint) = TransferEndpoint::pair_for_direction(
+            direction,
+            &saved_session_id,
+            &local_path,
+            &remote_path,
+        );
         let queue = self.transfer_queue()?;
         let task = queue.enqueue_with_endpoints(
             &saved_session_id,
@@ -1368,15 +1342,24 @@ impl AiToolService {
             &source_endpoint,
             &destination_endpoint,
         )?;
-        spawn_ai_file_transfer(
+        let (source_session, destination_session) = match direction {
+            TransferDirection::Upload => (None, Some(session)),
+            TransferDirection::Download => (Some(session), None),
+        };
+        let credentials = self.credential_service()?;
+        spawn_endpoint_transfer(
             self.writer.app_handle(),
             self.sftp_service()?,
             queue,
-            session,
+            source_session,
+            destination_session,
             all_sessions,
-            self.credential_service()?,
+            credentials.clone(),
+            None,
+            credentials,
             task.clone(),
-        )?;
+        )
+        .map_err(|error| AppError::ai(error.to_string()))?;
         Ok(structured_execution_result(
             format!("{} 文件传输已入队：{}。", protocol_label, task.id),
             ["files", "transfer"],
@@ -2170,88 +2153,6 @@ fn strip_terminal_controls(input: &str) -> String {
         output.push(ch);
     }
     output
-}
-
-fn spawn_ai_file_transfer(
-    app: Option<tauri::AppHandle>,
-    service: SftpService,
-    queue: TransferQueue,
-    session: SavedSession,
-    all_sessions: Vec<SavedSession>,
-    credentials: CredentialService,
-    task: TransferTask,
-) -> AppResult<()> {
-    let session_for_run = session.clone();
-    let task_for_run = task.clone();
-    spawn_managed_transfer(
-        app,
-        queue,
-        task,
-        vec![session],
-        move |control, mut progress| async move {
-            match (session_for_run.session_type, task_for_run.direction) {
-                (SessionType::Ftp, TransferDirection::Upload) => {
-                    ftp_service::upload_path(
-                        &session_for_run,
-                        &credentials,
-                        None,
-                        &task_for_run.local_path,
-                        &task_for_run.remote_path,
-                        task_for_run.kind,
-                        task_for_run.conflict_policy,
-                        Some(control),
-                        &mut progress,
-                    )
-                    .await
-                }
-                (SessionType::Ftp, TransferDirection::Download) => {
-                    ftp_service::download_path(
-                        &session_for_run,
-                        &credentials,
-                        None,
-                        &task_for_run.remote_path,
-                        &task_for_run.local_path,
-                        task_for_run.kind,
-                        task_for_run.conflict_policy,
-                        Some(control),
-                        &mut progress,
-                    )
-                    .await
-                }
-                (_, TransferDirection::Upload) => {
-                    service
-                        .upload_path(
-                            &session_for_run,
-                            &all_sessions,
-                            &credentials,
-                            &task_for_run.local_path,
-                            &task_for_run.remote_path,
-                            task_for_run.kind,
-                            task_for_run.conflict_policy,
-                            Some(control),
-                            &mut progress,
-                        )
-                        .await
-                }
-                (_, TransferDirection::Download) => {
-                    service
-                        .download_path(
-                            &session_for_run,
-                            &all_sessions,
-                            &credentials,
-                            &task_for_run.remote_path,
-                            &task_for_run.local_path,
-                            task_for_run.kind,
-                            task_for_run.conflict_policy,
-                            Some(control),
-                            &mut progress,
-                        )
-                        .await
-                }
-            }
-        },
-    )
-    .map_err(|error| AppError::ai(error.to_string()))
 }
 
 #[cfg(test)]

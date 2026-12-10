@@ -6,10 +6,10 @@ use std::sync::Arc;
 use zterm_lib::{
     error::AppError,
     models::{
-        session::{AuthMode, SavedSessionDraft},
+        session::{AuthMode, SavedSession, SavedSessionDraft},
         sftp::{
-            TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferEndpointKind,
-            TransferKind, TransferStatus, TransferTaskOrigin,
+            TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferKind,
+            TransferStatus, TransferTask, TransferTaskOrigin,
         },
     },
     services::transfer_queue::TransferQueue,
@@ -27,23 +27,44 @@ fn ssh_draft() -> SavedSessionDraft {
     )
 }
 
-#[test]
-fn transfer_queue_records_progress_failure_and_retry() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
+fn queue_fixture() -> (Arc<SqliteStore>, SavedSession, TransferQueue) {
+    let store = common::open_memory_store();
     let session = save_session(store.as_ref(), ssh_draft()).expect("session should save");
     let queue = TransferQueue::from_storage(Arc::clone(&store));
+    (store, session, queue)
+}
 
-    let task = queue
+fn enqueue_file(
+    queue: &TransferQueue,
+    session_id: &str,
+    direction: TransferDirection,
+    policy: TransferConflictPolicy,
+    total_bytes: u64,
+) -> TransferTask {
+    queue
         .enqueue(
-            &session.id,
-            TransferDirection::Upload,
+            session_id,
+            direction,
             "C:/tmp/local.txt",
             "/tmp/remote.txt",
             Some(TransferKind::File),
-            TransferConflictPolicy::Rename,
-            12,
+            policy,
+            total_bytes,
         )
-        .expect("transfer should enqueue");
+        .expect("transfer should enqueue")
+}
+
+#[test]
+fn transfer_queue_records_progress_failure_and_retry() {
+    let (store, session, queue) = queue_fixture();
+
+    let task = enqueue_file(
+        &queue,
+        &session.id,
+        TransferDirection::Upload,
+        TransferConflictPolicy::Rename,
+        12,
+    );
     assert_eq!(task.status, TransferStatus::Queued);
     assert_eq!(task.kind, Some(TransferKind::File));
     assert_eq!(task.conflict_policy, TransferConflictPolicy::Rename);
@@ -80,42 +101,27 @@ fn transfer_queue_records_progress_failure_and_retry() {
 
 #[test]
 fn transfer_queue_records_file_transfer_endpoints_without_polluting_sftp_panel_lists() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
-    let source_session =
-        save_session(store.as_ref(), ssh_draft()).expect("source session should save");
+    let (store, source_session, queue) = queue_fixture();
     let destination_session = save_session(
         store.as_ref(),
         SavedSessionDraft {
-            id: None,
             name: "SFTP Destination".to_string(),
             host: "destination.example.test".to_string(),
             ..ssh_draft()
         },
     )
     .expect("destination session should save");
-    let queue = TransferQueue::from_storage(Arc::clone(&store));
 
-    let sftp_panel_task = queue
-        .enqueue(
-            &source_session.id,
-            TransferDirection::Upload,
-            "C:/tmp/local.txt",
-            "/tmp/remote.txt",
-            Some(TransferKind::File),
-            TransferConflictPolicy::Overwrite,
-            10,
-        )
-        .expect("legacy SFTP panel task should enqueue");
-    let source_endpoint = TransferEndpoint {
-        kind: TransferEndpointKind::SavedSession,
-        saved_session_id: Some(source_session.id.clone()),
-        path: "/var/app.log".to_string(),
-    };
-    let destination_endpoint = TransferEndpoint {
-        kind: TransferEndpointKind::SavedSession,
-        saved_session_id: Some(destination_session.id.clone()),
-        path: "/backup/app.log".to_string(),
-    };
+    let sftp_panel_task = enqueue_file(
+        &queue,
+        &source_session.id,
+        TransferDirection::Upload,
+        TransferConflictPolicy::Overwrite,
+        10,
+    );
+    let source_endpoint = TransferEndpoint::saved_session(&source_session.id, "/var/app.log");
+    let destination_endpoint =
+        TransferEndpoint::saved_session(&destination_session.id, "/backup/app.log");
 
     let file_transfer_task = queue
         .enqueue_with_endpoints(
@@ -168,9 +174,7 @@ fn transfer_queue_records_file_transfer_endpoints_without_polluting_sftp_panel_l
 
 #[test]
 fn transfer_queue_persists_task_group_metadata() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
-    let session = save_session(store.as_ref(), ssh_draft()).expect("session should save");
-    let queue = TransferQueue::from_storage(Arc::clone(&store));
+    let (_store, session, queue) = queue_fixture();
 
     let task = queue
         .enqueue_grouped(
@@ -196,18 +200,11 @@ fn transfer_queue_persists_task_group_metadata() {
 
 #[test]
 fn external_file_transfers_stay_in_memory_and_disappear_after_restart() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
+    let store = common::open_memory_store();
     let queue = TransferQueue::from_storage(Arc::clone(&store));
-    let source_endpoint = TransferEndpoint {
-        kind: TransferEndpointKind::Local,
-        saved_session_id: None,
-        path: "C:/tmp/local.txt".to_string(),
-    };
-    let destination_endpoint = TransferEndpoint {
-        kind: TransferEndpointKind::SavedSession,
-        saved_session_id: Some("external:filezilla-1".to_string()),
-        path: "/incoming/local.txt".to_string(),
-    };
+    let source_endpoint = TransferEndpoint::local("C:/tmp/local.txt");
+    let destination_endpoint =
+        TransferEndpoint::saved_session("external:filezilla-1", "/incoming/local.txt");
 
     let task = queue
         .enqueue_with_endpoints(
@@ -290,7 +287,7 @@ fn external_file_transfers_stay_in_memory_and_disappear_after_restart() {
 
 #[test]
 fn legacy_external_transfer_rows_are_hidden_from_persistent_lists() {
-    let store = SqliteStore::open_in_memory().expect("sqlite store should open");
+    let store = common::open_memory_store();
     save_session(
         &store,
         SavedSessionDraft {
@@ -335,20 +332,14 @@ fn root_destructive_operations_are_rejected() {
 
 #[test]
 fn unknown_total_download_done_keeps_observed_progress() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
-    let session = save_session(store.as_ref(), ssh_draft()).expect("session should save");
-    let queue = TransferQueue::from_storage(Arc::clone(&store));
-    let task = queue
-        .enqueue(
-            &session.id,
-            TransferDirection::Download,
-            "C:/tmp/local.txt",
-            "/tmp/remote.txt",
-            Some(TransferKind::File),
-            TransferConflictPolicy::Overwrite,
-            0,
-        )
-        .expect("download should enqueue with unknown total");
+    let (_store, session, queue) = queue_fixture();
+    let task = enqueue_file(
+        &queue,
+        &session.id,
+        TransferDirection::Download,
+        TransferConflictPolicy::Overwrite,
+        0,
+    );
 
     queue
         .mark_progress(&task.id, 9)
@@ -362,20 +353,14 @@ fn unknown_total_download_done_keeps_observed_progress() {
 
 #[test]
 fn progress_updates_can_set_download_total_when_discovered_later() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
-    let session = save_session(store.as_ref(), ssh_draft()).expect("session should save");
-    let queue = TransferQueue::from_storage(Arc::clone(&store));
-    let task = queue
-        .enqueue(
-            &session.id,
-            TransferDirection::Download,
-            "C:/tmp/local.txt",
-            "/tmp/remote.txt",
-            Some(TransferKind::File),
-            TransferConflictPolicy::Overwrite,
-            0,
-        )
-        .expect("download should enqueue with unknown total");
+    let (_store, session, queue) = queue_fixture();
+    let task = enqueue_file(
+        &queue,
+        &session.id,
+        TransferDirection::Download,
+        TransferConflictPolicy::Overwrite,
+        0,
+    );
 
     let progressed = queue
         .mark_progress_with_total(&task.id, 4, Some(10))
@@ -388,20 +373,14 @@ fn progress_updates_can_set_download_total_when_discovered_later() {
 
 #[test]
 fn transfer_queue_pauses_resumes_cancels_and_deletes_tasks() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
-    let session = save_session(store.as_ref(), ssh_draft()).expect("session should save");
-    let queue = TransferQueue::from_storage(Arc::clone(&store));
-    let task = queue
-        .enqueue(
-            &session.id,
-            TransferDirection::Upload,
-            "C:/tmp/local.txt",
-            "/tmp/remote.txt",
-            Some(TransferKind::File),
-            TransferConflictPolicy::Overwrite,
-            10,
-        )
-        .expect("transfer should enqueue");
+    let (store, session, queue) = queue_fixture();
+    let task = enqueue_file(
+        &queue,
+        &session.id,
+        TransferDirection::Upload,
+        TransferConflictPolicy::Overwrite,
+        10,
+    );
 
     queue
         .register_control(&task.id)
@@ -454,20 +433,14 @@ fn transfer_queue_pauses_resumes_cancels_and_deletes_tasks() {
 
 #[test]
 fn transfer_queue_rejects_invalid_control_transitions() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("sqlite store should open"));
-    let session = save_session(store.as_ref(), ssh_draft()).expect("session should save");
-    let queue = TransferQueue::from_storage(Arc::clone(&store));
-    let task = queue
-        .enqueue(
-            &session.id,
-            TransferDirection::Download,
-            "C:/tmp/local.txt",
-            "/tmp/remote.txt",
-            Some(TransferKind::File),
-            TransferConflictPolicy::Overwrite,
-            10,
-        )
-        .expect("transfer should enqueue");
+    let (_store, session, queue) = queue_fixture();
+    let task = enqueue_file(
+        &queue,
+        &session.id,
+        TransferDirection::Download,
+        TransferConflictPolicy::Overwrite,
+        10,
+    );
 
     let resume_error = queue
         .resume(&task.id)

@@ -1,5 +1,5 @@
 // Author: Liz
-use rusqlite::{params, types::Type, OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row};
 use uuid::Uuid;
 
 use crate::{
@@ -9,13 +9,22 @@ use crate::{
         SessionGroup, SessionGroupDraft, SessionType, SessionsList, SshContainerOptions,
         SshOptions,
     },
-    storage::sqlite::SqliteStore,
+    storage::sqlite::{
+        decode_enum_col, decode_json_col, decode_json_opt_col, encode_json, encode_json_opt,
+        SqliteStore,
+    },
     time::now_ms,
     validation::required_text,
 };
 
 pub const SESSION_GROUPS_TABLE: &str = "session_groups";
 pub const SAVED_SESSIONS_TABLE: &str = "saved_sessions";
+const SAVED_SESSION_SELECT: &str = "
+    select id, name, type, group_id, host, port, username, auth_mode, credential_ref,
+           description, tags_json, sort_order, created_at_ms, updated_at_ms,
+           last_used_at_ms, ssh_options_json, rdp_options_json, local_options_json, ftp_options_json
+    from saved_sessions
+";
 
 pub fn list_sessions(store: &SqliteStore) -> AppResult<SessionsList> {
     store.with_connection(|connection| {
@@ -30,15 +39,9 @@ pub fn list_sessions(store: &SqliteStore) -> AppResult<SessionsList> {
             .query_map([], map_group)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut session_statement = connection.prepare(
-            "
-            select id, name, type, group_id, host, port, username, auth_mode, credential_ref,
-                   description, tags_json, sort_order, created_at_ms, updated_at_ms,
-                   last_used_at_ms, ssh_options_json, rdp_options_json, local_options_json, ftp_options_json
-            from saved_sessions
-            order by group_id is not null desc, group_id, sort_order, name
-            ",
-        )?;
+        let mut session_statement = connection.prepare(&format!(
+            "{SAVED_SESSION_SELECT} order by group_id is not null desc, group_id, sort_order, name"
+        ))?;
         let sessions = session_statement
             .query_map([], map_session)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -52,13 +55,7 @@ pub fn get_session(store: &SqliteStore, id: &str) -> AppResult<SavedSession> {
     store.with_connection(|connection| {
         connection
             .query_row(
-                "
-                select id, name, type, group_id, host, port, username, auth_mode, credential_ref,
-                       description, tags_json, sort_order, created_at_ms, updated_at_ms,
-                       last_used_at_ms, ssh_options_json, rdp_options_json, local_options_json, ftp_options_json
-                from saved_sessions
-                where id = ?1
-                ",
+                &format!("{SAVED_SESSION_SELECT} where id = ?1"),
                 [&id],
                 map_session,
             )
@@ -101,7 +98,7 @@ pub fn save_session_group(
                 id,
                 draft.parent_id,
                 name,
-                bool_to_i64(draft.expanded),
+                i64::from(draft.expanded),
                 draft.sort_order,
                 created_at_ms,
                 now,
@@ -172,12 +169,11 @@ pub fn save_session(store: &SqliteStore, mut draft: SavedSessionDraft) -> AppRes
 
     let id = normalized_id(draft.id);
     let now = now_ms();
-    let tags_json =
-        serde_json::to_string(&draft.tags).map_err(|error| AppError::storage(error.to_string()))?;
-    let ssh_options_json = optional_json(&draft.ssh_options)?;
-    let rdp_options_json = optional_json(&draft.rdp_options)?;
-    let local_options_json = optional_json(&draft.local_options)?;
-    let ftp_options_json = optional_json(&draft.ftp_options)?;
+    let tags_json = encode_json(&draft.tags)?;
+    let ssh_options_json = encode_json_opt(&draft.ssh_options)?;
+    let rdp_options_json = encode_json_opt(&draft.rdp_options)?;
+    let local_options_json = encode_json_opt(&draft.local_options)?;
+    let ftp_options_json = encode_json_opt(&draft.ftp_options)?;
 
     store.write_transaction(|transaction| {
         let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -297,37 +293,26 @@ fn map_group(row: &Row<'_>) -> rusqlite::Result<SessionGroup> {
 }
 
 fn map_session(row: &Row<'_>) -> rusqlite::Result<SavedSession> {
-    let session_type_value: String = row.get(2)?;
-    let auth_mode_value: String = row.get(7)?;
-    let tags_json: String = row.get(10)?;
-    let ssh_options_json: Option<String> = row.get(15)?;
-    let rdp_options_json: Option<String> = row.get(16)?;
-    let local_options_json: Option<String> = row.get(17)?;
-    let ftp_options_json: Option<String> = row.get(18)?;
-
     Ok(SavedSession {
         id: row.get(0)?,
         name: row.get(1)?,
-        session_type: SessionType::from_db(&session_type_value).ok_or_else(|| {
-            conversion_error(2, format!("invalid session type: {session_type_value}"))
-        })?,
+        session_type: decode_enum_col(row, 2, "session type", SessionType::from_db)?,
         group_id: row.get(3)?,
         host: row.get(4)?,
         port: row.get::<_, u16>(5)?,
         username: row.get(6)?,
-        auth_mode: AuthMode::from_db(&auth_mode_value)
-            .ok_or_else(|| conversion_error(7, format!("invalid auth mode: {auth_mode_value}")))?,
+        auth_mode: decode_enum_col(row, 7, "auth mode", AuthMode::from_db)?,
         credential_ref: row.get(8)?,
         description: row.get(9)?,
-        tags: json_from_column(10, &tags_json)?,
+        tags: decode_json_col(row, 10)?,
         sort_order: row.get(11)?,
         created_at_ms: row.get(12)?,
         updated_at_ms: row.get(13)?,
         last_used_at_ms: row.get(14)?,
-        ssh_options: optional_json_from_column(15, ssh_options_json)?,
-        rdp_options: optional_json_from_column(16, rdp_options_json)?,
-        local_options: optional_json_from_column(17, local_options_json)?,
-        ftp_options: optional_json_from_column(18, ftp_options_json)?,
+        ssh_options: decode_json_opt_col(row, 15)?,
+        rdp_options: decode_json_opt_col(row, 16)?,
+        local_options: decode_json_opt_col(row, 17)?,
+        ftp_options: decode_json_opt_col(row, 18)?,
     })
 }
 
@@ -373,46 +358,4 @@ fn normalize_username(session_type: SessionType, value: impl AsRef<str>) -> AppR
         return Ok(value.to_string());
     }
     required_text("用户名", value)
-}
-
-fn optional_json<T: serde::Serialize>(value: &Option<T>) -> AppResult<Option<String>> {
-    value
-        .as_ref()
-        .map(|inner| {
-            serde_json::to_string(inner).map_err(|error| AppError::storage(error.to_string()))
-        })
-        .transpose()
-}
-
-fn json_from_column<T: serde::de::DeserializeOwned>(
-    column: usize,
-    value: &str,
-) -> rusqlite::Result<T> {
-    serde_json::from_str(value).map_err(|error| conversion_error(column, error.to_string()))
-}
-
-fn optional_json_from_column<T: serde::de::DeserializeOwned>(
-    column: usize,
-    value: Option<String>,
-) -> rusqlite::Result<Option<T>> {
-    value
-        .as_deref()
-        .map(|json| json_from_column(column, json))
-        .transpose()
-}
-
-fn conversion_error(column: usize, message: String) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        column,
-        Type::Text,
-        Box::new(AppError::storage(message)),
-    )
-}
-
-fn bool_to_i64(value: bool) -> i64 {
-    if value {
-        1
-    } else {
-        0
-    }
 }

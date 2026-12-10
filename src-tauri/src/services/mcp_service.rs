@@ -562,11 +562,8 @@ pub async fn handle_http_request(
     token: &str,
     request: McpHttpRequest,
 ) -> AppResult<McpHttpResponse> {
-    if request.path != MCP_PATH {
-        return Ok(json_response(404, json!({ "error": "not_found" })));
-    }
-    if !origin_is_allowed(header(&request.headers, "origin")) {
-        return Ok(json_response(403, json!({ "error": "origin_forbidden" })));
+    if let Some(error_response) = validate_mcp_http_path_and_origin(&request) {
+        return Ok(error_response);
     }
     if header(&request.headers, "authorization").as_deref()
         != Some(format!("Bearer {token}").as_str())
@@ -581,17 +578,21 @@ pub async fn handle_http_request(
     Ok(json_response(200, response))
 }
 
+fn validate_mcp_http_path_and_origin(request: &McpHttpRequest) -> Option<McpHttpResponse> {
+    if request.path != MCP_PATH {
+        return Some(json_response(404, json!({ "error": "not_found" })));
+    }
+    if !origin_is_allowed(header(&request.headers, "origin")) {
+        return Some(json_response(403, json!({ "error": "origin_forbidden" })));
+    }
+    None
+}
+
 fn parse_mcp_http_rpc_body(
     request: McpHttpRequest,
 ) -> AppResult<Result<(Value, bool), McpHttpResponse>> {
-    if request.path != MCP_PATH {
-        return Ok(Err(json_response(404, json!({ "error": "not_found" }))));
-    }
-    if !origin_is_allowed(header(&request.headers, "origin")) {
-        return Ok(Err(json_response(
-            403,
-            json!({ "error": "origin_forbidden" }),
-        )));
+    if let Some(error_response) = validate_mcp_http_path_and_origin(&request) {
+        return Ok(Err(error_response));
     }
     if request.method != "POST" {
         return Ok(Err(json_response(
@@ -612,6 +613,23 @@ fn mcp_json_rpc_result(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
+fn initialize_result(server_name: &str, instructions: &str) -> Value {
+    json!({
+        "protocolVersion": MCP_PROTOCOL_VERSION,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": server_name, "version": env!("CARGO_PKG_VERSION") },
+        "instructions": instructions
+    })
+}
+
+fn non_empty_str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 fn parse_rpc_envelope(body: &Value) -> (Value, &str) {
     let id = body.get("id").cloned().unwrap_or(Value::Null);
     let method = body
@@ -619,6 +637,13 @@ fn parse_rpc_envelope(body: &Value) -> (Value, &str) {
         .and_then(Value::as_str)
         .unwrap_or_default();
     (id, method)
+}
+
+fn parse_tool_call_arguments(params: &Value) -> Value {
+    params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}))
 }
 
 fn check_plaintext_secret_in_args(id: &Value, arguments: &Value) -> Option<Value> {
@@ -653,20 +678,14 @@ async fn handle_json_rpc(
 ) -> AppResult<Value> {
     let (id, method) = parse_rpc_envelope(&body);
     let result = match method {
-        "initialize" => json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "zTerm Headless", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "这是 zTerm 的外部 Headless Profile。服务器命令通过独立 SSH 执行并返回结构化结果，不打开、不读取也不写入任何终端滚动屏。审批按目标 SSH 连接的实时模式执行：每次批准逐项确认，高效审批仅确认高风险或不可逆操作，完全自动由外部 AI 决定操作和审批需要，zTerm 不追加风险审批；缺少本地认证输入时仍需在 zTerm 输入。需要确认或输入时原 tools/call 会等待 zTerm 的结果，不要重新提交原操作。若收到 pending，请只用 approval.wait 继续等待同一 invocation_id。"
-        }),
+        "initialize" => initialize_result(
+            "zTerm Headless",
+            "这是 zTerm 的外部 Headless Profile。服务器命令通过独立 SSH 执行并返回结构化结果，不打开、不读取也不写入任何终端滚动屏。审批按目标 SSH 连接的实时模式执行：每次批准逐项确认，高效审批仅确认高风险或不可逆操作，完全自动由外部 AI 决定操作和审批需要，zTerm 不追加风险审批；缺少本地认证输入时仍需在 zTerm 输入。需要确认或输入时原 tools/call 会等待 zTerm 的结果，不要重新提交原操作。若收到 pending，请只用 approval.wait 继续等待同一 invocation_id。",
+        ),
         "tools/list" => cached_mcp_tools_list_result().clone(),
         "tools/call" => {
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
+            let name = non_empty_str_field(&params, "name")
                 .ok_or_else(|| AppError::validation("MCP tools/call 缺少 name"))?;
             if !cached_mcp_tool_catalog().iter().any(|tool| tool.id == name) {
                 return Ok(mcp_json_rpc_error(
@@ -675,10 +694,7 @@ async fn handle_json_rpc(
                     format!("tool not exposed by zTerm MCP: {name}"),
                 ));
             }
-            let arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let arguments = parse_tool_call_arguments(&params);
             if let Some(error) = check_plaintext_secret_in_args(&id, &arguments) {
                 return Ok(error);
             }
@@ -699,17 +715,26 @@ fn cached_mcp_tool_catalog() -> &'static [McpToolDefinition] {
     MCP_TOOL_CATALOG_CACHE.get_or_init(build_mcp_tool_catalog)
 }
 
+fn mcp_tool_list_entry(name: &str, title: &str, description: &str, input_schema: Value) -> Value {
+    json!({
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": input_schema
+    })
+}
+
 fn cached_mcp_tools_list_result() -> &'static Value {
     MCP_TOOLS_LIST_JSON_CACHE.get_or_init(|| {
         let tools = cached_mcp_tool_catalog()
             .iter()
             .map(|tool| {
-                json!({
-                    "name": tool.id,
-                    "title": tool.title,
-                    "description": tool.description,
-                    "inputSchema": tool.input_schema
-                })
+                mcp_tool_list_entry(
+                    &tool.id,
+                    &tool.title,
+                    &tool.description,
+                    tool.input_schema.clone(),
+                )
             })
             .collect::<Vec<_>>();
         json!({ "tools": tools })
@@ -720,8 +745,17 @@ pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
     cached_mcp_tool_catalog().to_vec()
 }
 
+fn sessions_list_schema(query_description: &str) -> Value {
+    object_schema(
+        json!({
+            "query": { "type": "string", "description": query_description }
+        }),
+        &[],
+    )
+}
+
 fn build_mcp_tool_catalog() -> Vec<McpToolDefinition> {
-    vec![
+    let mut tools = vec![
         mcp_tool(
             "approval.wait",
             "等待审批结果",
@@ -741,12 +775,7 @@ fn build_mcp_tool_catalog() -> Vec<McpToolDefinition> {
             "返回不含认证 secret 的已保存连接列表",
             RiskLevel::Low,
             false,
-            object_schema(
-                json!({
-                    "query": { "type": "string", "description": "按名称、主机或用户名筛选。" }
-                }),
-                &[],
-            ),
+            sessions_list_schema("按名称、主机或用户名筛选。"),
         ),
         mcp_tool(
             "sessions.save",
@@ -797,69 +826,32 @@ fn build_mcp_tool_catalog() -> Vec<McpToolDefinition> {
                 &["saved_session_id", "script"],
             ),
         ),
-        mcp_tool(
-            "ssh.upload",
-            "SSH 上传",
-            "基于已有 SSH 连接和认证，通过 SFTP 子系统上传本地文件或目录",
-            RiskLevel::Medium,
-            false,
-            file_transfer_schema("上传目标远程路径"),
+    ];
+    for (id, title, description, risk_level, remote_desc) in [
+        ("ssh.upload", "SSH 上传", "基于已有 SSH 连接和认证，通过 SFTP 子系统上传本地文件或目录", RiskLevel::Medium, "上传目标远程路径"),
+        ("ssh.download", "SSH 下载", "基于已有 SSH 连接和认证，通过 SFTP 子系统下载远程文件或目录", RiskLevel::Low, "下载来源远程路径"),
+        ("sftp.upload", "SFTP 上传", "基于已有 SSH/SFTP 连接和认证上传本地文件或目录", RiskLevel::Medium, "上传目标远程路径"),
+        ("sftp.download", "SFTP 下载", "基于已有 SSH/SFTP 连接和认证下载远程文件或目录", RiskLevel::Low, "下载来源远程路径"),
+        ("ftp.upload", "FTP 上传", "基于已有 FTP 连接和认证上传本地文件或目录", RiskLevel::Medium, "上传目标远程路径"),
+        ("ftp.download", "FTP 下载", "基于已有 FTP 连接和认证下载远程文件或目录", RiskLevel::Low, "下载来源远程路径"),
+    ] {
+        tools.push(mcp_tool(id, title, description, risk_level, false, file_transfer_schema(remote_desc)));
+    }
+    tools.push(mcp_tool(
+        "transfer.list",
+        "查询传输任务",
+        "查询已入队文件传输的状态、进度和脱敏错误",
+        RiskLevel::Low,
+        false,
+        object_schema(
+            json!({
+                "saved_session_id": { "type": "string", "description": "可选的连接 ID 筛选。" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
+            }),
+            &[],
         ),
-        mcp_tool(
-            "ssh.download",
-            "SSH 下载",
-            "基于已有 SSH 连接和认证，通过 SFTP 子系统下载远程文件或目录",
-            RiskLevel::Low,
-            false,
-            file_transfer_schema("下载来源远程路径"),
-        ),
-        mcp_tool(
-            "sftp.upload",
-            "SFTP 上传",
-            "基于已有 SSH/SFTP 连接和认证上传本地文件或目录",
-            RiskLevel::Medium,
-            false,
-            file_transfer_schema("上传目标远程路径"),
-        ),
-        mcp_tool(
-            "sftp.download",
-            "SFTP 下载",
-            "基于已有 SSH/SFTP 连接和认证下载远程文件或目录",
-            RiskLevel::Low,
-            false,
-            file_transfer_schema("下载来源远程路径"),
-        ),
-        mcp_tool(
-            "ftp.upload",
-            "FTP 上传",
-            "基于已有 FTP 连接和认证上传本地文件或目录",
-            RiskLevel::Medium,
-            false,
-            file_transfer_schema("上传目标远程路径"),
-        ),
-        mcp_tool(
-            "ftp.download",
-            "FTP 下载",
-            "基于已有 FTP 连接和认证下载远程文件或目录",
-            RiskLevel::Low,
-            false,
-            file_transfer_schema("下载来源远程路径"),
-        ),
-        mcp_tool(
-            "transfer.list",
-            "查询传输任务",
-            "查询已入队文件传输的状态、进度和脱敏错误",
-            RiskLevel::Low,
-            false,
-            object_schema(
-                json!({
-                    "saved_session_id": { "type": "string", "description": "可选的连接 ID 筛选。" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000 }
-                }),
-                &[],
-            ),
-        ),
-    ]
+    ));
+    tools
 }
 
 fn mcp_tool(
@@ -930,11 +922,7 @@ async fn mcp_tool_call_result(
     wait_for_approval: bool,
 ) -> AppResult<Value> {
     if name == "approval.wait" {
-        let invocation_id = arguments
-            .get("invocation_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+        let invocation_id = non_empty_str_field(&arguments, "invocation_id")
             .ok_or_else(|| AppError::validation("approval.wait 缺少 invocation_id"))?;
         let timeout = if wait_for_approval {
             MCP_APPROVAL_WAIT_TIMEOUT
@@ -1057,30 +1045,17 @@ pub(crate) fn mcp_tool_approval_mode(
 ) -> AppResult<AiApprovalMode> {
     let mut session_ids = Vec::new();
     for key in ["saved_session_id", "reuse_auth_from_session_id"] {
-        if let Some(session_id) = arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
+        if let Some(session_id) = non_empty_str_field(arguments, key) {
             session_ids.push(session_id.to_string());
         }
     }
     if let Some(draft_id) = arguments
         .get("draft")
-        .and_then(|draft| draft.get("id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .and_then(|draft| non_empty_str_field(draft, "id"))
     {
         session_ids.push(draft_id.to_string());
     }
-    if let Some(runtime_session_id) = arguments
-        .get("runtime_session_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(runtime_session_id) = non_empty_str_field(arguments, "runtime_session_id") {
         if let Some(saved_session_id) = tools.saved_session_id_for_runtime(runtime_session_id)? {
             session_ids.push(saved_session_id);
         }
@@ -1298,6 +1273,159 @@ async fn handle_agent_http_request(
     Ok(json_response(200, response))
 }
 
+fn build_agent_tools_list(binding: &AgentMcpBinding) -> Value {
+    let read_description = format!(
+        "读取 zTerm 可见 SSH 终端的滚动屏；不提供 runtime_session_id 时保持初始绑定终端，若其已关闭则仅回退到同一 SSH 连接的可见终端：{}",
+        binding.target_label
+    );
+    let max_chars_description = format!(
+        "期望读取的字符预算，默认 {}；最多返回 {} 字符，更大的正整数自动按上限读取，不会因超限报错。响应 effective_max_chars 给出实际预算；需要更多上下文时可主动增大。",
+        TERMINAL_READ_DEFAULT_CHARS, TERMINAL_READ_MAX_CHARS
+    );
+    json!({
+        "tools": [
+            mcp_tool_list_entry(
+                "sessions.list",
+                "列出 SSH 连接",
+                "列出 zTerm 已保存且不含认证 secret 的 SSH 连接，供打开新的可见终端。",
+                sessions_list_schema("按连接名称、主机或用户名筛选。"),
+            ),
+            mcp_tool_list_entry(
+                "terminal.list",
+                "列出可见 SSH 终端",
+                "识别当前连接、当前标签、激活标签的首选工具。返回可见 SSH 终端及 active_runtime_session_id（实时活动 SSH runtime；无有效活动 SSH 时为 null）。据此显式传 runtime_session_id 读写，不把绑定终端或本机 cwd 当作活动标签。",
+                object_schema(json!({}), &[]),
+            ),
+            mcp_tool_list_entry(
+                "terminal.open",
+                "打开可见 SSH 终端",
+                "在当前分栏的新标签或新分屏中打开已保存 SSH 连接；命令和输出始终显示在其滚动屏。",
+                object_schema(json!({
+                    "saved_session_id": { "type": "string" },
+                    "placement": {
+                        "type": "string",
+                        "enum": ["tab", "split_horizontal", "split_vertical"],
+                        "default": "tab",
+                        "description": "tab 在当前分栏新建标签；split_horizontal 或 split_vertical 新建分屏。"
+                    }
+                }), &["saved_session_id"]),
+            ),
+            mcp_tool_list_entry(
+                "terminal.read",
+                "读取可见终端",
+                &read_description,
+                object_schema(json!({
+                    "runtime_session_id": { "type": "string", "description": "可选；来自 terminal.list。" },
+                    "cursor": { "type": "integer", "minimum": 0, "description": "上次响应的 UTF-8 字节游标，原样传回；不是字符数，不要自行累加。省略时读取最近输出。返回游标总是指向快照末尾，truncated=true 时省略的历史不会在下次自动补回。" },
+                    "max_chars": { "type": "integer", "minimum": 1, "default": TERMINAL_READ_DEFAULT_CHARS, "description": max_chars_description }
+                }), &[]),
+            ),
+            mcp_tool_list_entry(
+                "terminal.write",
+                "操作可见终端",
+                "将数据写入指定可见 SSH 终端并回读新增输出；未指定 runtime_session_id 时使用绑定目标或同一 SSH 连接的回退目标；指令和输出保留在该终端滚动屏。",
+                object_schema(json!({
+                    "runtime_session_id": { "type": "string", "description": "可选；不提供时使用初始绑定终端。" },
+                    "data": { "type": "string", "minLength": 1, "maxLength": 16384 }
+                }), &["data"]),
+            ),
+            mcp_tool_list_entry(
+                "terminal.close",
+                "关闭可见终端",
+                "关闭指定可见 SSH 终端；不提供 runtime_session_id 时关闭绑定目标或同一 SSH 连接的回退目标。",
+                object_schema(json!({
+                    "runtime_session_id": { "type": "string", "description": "可选；来自 terminal.list。" }
+                }), &[]),
+            ),
+        ]
+    })
+}
+
+fn agent_tool_allowed_keys(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "sessions.list" => Some(&["query"]),
+        "terminal.list" => Some(&[]),
+        "terminal.open" => Some(&["saved_session_id", "placement"]),
+        "terminal.read" => Some(&["runtime_session_id", "cursor", "max_chars"]),
+        "terminal.write" => Some(&["runtime_session_id", "data"]),
+        "terminal.close" => Some(&["runtime_session_id"]),
+        _ => None,
+    }
+}
+
+fn prepare_agent_tool_arguments(
+    store: &SqliteStore,
+    tools: &AiToolService,
+    binding: &AgentMcpBinding,
+    name: &str,
+    allowed: &[&str],
+    arguments: &mut Value,
+) -> Result<(), (i64, String)> {
+    let object = arguments
+        .as_object_mut()
+        .ok_or_else(|| (-32602, "MCP tool arguments must be an object".to_string()))?;
+    reject_unknown_mcp_keys(object, allowed, "arguments").map_err(|msg| (-32602, msg))?;
+    match name {
+        "sessions.list" => {
+            object.insert("session_type".to_string(), Value::String("ssh".to_string()));
+        }
+        "terminal.list" => {
+            object.insert("ssh_only".to_string(), Value::Bool(true));
+        }
+        "terminal.open" => {
+            let saved_session_id = object
+                .get("saved_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| (-32602, "terminal.open requires saved_session_id".to_string()))?;
+            let session =
+                get_session(store, saved_session_id).map_err(|error| (-32602, error.to_string()))?;
+            if session.session_type != SessionType::Ssh {
+                return Err((-32602, "zTerm 侧栏只能为已保存 SSH 连接打开可见终端".to_string()));
+            }
+            let placement = object
+                .get("placement")
+                .and_then(Value::as_str)
+                .unwrap_or("tab")
+                .to_string();
+            if !matches!(placement.as_str(), "tab" | "split_horizontal" | "split_vertical") {
+                return Err((-32602, "terminal.open placement 无效".to_string()));
+            }
+            object.insert("placement".to_string(), Value::String(placement));
+        }
+        "terminal.read" | "terminal.write" | "terminal.close" => {
+            if name == "terminal.write" && object.get("data").and_then(Value::as_str).is_none() {
+                return Err((-32602, "terminal.write requires data".to_string()));
+            }
+            let explicit_runtime_session_id = object
+                .get("runtime_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            let runtime_session_id = match explicit_runtime_session_id {
+                Some(id) => id.to_string(),
+                None => tools
+                    .resolve_sidebar_default_ssh_runtime(
+                        &binding.runtime_session_id,
+                        binding.saved_session_id.as_deref(),
+                        binding.target_runtime_kind,
+                    )
+                    .map_err(|error| (-32602, error.to_string()))?,
+            };
+            tools
+                .ensure_visible_ssh_runtime(&runtime_session_id)
+                .map_err(|error| (-32602, error.to_string()))?;
+            object.insert(
+                "runtime_session_id".to_string(),
+                Value::String(runtime_session_id),
+            );
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 async fn handle_agent_json_rpc(
     store: Arc<SqliteStore>,
     tools: &AiToolService,
@@ -1307,208 +1435,35 @@ async fn handle_agent_json_rpc(
 ) -> AppResult<Value> {
     let (id, method) = parse_rpc_envelope(&body);
     let result = match method {
-        "initialize" => json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "zTerm Visible Terminal", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": "这是 zTerm Agent 侧栏的 Visible Terminal Profile。当前连接、当前标签、激活标签指 zTerm 活动 SSH 终端，不是本机。每次先调用 terminal.list 读取 active_runtime_session_id，再显式指定 runtime_session_id 读写；为 null 时请用户激活 SSH 标签，不探索本机或猜目标。所有服务器命令必须写入可见 SSH 终端并保留在滚动屏；可以列出连接、在标签或新分屏打开其他 SSH 连接，再按 runtime_session_id 操作其滚动屏。不得使用 headless ssh.execute。审批按目标 SSH 连接的实时模式执行：每次批准逐项确认，高效审批仅确认高风险或不可逆操作，完全自动由外部 AI 决定操作和审批需要，zTerm 不追加风险审批；缺少本地认证输入时仍需在 zTerm 输入。需要确认或输入时原 tools/call 会等待 zTerm 的结果，不要重新提交原操作。"
-        }),
+        "initialize" => initialize_result(
+            "zTerm Visible Terminal",
+            "这是 zTerm Agent 侧栏的 Visible Terminal Profile。当前连接、当前标签、激活标签指 zTerm 活动 SSH 终端，不是本机。每次先调用 terminal.list 读取 active_runtime_session_id，再显式指定 runtime_session_id 读写；为 null 时请用户激活 SSH 标签，不探索本机或猜目标。所有服务器命令必须写入可见 SSH 终端并保留在滚动屏；可以列出连接、在标签或新分屏打开其他 SSH 连接，再按 runtime_session_id 操作其滚动屏。不得使用 headless ssh.execute。审批按目标 SSH 连接的实时模式执行：每次批准逐项确认，高效审批仅确认高风险或不可逆操作，完全自动由外部 AI 决定操作和审批需要，zTerm 不追加风险审批；缺少本地认证输入时仍需在 zTerm 输入。需要确认或输入时原 tools/call 会等待 zTerm 的结果，不要重新提交原操作。",
+        ),
         "ping" => json!({}),
-        "tools/list" => json!({
-            "tools": [
-                {
-                    "name": "sessions.list",
-                    "title": "列出 SSH 连接",
-                    "description": "列出 zTerm 已保存且不含认证 secret 的 SSH 连接，供打开新的可见终端。",
-                    "inputSchema": object_schema(json!({
-                        "query": { "type": "string", "description": "按连接名称、主机或用户名筛选。" }
-                    }), &[])
-                },
-                {
-                    "name": "terminal.list",
-                    "title": "列出可见 SSH 终端",
-                    "description": "识别当前连接、当前标签、激活标签的首选工具。返回可见 SSH 终端及 active_runtime_session_id（实时活动 SSH runtime；无有效活动 SSH 时为 null）。据此显式传 runtime_session_id 读写，不把绑定终端或本机 cwd 当作活动标签。",
-                    "inputSchema": object_schema(json!({}), &[])
-                },
-                {
-                    "name": "terminal.open",
-                    "title": "打开可见 SSH 终端",
-                    "description": "在当前分栏的新标签或新分屏中打开已保存 SSH 连接；命令和输出始终显示在其滚动屏。",
-                    "inputSchema": object_schema(json!({
-                        "saved_session_id": { "type": "string" },
-                        "placement": {
-                            "type": "string",
-                            "enum": ["tab", "split_horizontal", "split_vertical"],
-                            "default": "tab",
-                            "description": "tab 在当前分栏新建标签；split_horizontal 或 split_vertical 新建分屏。"
-                        }
-                    }), &["saved_session_id"])
-                },
-                {
-                    "name": "terminal.read",
-                    "title": "读取可见终端",
-                    "description": format!("读取 zTerm 可见 SSH 终端的滚动屏；不提供 runtime_session_id 时保持初始绑定终端，若其已关闭则仅回退到同一 SSH 连接的可见终端：{}", binding.target_label),
-                    "inputSchema": object_schema(json!({
-                        "runtime_session_id": { "type": "string", "description": "可选；来自 terminal.list。" },
-                        "cursor": { "type": "integer", "minimum": 0, "description": "上次响应的 UTF-8 字节游标，原样传回；不是字符数，不要自行累加。省略时读取最近输出。返回游标总是指向快照末尾，truncated=true 时省略的历史不会在下次自动补回。" },
-                        "max_chars": { "type": "integer", "minimum": 1, "default": TERMINAL_READ_DEFAULT_CHARS, "description": format!("期望读取的字符预算，默认 {}；最多返回 {} 字符，更大的正整数自动按上限读取，不会因超限报错。响应 effective_max_chars 给出实际预算；需要更多上下文时可主动增大。", TERMINAL_READ_DEFAULT_CHARS, TERMINAL_READ_MAX_CHARS) }
-                    }), &[])
-                },
-                {
-                    "name": "terminal.write",
-                    "title": "操作可见终端",
-                    "description": "将数据写入指定可见 SSH 终端并回读新增输出；未指定 runtime_session_id 时使用绑定目标或同一 SSH 连接的回退目标；指令和输出保留在该终端滚动屏。",
-                    "inputSchema": object_schema(json!({
-                        "runtime_session_id": { "type": "string", "description": "可选；不提供时使用初始绑定终端。" },
-                        "data": { "type": "string", "minLength": 1, "maxLength": 16384 }
-                    }), &["data"])
-                },
-                {
-                    "name": "terminal.close",
-                    "title": "关闭可见终端",
-                    "description": "关闭指定可见 SSH 终端；不提供 runtime_session_id 时关闭绑定目标或同一 SSH 连接的回退目标。",
-                    "inputSchema": object_schema(json!({
-                        "runtime_session_id": { "type": "string", "description": "可选；来自 terminal.list。" }
-                    }), &[])
-                }
-            ]
-        }),
+        "tools/list" => build_agent_tools_list(binding),
         "tools/call" => {
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-            let name = params
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if !matches!(
-                name,
-                "sessions.list"
-                    | "terminal.list"
-                    | "terminal.open"
-                    | "terminal.read"
-                    | "terminal.write"
-                    | "terminal.close"
-            ) {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+            let Some(allowed) = agent_tool_allowed_keys(name) else {
                 return Ok(mcp_json_rpc_error(
                     id,
                     -32601,
                     "sidebar agents may only operate visible zTerm SSH terminals",
                 ));
-            }
-            let mut arguments = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            };
+            let mut arguments = parse_tool_call_arguments(&params);
             if let Some(error) = check_plaintext_secret_in_args(&id, &arguments) {
                 return Ok(error);
             }
-            let Some(object) = arguments.as_object_mut() else {
-                return Ok(mcp_json_rpc_error(
-                    id,
-                    -32602,
-                    "MCP tool arguments must be an object",
-                ));
-            };
-            let allowed = match name {
-                "sessions.list" => &["query"][..],
-                "terminal.list" => &[][..],
-                "terminal.open" => &["saved_session_id", "placement"][..],
-                "terminal.read" => &["runtime_session_id", "cursor", "max_chars"][..],
-                "terminal.write" => &["runtime_session_id", "data"][..],
-                "terminal.close" => &["runtime_session_id"][..],
-                _ => unreachable!(),
-            };
-            if let Err(message) = reject_unknown_mcp_keys(object, allowed, "arguments") {
-                return Ok(mcp_json_rpc_error(id, -32602, message));
-            }
-            match name {
-                "sessions.list" => {
-                    object.insert("session_type".to_string(), Value::String("ssh".to_string()));
-                }
-                "terminal.list" => {
-                    object.insert("ssh_only".to_string(), Value::Bool(true));
-                }
-                "terminal.open" => {
-                    let Some(saved_session_id) = object
-                        .get("saved_session_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                    else {
-                        return Ok(mcp_json_rpc_error(
-                            id,
-                            -32602,
-                            "terminal.open requires saved_session_id",
-                        ));
-                    };
-                    let session = match get_session(store.as_ref(), saved_session_id) {
-                        Ok(session) => session,
-                        Err(error) => return Ok(mcp_json_rpc_error(id, -32602, error)),
-                    };
-                    if session.session_type != SessionType::Ssh {
-                        return Ok(mcp_json_rpc_error(
-                            id,
-                            -32602,
-                            "zTerm 侧栏只能为已保存 SSH 连接打开可见终端",
-                        ));
-                    }
-                    let placement = object
-                        .get("placement")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tab")
-                        .to_string();
-                    if !matches!(
-                        placement.as_str(),
-                        "tab" | "split_horizontal" | "split_vertical"
-                    ) {
-                        return Ok(mcp_json_rpc_error(
-                            id,
-                            -32602,
-                            "terminal.open placement 无效",
-                        ));
-                    }
-                    object.insert("placement".to_string(), Value::String(placement));
-                }
-                "terminal.read" | "terminal.write" | "terminal.close" => {
-                    if name == "terminal.write"
-                        && object.get("data").and_then(Value::as_str).is_none()
-                    {
-                        return Ok(mcp_json_rpc_error(
-                            id,
-                            -32602,
-                            "terminal.write requires data",
-                        ));
-                    }
-                    let explicit_runtime_session_id = object
-                        .get("runtime_session_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty());
-                    let runtime_session_id = match explicit_runtime_session_id {
-                        Some(runtime_session_id) => {
-                            if let Err(error) = tools.ensure_visible_ssh_runtime(runtime_session_id)
-                            {
-                                return Ok(mcp_json_rpc_error(id, -32602, error));
-                            }
-                            runtime_session_id.to_string()
-                        }
-                        None => match tools.resolve_sidebar_default_ssh_runtime(
-                            &binding.runtime_session_id,
-                            binding.saved_session_id.as_deref(),
-                            binding.target_runtime_kind,
-                        ) {
-                            Ok(runtime_session_id) => runtime_session_id,
-                            Err(error) => return Ok(mcp_json_rpc_error(id, -32602, error)),
-                        },
-                    };
-                    if let Err(error) = tools.ensure_visible_ssh_runtime(&runtime_session_id) {
-                        return Ok(mcp_json_rpc_error(id, -32602, error));
-                    }
-                    object.insert(
-                        "runtime_session_id".to_string(),
-                        Value::String(runtime_session_id),
-                    );
-                }
-                _ => unreachable!(),
+            if let Err((code, message)) = prepare_agent_tool_arguments(
+                store.as_ref(),
+                tools,
+                binding,
+                name,
+                allowed,
+                &mut arguments,
+            ) {
+                return Ok(mcp_json_rpc_error(id, code, message));
             }
             return Ok(finish_mcp_tool_call(id, store, tools, name, arguments, wait_for_approval).await);
         }

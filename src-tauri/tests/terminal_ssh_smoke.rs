@@ -1,7 +1,8 @@
 // Author: Liz
+mod common;
+
 use std::{
     env,
-    io::Read,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -140,133 +141,60 @@ fn run_ssh_smoke(
     port: u16,
     credential_ref: String,
 ) -> Result<String, String> {
-    let manager = TerminalManager::default();
     let session = SavedSession {
-        id: "smoke-ssh".to_string(),
-        name: "SSH Smoke".to_string(),
-        session_type: SessionType::Ssh,
-        group_id: None,
-        host,
         port,
-        username: username.clone(),
-        auth_mode: AuthMode::Password,
         credential_ref: Some(credential_ref),
-        description: None,
-        tags: Vec::new(),
-        sort_order: 0,
         created_at_ms: 0,
         updated_at_ms: 0,
-        last_used_at_ms: None,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: None,
-        ftp_options: None,
+        ..common::ssh_saved_session("smoke-ssh", "SSH Smoke", &host, &username)
     };
-    let opened = manager
-        .open_ssh_session(&session, "pane-smoke".to_string(), 100, 30)
-        .map_err(|error| error.to_string())?;
-    let runtime_id = opened.info.runtime_session_id.clone();
-    let auth_secret = opened.auth_secret.clone();
-    let (sender, receiver) = mpsc::channel::<Option<String>>();
-
-    thread::spawn(move || read_terminal(opened.reader, sender));
-
-    let mut output = String::new();
-    let mut answered_auth = false;
-    let mut sent_commands = false;
-    let mut saw_command_markers = false;
-    let deadline = Instant::now() + Duration::from_secs(45);
-
-    while Instant::now() < deadline {
-        match receiver.recv_timeout(Duration::from_millis(500)) {
-            Ok(Some(chunk)) => {
-                if !answered_auth && should_answer_auth_prompt(&chunk) {
-                    if let Some(secret) = auth_secret.as_deref() {
-                        answered_auth = true;
-                        manager
-                            .write(&runtime_id, &format!("{secret}\r"))
-                            .map_err(|error| error.to_string())?;
-                    }
-                }
-                output.push_str(&chunk);
-                if chunk.contains("\u{1b}[6n") {
-                    manager
-                        .write(&runtime_id, "\u{1b}[1;1R")
-                        .map_err(|error| error.to_string())?;
-                }
-                if !sent_commands && shell_prompt_is_visible(&output) {
-                    sent_commands = true;
-                    manager
-                        .write(
-                            &runtime_id,
-                            "printf 'ZTERM_PWD:%s\\n' \"$PWD\"\rprintf 'ZTERM_USER:%s\\n' \"$(whoami)\"\rexit\r",
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
-                if output.contains("ZTERM_PWD:")
-                    && output.contains(&format!("ZTERM_USER:{username}"))
-                {
-                    saw_command_markers = true;
-                }
-                if saw_command_markers
-                    && manager
-                        .try_wait_exit_code(&runtime_id)
-                        .map_err(|error| error.to_string())?
-                        .is_some()
-                {
-                    let _ = manager.close(&runtime_id);
-                    return Ok(output);
-                }
-            }
-            Ok(None) => {
-                if saw_command_markers {
-                    let _ = manager.close(&runtime_id);
-                    return Ok(output);
-                }
-                break;
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if saw_command_markers
-                    && manager
-                        .try_wait_exit_code(&runtime_id)
-                        .map_err(|error| error.to_string())?
-                        .is_some()
-                {
-                    let _ = manager.close(&runtime_id);
-                    return Ok(output);
-                }
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-
-    let _ = manager.close(&runtime_id);
-    let reason = if saw_command_markers {
-        "ssh smoke saw command markers but did not observe exit"
-    } else {
-        "ssh smoke timed out before command markers were observed"
-    };
-    Err(format!("{reason}; tail={}", terminal_tail(&output)))
+    let expected_user_marker = format!("ZTERM_USER:{username}");
+    run_ssh_smoke_session(
+        &session,
+        "pane-smoke",
+        Vec::new(),
+        false,
+        &expected_user_marker,
+        "ssh smoke",
+    )
 }
 
 fn run_configured_ssh_smoke(
     session: SavedSession,
+    prompt_secrets: Vec<PromptSecret>,
+) -> Result<String, String> {
+    run_ssh_smoke_session(
+        &session,
+        "pane-configured-smoke",
+        prompt_secrets,
+        true,
+        "ZTERM_USER:",
+        "configured ssh smoke",
+    )
+}
+
+fn run_ssh_smoke_session(
+    session: &SavedSession,
+    pane_id: &str,
     mut prompt_secrets: Vec<PromptSecret>,
+    match_prompt_targets: bool,
+    expected_user_marker: &str,
+    label: &str,
 ) -> Result<String, String> {
     let manager = TerminalManager::default();
     let opened = manager
-        .open_ssh_session(&session, "pane-configured-smoke".to_string(), 100, 30)
+        .open_ssh_session(session, pane_id.to_string(), 100, 30)
         .map_err(|error| error.to_string())?;
     let runtime_id = opened.info.runtime_session_id.clone();
     if let Some(secret) = opened.auth_secret.clone() {
         prompt_secrets.push(PromptSecret {
-            target: ssh_prompt_target(&session),
+            target: ssh_prompt_target(session),
             secret,
         });
     }
     let (sender, receiver) = mpsc::channel::<Option<String>>();
 
-    thread::spawn(move || read_terminal(opened.reader, sender));
+    thread::spawn(move || common::read_terminal(opened.reader, sender));
 
     let mut output = String::new();
     let mut sent_commands = false;
@@ -277,10 +205,13 @@ fn run_configured_ssh_smoke(
     while Instant::now() < deadline {
         match receiver.recv_timeout(Duration::from_millis(500)) {
             Ok(Some(chunk)) => {
-                if should_answer_auth_prompt(&chunk) {
-                    if let Some(index) =
+                if common::should_answer_auth_prompt(&chunk) {
+                    let selected = if match_prompt_targets {
                         select_prompt_secret_index(&chunk, &prompt_secrets, &used_prompt_secrets)
-                    {
+                    } else {
+                        used_prompt_secrets.iter().position(|used| !*used)
+                    };
+                    if let Some(index) = selected {
                         used_prompt_secrets[index] = true;
                         manager
                             .write(&runtime_id, &format!("{}\r", prompt_secrets[index].secret))
@@ -293,7 +224,7 @@ fn run_configured_ssh_smoke(
                         .write(&runtime_id, "\u{1b}[1;1R")
                         .map_err(|error| error.to_string())?;
                 }
-                if !sent_commands && shell_prompt_is_visible(&output) {
+                if !sent_commands && common::shell_prompt_is_visible(&output) {
                     sent_commands = true;
                     manager
                         .write(
@@ -302,7 +233,7 @@ fn run_configured_ssh_smoke(
                         )
                         .map_err(|error| error.to_string())?;
                 }
-                if output.contains("ZTERM_PWD:") && output.contains("ZTERM_USER:") {
+                if output.contains("ZTERM_PWD:") && output.contains(expected_user_marker) {
                     saw_command_markers = true;
                 }
                 if saw_command_markers
@@ -339,11 +270,11 @@ fn run_configured_ssh_smoke(
 
     let _ = manager.close(&runtime_id);
     let reason = if saw_command_markers {
-        "configured ssh smoke saw command markers but did not observe exit"
+        format!("{label} saw command markers but did not observe exit")
     } else {
-        "configured ssh smoke timed out before command markers were observed"
+        format!("{label} timed out before command markers were observed")
     };
-    Err(format!("{reason}; tail={}", terminal_tail(&output)))
+    Err(format!("{reason}; tail={}", common::terminal_tail(&output)))
 }
 
 fn resolve_configured_ssh_jump_context(
@@ -504,42 +435,6 @@ fn target_host(target: &str) -> Option<&str> {
     Some(host.split_once(':').map(|(host, _)| host).unwrap_or(host))
 }
 
-fn read_terminal(mut reader: Box<dyn Read + Send>, sender: mpsc::Sender<Option<String>>) {
-    let mut buffer = [0_u8; 8192];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => {
-                let _ = sender.send(None);
-                return;
-            }
-            Ok(read) => {
-                let chunk = String::from_utf8_lossy(&buffer[..read]).to_string();
-                let _ = sender.send(Some(chunk));
-            }
-            Err(_) => {
-                let _ = sender.send(None);
-                return;
-            }
-        }
-    }
-}
-
-fn should_answer_auth_prompt(data: &str) -> bool {
-    let normalized = data.to_ascii_lowercase();
-    normalized.contains("password:") || normalized.contains("passphrase for key")
-}
-
-fn shell_prompt_is_visible(output: &str) -> bool {
-    let plain = strip_terminal_controls(output);
-    plain.ends_with("$ ") || plain.ends_with("# ") || plain.contains("\r\n$ ")
-}
-
-fn terminal_tail(output: &str) -> String {
-    let mut chars: Vec<char> = output.chars().rev().take(600).collect();
-    chars.reverse();
-    chars.into_iter().collect::<String>()
-}
-
 fn sanitize(text: &str, host: &str, username: &str, password: &str) -> String {
     sanitize_with_secrets(text, host, username, &[password.to_string()])
 }
@@ -591,38 +486,4 @@ fn redact_ipv4_addresses(input: &str) -> String {
 fn looks_like_ipv4(value: &str) -> bool {
     let parts = value.split('.').collect::<Vec<_>>();
     parts.len() == 4 && parts.iter().all(|part| part.parse::<u8>().is_ok())
-}
-
-fn strip_terminal_controls(input: &str) -> String {
-    let mut output = String::new();
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch != '\u{1b}' {
-            output.push(ch);
-            continue;
-        }
-
-        match chars.peek().copied() {
-            Some('[') => {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                for next in chars.by_ref() {
-                    if next == '\u{7}' {
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    output
 }

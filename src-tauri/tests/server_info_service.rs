@@ -188,15 +188,9 @@ fn parses_gpu_probe_fallback_without_devices() {
 fn builds_native_ssh_command_execution_with_jump_hosts_and_redacted_debug() {
     let mut target = ssh_session("target", "目标机", "10.0.0.20", "deploy");
     target.credential_ref = Some("credential:target-password".to_string());
-    target.ssh_options = Some(SshOptions {
-        connect_timeout_ms: Some(15_000),
-        keepalive_interval_ms: Some(30_000),
-        proxy_command: None,
-        identity_file: None,
-        jump_hosts: vec!["jump@10.0.0.10".to_string()],
-        tunnels: Vec::new(),
-        container: None,
-    });
+    target.ssh_options = Some(common::ssh_options_with_jumps(vec![
+        "jump@10.0.0.10".to_string()
+    ]));
 
     let mut jump = ssh_session("jump", "跳板机", "10.0.0.10", "jump");
     jump.credential_ref = Some("credential:jump-password".to_string());
@@ -244,15 +238,7 @@ fn reusable_ssh_command_key_tracks_safe_session_fingerprint_without_secrets() {
     let mut target = ssh_session("target", "目标机", "10.0.0.20", "deploy");
     target.updated_at_ms = 100;
     target.credential_ref = Some("credential:target-password".to_string());
-    target.ssh_options = Some(SshOptions {
-        connect_timeout_ms: Some(15_000),
-        keepalive_interval_ms: Some(30_000),
-        proxy_command: None,
-        identity_file: None,
-        jump_hosts: vec!["jump".to_string()],
-        tunnels: Vec::new(),
-        container: None,
-    });
+    target.ssh_options = Some(common::ssh_options_with_jumps(vec!["jump".to_string()]));
 
     let mut jump = ssh_session("jump", "跳板机", "10.0.0.10", "jump");
     jump.updated_at_ms = 200;
@@ -351,15 +337,7 @@ fn reusable_ssh_command_key_tracks_safe_session_fingerprint_without_secrets() {
 fn reusable_ssh_command_metadata_matches_target_jump_and_credentials() {
     let mut target = ssh_session("target", "目标机", "10.0.0.20", "deploy");
     target.credential_ref = Some("credential:target-password".to_string());
-    target.ssh_options = Some(SshOptions {
-        connect_timeout_ms: Some(15_000),
-        keepalive_interval_ms: Some(30_000),
-        proxy_command: None,
-        identity_file: None,
-        jump_hosts: vec!["jump".to_string()],
-        tunnels: Vec::new(),
-        container: None,
-    });
+    target.ssh_options = Some(common::ssh_options_with_jumps(vec!["jump".to_string()]));
 
     let mut jump = ssh_session("jump", "跳板机", "10.0.0.10", "jump");
     jump.credential_ref = Some("credential:jump-password".to_string());
