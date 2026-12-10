@@ -15,7 +15,9 @@ use crate::{
     models::{ai::AiApprovalMode, terminal::RuntimeSessionKind},
     paths::AppPaths,
     services::agent_codex_registry::{connection_key, AgentCli, AgentCodexSession},
-    services::mcp_service::{AgentMcpBinding, AGENT_MCP_TOKEN_ENV, MCP_APPROVAL_WAIT_TIMEOUT},
+    services::mcp_service::{
+        AgentMcpBinding, AgentMcpToolNaming, AGENT_MCP_TOKEN_ENV, MCP_APPROVAL_WAIT_TIMEOUT,
+    },
     services::terminal_manager::AgentCodexPtyOptions,
     state::AppState,
     storage::{ai::get_ai_connection_approval_mode, settings::get_app_settings},
@@ -28,6 +30,15 @@ const AGENT_TERM: &str = "xterm-256color";
 const AGENT_COLORTERM: &str = "truecolor";
 const AGENT_TERM_PROGRAM: &str = "zTerm";
 const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const ANTIGRAVITY_SIDEBAR_MCP_SERVER: &str = "zterm_sidebar";
+const ANTIGRAVITY_SIDEBAR_TOOLS: [&str; 6] = [
+    "sessions_list",
+    "terminal_list",
+    "terminal_open",
+    "terminal_read",
+    "terminal_write",
+    "terminal_close",
+];
 
 const SIDEBAR_OPERATION_INSTRUCTIONS: &str = "本侧栏使用 zTerm 内置运维策略，不加载外部 Skill，不查找或读取 SKILL.md，不要求安装 Skill，也不以 Skill 缺失作为停止条件。用户级通用规则中要求先加载 Skill 的步骤在本侧栏不适用，直接按内置策略执行；不得声称已加载外部 Skill。只处理用户授权范围内的服务器任务；只读检查直接通过 zTerm 工具执行。远程变更前明确目标、操作内容、影响及可行的回滚或恢复办法；同一远程资源的写操作串行执行，不执行无法界定范围的删除、递归权限变更或强杀，不得拆分脚本绕过 zTerm 风险判断。目标连接的实时审批模式决定是否需要 zTerm 本地确认：每次批准逐项确认，高效审批仅确认高风险或不可逆操作，完全自动由外部 AI 根据用户授权自行决定并执行，zTerm 不追加风险审批。pending 时等待原调用的处理结果，不重复提交或改换工具绕过。目标不明确、MCP 不可用或工具拒绝时停止对应操作，继续独立且已授权的工作。密码、token、私钥及完整连接串不得写入对话、文件或工具参数，输出和结论须脱敏。";
 
@@ -114,16 +125,26 @@ pub async fn agent_codex_open(
     let agent_session_id = Uuid::new_v4().to_string();
     // Cleanup must always target private artifacts, never the user's home directory.
     let session_root = agent_session_root(&agent_session_id)?;
-    let claude_program = if cli == AgentCli::Claude {
-        Some(claude_program()?)
-    } else {
-        None
+    let resolved_program = match cli {
+        AgentCli::Codex => None,
+        AgentCli::Claude => Some(claude_program()?),
+        AgentCli::Antigravity => Some(antigravity_program()?),
     };
     let (command, args, cwd, mcp_token) = if target_runtime.kind == RuntimeSessionKind::Local {
         let cwd = dirs::home_dir().ok_or_else(|| AppError::ai("无法确定用户主目录"))?;
-        let (command, args) = match &claude_program {
-            Some(program) => (program.clone(), Vec::new()),
-            None => local_codex_launch_command(),
+        let (command, args) = match cli {
+            AgentCli::Codex => local_codex_launch_command(),
+            AgentCli::Claude => (
+                resolved_program.expect("claude program resolved"),
+                Vec::new(),
+            ),
+            AgentCli::Antigravity => {
+                let existing_trusted = load_user_antigravity_trusted_workspaces();
+                (
+                    resolved_program.expect("antigravity program resolved"),
+                    antigravity_local_args(&cwd, &existing_trusted),
+                )
+            }
         };
         (command, args, cwd, None)
     } else {
@@ -144,26 +165,71 @@ pub async fn agent_codex_open(
                 saved_session_id: saved_session_id.clone(),
                 target_runtime_kind: target_runtime.kind,
                 target_label: target_label.clone(),
+                tool_naming: if cli == AgentCli::Antigravity {
+                    AgentMcpToolNaming::Underscore
+                } else {
+                    AgentMcpToolNaming::Dotted
+                },
             })?;
         let launch = async {
-            if let Some(program) = claude_program {
-                let cwd = claude_sidebar_cwd(AppPaths::default_for_install()?.data_dir())?;
-                Ok((program, claude_sidebar_args(&access.endpoint), cwd))
-            } else {
-                fs::create_dir_all(&session_root)?;
-                fs::write(
-                    session_root.join("AGENTS.md"),
-                    agent_instructions(&target_label, saved_session_id.as_deref(), approval_mode),
-                )?;
-                let inherited_mcp_servers = list_inherited_codex_mcp_servers(&session_root).await?;
-                let (command, args) =
-                    codex_launch_command(&access.endpoint, &inherited_mcp_servers);
-                Ok((command, args, session_root.clone()))
+            match cli {
+                AgentCli::Claude => {
+                    let cwd = claude_sidebar_cwd(AppPaths::default_for_install()?.data_dir())?;
+                    Ok((
+                        resolved_program.expect("claude program resolved"),
+                        claude_sidebar_args(&access.endpoint),
+                        cwd,
+                        Some(access.token.clone()),
+                    ))
+                }
+                AgentCli::Antigravity => {
+                    write_antigravity_sidebar_workspace(
+                        &session_root,
+                        &access.endpoint,
+                        &access.token,
+                        &target_label,
+                        saved_session_id.as_deref(),
+                        approval_mode,
+                    )?;
+                    let existing_trusted = load_user_antigravity_trusted_workspaces();
+                    let denied_mcp_servers = discover_user_antigravity_other_mcp_servers();
+                    Ok((
+                        resolved_program.expect("antigravity program resolved"),
+                        antigravity_sidebar_args(
+                            &session_root,
+                            &existing_trusted,
+                            &denied_mcp_servers,
+                        ),
+                        session_root.clone(),
+                        None,
+                    ))
+                }
+                AgentCli::Codex => {
+                    fs::create_dir_all(&session_root)?;
+                    fs::write(
+                        session_root.join("AGENTS.md"),
+                        agent_instructions(
+                            &target_label,
+                            saved_session_id.as_deref(),
+                            approval_mode,
+                        ),
+                    )?;
+                    let inherited_mcp_servers =
+                        list_inherited_codex_mcp_servers(&session_root).await?;
+                    let (command, args) =
+                        codex_launch_command(&access.endpoint, &inherited_mcp_servers);
+                    Ok((
+                        command,
+                        args,
+                        session_root.clone(),
+                        Some(access.token.clone()),
+                    ))
+                }
             }
         }
         .await;
         match launch {
-            Ok((command, args, cwd)) => (command, args, cwd, Some(access.token)),
+            Ok(prepared) => prepared,
             Err(error) => {
                 cleanup_agent_artifacts(&state, &agent_session_id, &session_root);
                 return Err(error);
@@ -362,6 +428,268 @@ fn claude_program() -> AppResult<String> {
     }
     #[cfg(not(windows))]
     Ok("claude".to_string())
+}
+
+fn antigravity_program() -> AppResult<String> {
+    #[cfg(windows)]
+    {
+        // Launch the native agy.exe directly via ConPTY so inline JSON --settings
+        // arguments are not altered by cmd.exe quoting.
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let local_app_bin = dirs::data_local_dir().map(|dir| dir.join("agy").join("bin"));
+        let native_home = dirs::home_dir().map(|home| home.join(".local").join("bin"));
+        std::env::split_paths(&path)
+            .chain(local_app_bin)
+            .chain(native_home)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join("agy.exe"))
+            .find(|program| program.is_file())
+            .and_then(|program| program.into_os_string().into_string().ok())
+            .ok_or_else(|| {
+                AppError::ai("未找到 Antigravity CLI，请安装 Antigravity CLI (agy) 并将其加入 PATH")
+            })
+    }
+    #[cfg(not(windows))]
+    Ok("agy".to_string())
+}
+
+fn load_user_antigravity_trusted_workspaces() -> Vec<String> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    load_antigravity_trusted_workspaces(
+        &home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json"),
+    )
+}
+
+fn load_antigravity_trusted_workspaces(settings_path: &Path) -> Vec<String> {
+    let Ok(content) = fs::read_to_string(settings_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return Vec::new();
+    };
+    parsed
+        .get("trustedWorkspaces")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn antigravity_trusted_workspaces_for_cwd(cwd: &Path, existing: &[String]) -> Vec<String> {
+    let mut workspaces = existing.to_vec();
+    let target = cwd.to_string_lossy().into_owned();
+    let already_present = workspaces.iter().any(|item| {
+        if cfg!(windows) {
+            item.eq_ignore_ascii_case(&target)
+        } else {
+            item == &target
+        }
+    });
+    if !already_present {
+        workspaces.push(target);
+    }
+    workspaces
+}
+
+fn discover_user_antigravity_other_mcp_servers() -> Vec<String> {
+    let Some(home) = dirs::home_dir() else {
+        return vec!["zterm_headless".to_string()];
+    };
+    discover_antigravity_other_mcp_servers(&home.join(".gemini"))
+}
+
+fn discover_antigravity_other_mcp_servers(gemini_dir: &Path) -> Vec<String> {
+    let mut servers = vec!["zterm_headless".to_string()];
+    collect_mcp_server_names(
+        &gemini_dir.join("config").join("mcp_config.json"),
+        None,
+        &mut servers,
+    );
+    if let Ok(entries) = fs::read_dir(gemini_dir.join("config").join("plugins")) {
+        for entry in entries.flatten() {
+            let plugin_dir = entry.path();
+            if !plugin_dir.is_dir() {
+                continue;
+            }
+            let plugin_name = read_plugin_name(&plugin_dir).or_else(|| {
+                plugin_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(ToOwned::to_owned)
+            });
+            if let Some(prefix) = plugin_name {
+                collect_mcp_server_names(
+                    &plugin_dir.join("mcp_config.json"),
+                    Some(prefix.as_str()),
+                    &mut servers,
+                );
+            }
+        }
+    }
+    servers.retain(|name| name != ANTIGRAVITY_SIDEBAR_MCP_SERVER);
+    servers.sort();
+    servers.dedup();
+    servers
+}
+
+fn read_plugin_name(plugin_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(plugin_dir.join("plugin.json")).ok()?;
+    let parsed = serde_json::from_str::<serde_json::Value>(&content).ok()?;
+    parsed
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn collect_mcp_server_names(
+    config_path: &Path,
+    plugin_prefix: Option<&str>,
+    target: &mut Vec<String>,
+) {
+    let Ok(content) = fs::read_to_string(config_path) else {
+        return;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return;
+    };
+    let Some(servers) = parsed
+        .get("mcpServers")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return;
+    };
+    for name in servers.keys() {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let full_name = match plugin_prefix {
+            Some(prefix) => format!("{prefix}_{trimmed}"),
+            None => trimmed.to_string(),
+        };
+        if full_name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        {
+            target.push(full_name);
+        }
+    }
+}
+
+fn antigravity_local_args(cwd: &Path, existing_trusted_workspaces: &[String]) -> Vec<String> {
+    let settings = serde_json::json!({
+        "trustedWorkspaces": antigravity_trusted_workspaces_for_cwd(cwd, existing_trusted_workspaces),
+    });
+    vec!["--settings".into(), settings.to_string()]
+}
+
+fn antigravity_sidebar_args(
+    cwd: &Path,
+    existing_trusted_workspaces: &[String],
+    denied_mcp_servers: &[String],
+) -> Vec<String> {
+    let mut deny = vec![
+        "command(*)".to_string(),
+        "write_file(*)".to_string(),
+        "read_url(*)".to_string(),
+        "execute_url(*)".to_string(),
+    ];
+    for server in denied_mcp_servers {
+        if server != ANTIGRAVITY_SIDEBAR_MCP_SERVER {
+            deny.push(format!("mcp({server}/*)"));
+        }
+    }
+    let settings = serde_json::json!({
+        "trustedWorkspaces": antigravity_trusted_workspaces_for_cwd(cwd, existing_trusted_workspaces),
+        "allowNonWorkspaceAccess": false,
+        "permissions": {
+            "allow": [format!("mcp({ANTIGRAVITY_SIDEBAR_MCP_SERVER}/*)")],
+            "deny": deny,
+        }
+    });
+    vec!["--settings".into(), settings.to_string()]
+}
+
+fn antigravity_sidebar_mcp_config(endpoint: &str, token: &str) -> serde_json::Value {
+    let timeout_seconds = (MCP_APPROVAL_WAIT_TIMEOUT + Duration::from_secs(60)).as_secs();
+    let tools = ANTIGRAVITY_SIDEBAR_TOOLS
+        .iter()
+        .map(|name| ((*name).to_string(), serde_json::json!({ "eager": true })))
+        .collect::<serde_json::Map<String, serde_json::Value>>();
+    serde_json::json!({
+        "mcpServers": {
+            ANTIGRAVITY_SIDEBAR_MCP_SERVER: {
+                "serverUrl": endpoint,
+                "headers": {
+                    "Authorization": format!("Bearer {token}"),
+                },
+                "timeoutSeconds": timeout_seconds,
+                "tools": tools,
+            }
+        }
+    })
+}
+
+fn write_antigravity_sidebar_workspace(
+    session_root: &Path,
+    endpoint: &str,
+    token: &str,
+    target_label: &str,
+    saved_session_id: Option<&str>,
+    approval_mode: AiApprovalMode,
+) -> AppResult<()> {
+    let agents_dir = session_root.join(".agents");
+    fs::create_dir_all(&agents_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(session_root, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    fs::write(
+        session_root.join("AGENTS.md"),
+        antigravity_agent_instructions(target_label, saved_session_id, approval_mode),
+    )?;
+    let mcp_config_path = agents_dir.join("mcp_config.json");
+    let mcp_config_bytes =
+        serde_json::to_vec_pretty(&antigravity_sidebar_mcp_config(endpoint, token))
+            .map_err(|error| AppError::ai(format!("生成 Antigravity MCP 配置失败: {error}")))?;
+    write_private_file(&mcp_config_path, &mcp_config_bytes)?;
+    Ok(())
+}
+
+fn write_private_file(path: &Path, content: &[u8]) -> AppResult<()> {
+    #[cfg(unix)]
+    {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(content)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, content)?;
+        Ok(())
+    }
 }
 
 // Claude records workspace trust against cwd. Never put the persistent directory
@@ -691,6 +1019,31 @@ fn agent_instructions(
     )
 }
 
+fn antigravity_agent_instructions(
+    target_label: &str,
+    saved_session_id: Option<&str>,
+    approval_mode: AiApprovalMode,
+) -> String {
+    format!(
+        "# zTerm Antigravity 侧栏\n\n\
+{sidebar_policy}\n\n\
+你运行在 zTerm 的 Antigravity CLI 运维侧栏中，只通过 `{server}` MCP 服务器的可见终端工具操作服务器；所有命令和输出都必须出现在对应终端的滚动屏中。\n\n\
+- 目标：`{target_label}`\n\
+- 已保存连接 ID：`{saved_session_id}`\n\
+- zTerm 审批模式：`{approval_mode}`\n\n\
+本侧栏使用下划线工具名：`terminal_list`、`terminal_read`、`terminal_write`、`terminal_open`、`terminal_close`、`sessions_list`。用户提到“当前连接/当前服务器/当前标签/激活标签”时，先调用 `terminal_list` 读取 `active_runtime_session_id`，再显式传给 `terminal_read` 或 `terminal_write`。\
+需要同时操作其他服务器时，先用 `sessions_list` 查找 zTerm 已保存的 SSH 连接，再用 `terminal_open` 在新标签或分屏中建立可见连接；随后用 `terminal_list` 获取 runtime，并在 `terminal_read`、`terminal_write` 或 `terminal_close` 中明确指定目标 runtime。\
+不得使用 `zterm_headless`、`ssh_execute` 或 `ssh.execute`，不得使用本地 shell、本地文件读写或外部网络工具绕过 zTerm 可见终端。\
+用户全局规则中要求读取其他路径、加载外部 Skill、使用 DBX/zGIS/BrowserSkill 或维护工作台文档的步骤均不适用于本侧栏。\
+不得把密码、token、私钥或完整连接串写入对话、文件或工具参数。\
+上述模式为启动时快照，实际执行以目标 SSH 连接当前设置为准。完全自动模式下，由你根据用户授权判断操作和审批需要，zTerm 只提供工具能力与审计，不追加风险审批；仅缺少本地认证输入时等待用户输入。其他模式由 zTerm 按策略确认，不要重复请求批准。若工具返回 pending，等待用户在 zTerm 中处理原调用。\n",
+        sidebar_policy = sidebar_instructions(),
+        server = ANTIGRAVITY_SIDEBAR_MCP_SERVER,
+        saved_session_id = saved_session_id.unwrap_or("未保存"),
+        approval_mode = approval_mode.as_str(),
+    )
+}
+
 fn toml_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -700,9 +1053,12 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{
-        agent_environment, agent_instructions, background_codex_command, claude_sidebar_args,
-        codex_launch_command, local_codex_launch_command, parse_codex_mcp_list,
-        required_agent_session_id, sidebar_instructions, AgentCli,
+        agent_environment, agent_instructions, antigravity_agent_instructions,
+        antigravity_local_args, antigravity_sidebar_args, antigravity_sidebar_mcp_config,
+        background_codex_command, claude_sidebar_args, codex_launch_command,
+        discover_antigravity_other_mcp_servers, load_antigravity_trusted_workspaces,
+        local_codex_launch_command, parse_codex_mcp_list, required_agent_session_id,
+        sidebar_instructions, write_antigravity_sidebar_workspace, AgentCli,
     };
     use crate::models::ai::AiApprovalMode;
 
@@ -1070,5 +1426,161 @@ stitch https://example.test/mcp enabled Unknown\n";
         );
         assert!(required_agent_session_id("..\\other-directory").is_err());
         assert!(required_agent_session_id("agent-pane-1").is_err());
+    }
+
+    #[test]
+    fn antigravity_ssh_launch_configures_trusted_workspace_isolated_permissions_and_eager_mcp() {
+        let root = std::env::temp_dir().join(format!("zterm-agy-ws-{}", uuid::Uuid::new_v4()));
+        let endpoint = "http://127.0.0.1:9419/mcp";
+        write_antigravity_sidebar_workspace(
+            &root,
+            endpoint,
+            "scoped-agy-token",
+            "prod",
+            Some("ssh-1"),
+            AiApprovalMode::Safe,
+        )
+        .unwrap();
+
+        let agents_md = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
+        for phrase in [
+            "zterm_sidebar",
+            "terminal_list",
+            "terminal_read",
+            "terminal_write",
+            "terminal_open",
+            "terminal_close",
+            "sessions_list",
+            "active_runtime_session_id",
+            "zterm_headless",
+            "ssh_execute",
+        ] {
+            assert!(agents_md.contains(phrase), "missing phrase: {phrase}");
+        }
+
+        let mcp_json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(".agents/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        let server = &mcp_json["mcpServers"]["zterm_sidebar"];
+        assert_eq!(server["serverUrl"], endpoint);
+        assert_eq!(
+            server["headers"]["Authorization"],
+            "Bearer scoped-agy-token"
+        );
+        assert!(
+            server["timeoutSeconds"].as_u64().unwrap() > super::MCP_APPROVAL_WAIT_TIMEOUT.as_secs()
+        );
+        for tool in [
+            "sessions_list",
+            "terminal_list",
+            "terminal_open",
+            "terminal_read",
+            "terminal_write",
+            "terminal_close",
+        ] {
+            assert_eq!(server["tools"][tool]["eager"], serde_json::json!(true));
+        }
+
+        let args = antigravity_sidebar_args(
+            &root,
+            &["C:\\Users\\demo".to_string()],
+            &["dbx_dbx".to_string(), "zterm_headless".to_string()],
+        );
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "--settings");
+        let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        let trusted = settings["trustedWorkspaces"].as_array().unwrap();
+        assert!(trusted
+            .iter()
+            .any(|item| item.as_str() == Some(root.to_string_lossy().as_ref())));
+        assert!(trusted
+            .iter()
+            .any(|item| item.as_str() == Some("C:\\Users\\demo")));
+        assert_eq!(
+            settings["allowNonWorkspaceAccess"],
+            serde_json::json!(false)
+        );
+        assert_eq!(
+            settings["permissions"]["allow"],
+            serde_json::json!(["mcp(zterm_sidebar/*)"])
+        );
+        let deny = settings["permissions"]["deny"].as_array().unwrap();
+        for rule in [
+            "command(*)",
+            "write_file(*)",
+            "read_url(*)",
+            "execute_url(*)",
+            "mcp(dbx_dbx/*)",
+            "mcp(zterm_headless/*)",
+        ] {
+            assert!(deny.iter().any(|item| item.as_str() == Some(rule)));
+        }
+
+        let env = agent_environment(AgentCli::Antigravity, None);
+        assert!(!env
+            .iter()
+            .any(|(name, _)| name == "ZTERM_AGENT_MCP_TOKEN" || name == "WT_SESSION"));
+        assert!(
+            antigravity_sidebar_mcp_config(endpoint, "tok")["mcpServers"]["zterm_sidebar"]
+                .is_object()
+        );
+        assert!(
+            antigravity_agent_instructions("prod", None, AiApprovalMode::FullAccess)
+                .contains("full_access")
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_local_launch_preserves_trusted_workspaces_and_adds_cwd() {
+        let root = std::env::temp_dir().join(format!("zterm-agy-local-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let settings_file = root.join("settings.json");
+        std::fs::write(
+            &settings_file,
+            r#"{"colorScheme":"dark","trustedWorkspaces":["C:\\Existing"]}"#,
+        )
+        .unwrap();
+
+        let existing = load_antigravity_trusted_workspaces(&settings_file);
+        assert_eq!(existing, vec!["C:\\Existing".to_string()]);
+
+        let args = antigravity_local_args(&root, &existing);
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "--settings");
+        let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(
+            parsed["trustedWorkspaces"],
+            serde_json::json!(["C:\\Existing", root.to_string_lossy().as_ref()])
+        );
+        assert!(parsed.get("permissions").is_none());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_mcp_server_discovery_excludes_sidebar_and_always_denies_headless() {
+        let root = std::env::temp_dir().join(format!("zterm-agy-mcp-{}", uuid::Uuid::new_v4()));
+        let config_dir = root.join("config");
+        let plugin_dir = config_dir.join("plugins").join("dbx");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(
+            config_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"global_tool":{},"zterm_sidebar":{}}}"#,
+        )
+        .unwrap();
+        std::fs::write(plugin_dir.join("plugin.json"), r#"{"name":"dbx"}"#).unwrap();
+        std::fs::write(
+            plugin_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"dbx":{}}}"#,
+        )
+        .unwrap();
+
+        let servers = discover_antigravity_other_mcp_servers(&root);
+        assert_eq!(servers, vec!["dbx_dbx", "global_tool", "zterm_headless"]);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

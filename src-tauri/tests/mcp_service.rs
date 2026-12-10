@@ -34,7 +34,8 @@ use zterm_lib::{
         ai_tool_service::{AiToolCommandWriter, AiToolService},
         credential_service::{CredentialService, MemorySecretStore},
         mcp_service::{
-            handle_http_request, mcp_tool_catalog, McpHttpRequest, McpService, DEFAULT_MCP_PORT,
+            handle_http_request, mcp_tool_catalog, AgentMcpToolNaming, McpHttpRequest, McpService,
+            DEFAULT_MCP_PORT,
         },
     },
     storage::{
@@ -2001,6 +2002,195 @@ async fn mcp_file_transfers_expose_complete_schemas_for_efficient_approval() {
             assert_eq!(tool.risk_level.as_str(), "medium");
         }
     }
+}
+
+#[tokio::test]
+async fn underscore_agent_binding_exposes_and_dispatches_antigravity_safe_tool_names() {
+    let store = common::open_memory_store();
+    let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
+    tools.set_active_terminal(Some("runtime-1".into())).unwrap();
+    let mcp = common::new_memory_mcp_service();
+    let status = mcp
+        .start(Arc::clone(&store), tools.clone(), Some(0))
+        .await
+        .expect("mcp service should start");
+    assert!(status.enabled);
+
+    let mut binding = common::agent_binding(
+        "agent-agy",
+        "runtime-1",
+        Some("session-1"),
+        RuntimeSessionKind::Ssh,
+        "Production",
+    );
+    binding.tool_naming = AgentMcpToolNaming::Underscore;
+    let access = mcp
+        .register_agent_binding(binding)
+        .expect("underscore agent binding should register");
+
+    let client = reqwest::Client::new();
+    let init = post_rpc(
+        &client,
+        &access.endpoint,
+        &access.token,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+    )
+    .await;
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .expect("instructions")
+        .contains("terminal_list"));
+
+    let listed_tools = post_rpc(
+        &client,
+        &access.endpoint,
+        &access.token,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    let names = listed_tools["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            "sessions_list",
+            "terminal_list",
+            "terminal_open",
+            "terminal_read",
+            "terminal_write",
+            "terminal_close",
+        ]
+    );
+    assert!(names.iter().all(|name| name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))));
+
+    let terminals = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        3,
+        "terminal_list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        terminals["result"]["structuredContent"]["result"]["active_runtime_session_id"],
+        "runtime-1"
+    );
+
+    let read = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        4,
+        "terminal_read",
+        json!({"runtime_session_id": "runtime-1"}),
+    )
+    .await;
+    assert_eq!(
+        read["result"]["structuredContent"]["result"]["output"],
+        "recent terminal output"
+    );
+
+    let blocked = call_sidebar_tool(
+        &client,
+        &access.endpoint,
+        &access.token,
+        5,
+        "ssh_execute",
+        json!({"saved_session_id": "session-1", "script": "id"}),
+    )
+    .await;
+    assert_eq!(blocked["error"]["code"], -32601);
+
+    mcp.stop_and_wait().await.expect("mcp service should stop");
+}
+
+#[tokio::test]
+#[ignore = "requires a locally logged-in Antigravity CLI (agy) and performs one model request"]
+async fn antigravity_cli_discovers_sidebar_tools_with_native_configuration() {
+    let store = common::open_memory_store();
+    let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
+    tools.set_active_terminal(Some("runtime-1".into())).unwrap();
+    let service = common::new_memory_mcp_service();
+    service
+        .start(store, tools, Some(0))
+        .await
+        .expect("mcp service should start");
+    let mut binding = common::agent_binding(
+        "agent-agy-smoke",
+        "runtime-1",
+        Some("session-1"),
+        RuntimeSessionKind::Ssh,
+        "Antigravity smoke terminal",
+    );
+    binding.tool_naming = AgentMcpToolNaming::Underscore;
+    let access = service
+        .register_agent_binding(binding)
+        .expect("agent binding should register");
+
+    let smoke_root = std::env::temp_dir().join(format!("zterm-agy-smoke-{}", Uuid::new_v4()));
+    fs::create_dir_all(smoke_root.join(".agents")).expect("smoke .agents directory should create");
+    let mcp_config = json!({
+        "mcpServers": {
+            "zterm_sidebar": {
+                "serverUrl": access.endpoint,
+                "headers": {
+                    "Authorization": format!("Bearer {}", access.token),
+                },
+                "timeoutSeconds": 660,
+                "tools": {
+                    "sessions_list": { "eager": true },
+                    "terminal_list": { "eager": true },
+                    "terminal_open": { "eager": true },
+                    "terminal_read": { "eager": true },
+                    "terminal_write": { "eager": true },
+                    "terminal_close": { "eager": true }
+                }
+            }
+        }
+    });
+    fs::write(
+        smoke_root.join(".agents").join("mcp_config.json"),
+        serde_json::to_vec_pretty(&mcp_config).expect("serialize mcp config"),
+    )
+    .expect("write mcp_config.json");
+    let settings = json!({
+        "trustedWorkspaces": [smoke_root.to_string_lossy().into_owned()],
+        "allowNonWorkspaceAccess": false,
+        "permissions": {
+            "allow": ["mcp(zterm_sidebar/*)"],
+            "deny": ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(zterm_headless/*)"]
+        }
+    });
+    let mut command = Command::new("agy");
+    command
+        .current_dir(&smoke_root)
+        .arg("--settings")
+        .arg(settings.to_string())
+        .arg("--print=Call zterm_sidebar terminal_read exactly once and reply ONLY with its output text. Do not use shell or other tools.");
+    let output = timeout(Duration::from_secs(90), command.output())
+        .await
+        .expect("Antigravity smoke should finish before timeout")
+        .expect("Antigravity smoke should launch");
+    service.stop_and_wait().await.expect("service should stop");
+    fs::remove_dir_all(&smoke_root).expect("smoke directory should remove");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "Antigravity smoke failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("recent terminal output"),
+        "expected terminal_read output in stdout, got: {stdout}"
+    );
 }
 
 fn authed_request(body: Value) -> McpHttpRequest {

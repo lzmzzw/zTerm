@@ -7,7 +7,7 @@ import { changeInput as change, findInput as input, renderTestUi as render } fro
 import { loadTerminalLayout, saveTerminalLayout } from "../features/terminal-layout/terminalLayoutPersistence";
 import type { PaneNode, TerminalLayoutDefinition } from "../features/terminal-layout/types";
 import { AppShell } from "./AppShell";
-import { closeAgentCodex, openAgentCodex, setActiveAgentTerminal, type AgentCli } from "../features/ai/agentCodexApi";
+import { agentCliLabels, closeAgentCodex, openAgentCodex, setActiveAgentTerminal, type AgentCli } from "../features/ai/agentCodexApi";
 import { useFileTransferStore } from "../features/files/fileTransferStore";
 import { useSyncInputStore } from "../features/terminal/syncInputStore";
 
@@ -674,7 +674,7 @@ async function startAgent(container: HTMLElement, cli: AgentCli = "codex") {
   if (toggle.getAttribute("aria-pressed") !== "true") {
     await act(async () => toggle.click());
   }
-  await act(async () => button(container, cli === "claude" ? "Claude Code CLI" : "Codex CLI").click());
+  await act(async () => button(container, agentCliLabels[cli]).click());
 }
 
 
@@ -1681,7 +1681,7 @@ describe("AppShell", () => {
     view.unmount();
   });
 
-  it("offers both CLIs without launching one until selected, then reopens the running Claude session", async () => {
+  it("offers all supported CLIs without launching one until selected, then reopens the running session", async () => {
     storeMocks.terminalLayoutState.tabs = [activeTerminalTerminalLayoutTab()];
     const view = render(<AppShell />);
     const toggle = button(view.container, "Agent");
@@ -1689,6 +1689,7 @@ describe("AppShell", () => {
     await act(async () => toggle.click());
     expect(button(view.container, "Codex CLI")).toBeTruthy();
     expect(button(view.container, "Claude Code CLI")).toBeTruthy();
+    expect(button(view.container, "Antigravity CLI")).toBeTruthy();
     expect(openAgentCodex).not.toHaveBeenCalled();
 
     await startAgent(view.container, "claude");
@@ -1703,6 +1704,21 @@ describe("AppShell", () => {
     await act(async () => onRestart());
     expect(openAgentCodex).toHaveBeenCalledTimes(2);
     expect(openAgentCodex).toHaveBeenLastCalledWith(expect.objectContaining({ cli: "claude" }));
+    view.unmount();
+  });
+
+  it("starts and restarts Antigravity CLI from the Agent sidebar picker", async () => {
+    storeMocks.terminalLayoutState.tabs = [activeTerminalTerminalLayoutTab()];
+    const view = render(<AppShell />);
+
+    await startAgent(view.container, "antigravity");
+    expect(openAgentCodex).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ cli: "antigravity", targetRuntimeSessionId: "runtime-1" }));
+    expect(storeMocks.aiPanelProps?.session).toEqual(expect.objectContaining({ cli: "antigravity" }));
+
+    const onRestart = storeMocks.aiPanelProps?.onRestart as () => Promise<void>;
+    await act(async () => onRestart());
+    expect(openAgentCodex).toHaveBeenCalledTimes(2);
+    expect(openAgentCodex).toHaveBeenLastCalledWith(expect.objectContaining({ cli: "antigravity" }));
     view.unmount();
   });
 
@@ -2190,7 +2206,7 @@ describe("AppShell", () => {
     view.unmount();
   });
 
-  it.each(["codex", "claude"] as const)("closes only the active %s CLI and collapses the Agent panel", async (cli) => {
+  it.each(["codex", "claude", "antigravity"] as const)("closes only the active %s CLI and collapses the Agent panel", async (cli) => {
     storeMocks.terminalLayoutState.tabs = [activeTerminalTerminalLayoutTab()];
     const view = render(<AppShell />);
 

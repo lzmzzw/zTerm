@@ -198,8 +198,9 @@ SSH 和 SSH 容器侧栏按 zTerm 的运维规则工作，不要求加载工作�
 
 - **Claude Code** 使用 zTerm 数据目录下固定的 `claude-sidebar/` 作为本机工作目录。首次启动可能需要确认该目录；之后复用同一路径和 Claude 自己的信任记录，不预置信任、不跳过权限检查。连接和 token 不写入共享目录。启动时排除用户和项目的指令文件，禁用 Skill、内置工具和自动记忆；保留登录和模型设置，只加载本次会话的 zTerm MCP。
 - **Codex** 继续使用会话专属目录。zTerm 将侧栏规则放入 developer instructions 和会话 `AGENTS.md`；Codex 仍可加载用户级 `AGENTS.md`，其中与侧栏冲突的工作台流程不适用。启动配置禁用外部 Skill 发现和搜索、本地 shell、其他 MCP、apps 和 plugins，并保留只读沙箱。
+- **Antigravity CLI (`agy`)** 在 SSH / SSH 容器侧栏使用会话专属目录，并通过会话级 `--settings` 将工作目录加入 `trustedWorkspaces`（仅本次会话生效，不改写 `~/.gemini/antigravity-cli/settings.json`，避免每次弹窗询问信任），同时设置 `allowNonWorkspaceAccess: false`、允许 `mcp(zterm_sidebar/*)` 并拒绝本地命令、写文件、联网及其他已发现的全局/插件 MCP。因 Antigravity 校验 MCP 工具名为 `^[a-zA-Z0-9_-]{1,64}$` 且不展开 HTTP header 环境变量，zTerm 为该绑定以 `Underscore` 风格暴露可见终端工具（`sessions_list`、`terminal_list`、`terminal_open`、`terminal_read`、`terminal_write`、`terminal_close`），在会话目录写入 `AGENTS.md` 与私有 `.agents/mcp_config.json`（含 `eager: true` 和 `timeoutSeconds`），关闭或下次启动时连同目录清理。本地标签沿用用户主目录及原生配置，仅通过会话级 `--settings` 合并信任当前工作目录。
 
-每个会话独立绑定 MCP，bearer 通过子进程环境变量传递，不进入参数或配置文件。右键「重启 CLI」按当前会话的 CLI 类型重启；「关闭 CLI」关闭该会话并撤销其绑定，不删除 Claude 的固定目录。
+Codex 与 Claude 的会话 bearer 通过子进程环境变量传递，不进入参数或配置文件；Antigravity 的会话 bearer 写入即将随会话清理的私有会话目录 `.agents/mcp_config.json`（Unix 设为 `0600`），不注入子进程环境变量。右键「重启 CLI」按当前会话的 CLI 类型重启；「关闭 CLI」关闭该会话并撤销其绑定，不删除 Claude 的固定目录。
 
 | Command | 入参 | 返回 | 说明 |
 | --- | --- | --- | --- |

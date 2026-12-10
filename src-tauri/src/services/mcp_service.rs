@@ -88,6 +88,13 @@ enum McpLifecycle {
     Stopping { generation: u64 },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentMcpToolNaming {
+    #[default]
+    Dotted,
+    Underscore,
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentMcpBinding {
     pub agent_session_id: String,
@@ -95,6 +102,7 @@ pub struct AgentMcpBinding {
     pub saved_session_id: Option<String>,
     pub target_runtime_kind: RuntimeSessionKind,
     pub target_label: String,
+    pub tool_naming: AgentMcpToolNaming,
 }
 
 #[derive(Clone, Debug)]
@@ -1316,7 +1324,41 @@ async fn handle_agent_http_request(
     Ok(json_response(200, response))
 }
 
+fn agent_tool_exposed_name(naming: AgentMcpToolNaming, canonical: &'static str) -> &'static str {
+    match (naming, canonical) {
+        (AgentMcpToolNaming::Dotted, name) => name,
+        (AgentMcpToolNaming::Underscore, "sessions.list") => "sessions_list",
+        (AgentMcpToolNaming::Underscore, "terminal.list") => "terminal_list",
+        (AgentMcpToolNaming::Underscore, "terminal.open") => "terminal_open",
+        (AgentMcpToolNaming::Underscore, "terminal.read") => "terminal_read",
+        (AgentMcpToolNaming::Underscore, "terminal.write") => "terminal_write",
+        (AgentMcpToolNaming::Underscore, "terminal.close") => "terminal_close",
+        (AgentMcpToolNaming::Underscore, name) => name,
+    }
+}
+
+fn canonical_agent_tool_name(naming: AgentMcpToolNaming, name: &str) -> Option<&'static str> {
+    match name {
+        "sessions.list" => Some("sessions.list"),
+        "terminal.list" => Some("terminal.list"),
+        "terminal.open" => Some("terminal.open"),
+        "terminal.read" => Some("terminal.read"),
+        "terminal.write" => Some("terminal.write"),
+        "terminal.close" => Some("terminal.close"),
+        "sessions_list" if naming == AgentMcpToolNaming::Underscore => Some("sessions.list"),
+        "terminal_list" if naming == AgentMcpToolNaming::Underscore => Some("terminal.list"),
+        "terminal_open" if naming == AgentMcpToolNaming::Underscore => Some("terminal.open"),
+        "terminal_read" if naming == AgentMcpToolNaming::Underscore => Some("terminal.read"),
+        "terminal_write" if naming == AgentMcpToolNaming::Underscore => Some("terminal.write"),
+        "terminal_close" if naming == AgentMcpToolNaming::Underscore => Some("terminal.close"),
+        _ => None,
+    }
+}
+
 fn build_agent_tools_list(binding: &AgentMcpBinding) -> Value {
+    let naming = binding.tool_naming;
+    let terminal_list_name = agent_tool_exposed_name(naming, "terminal.list");
+    let from_terminal_list = format!("可选；来自 {terminal_list_name}。");
     let read_description = format!(
         "读取 zTerm 可见 SSH 终端的滚动屏；不提供 runtime_session_id 时保持初始绑定终端，若其已关闭则仅回退到同一 SSH 连接的可见终端：{}",
         binding.target_label
@@ -1328,19 +1370,19 @@ fn build_agent_tools_list(binding: &AgentMcpBinding) -> Value {
     json!({
         "tools": [
             mcp_tool_list_entry(
-                "sessions.list",
+                agent_tool_exposed_name(naming, "sessions.list"),
                 "列出 SSH 连接",
                 "列出 zTerm 已保存且不含认证 secret 的 SSH 连接，供打开新的可见终端。",
                 sessions_list_schema("按连接名称、主机或用户名筛选。"),
             ),
             mcp_tool_list_entry(
-                "terminal.list",
+                terminal_list_name,
                 "列出可见 SSH 终端",
                 "识别当前连接、当前标签、激活标签的首选工具。返回可见 SSH 终端及 active_runtime_session_id（实时活动 SSH runtime；无有效活动 SSH 时为 null）。据此显式传 runtime_session_id 读写，不把绑定终端或本机 cwd 当作活动标签。",
                 object_schema(json!({}), &[]),
             ),
             mcp_tool_list_entry(
-                "terminal.open",
+                agent_tool_exposed_name(naming, "terminal.open"),
                 "打开可见 SSH 终端",
                 "在当前分栏的新标签或新分屏中打开已保存 SSH 连接；命令和输出始终显示在其滚动屏。",
                 object_schema(json!({
@@ -1354,17 +1396,17 @@ fn build_agent_tools_list(binding: &AgentMcpBinding) -> Value {
                 }), &["saved_session_id"]),
             ),
             mcp_tool_list_entry(
-                "terminal.read",
+                agent_tool_exposed_name(naming, "terminal.read"),
                 "读取可见终端",
                 &read_description,
                 object_schema(json!({
-                    "runtime_session_id": { "type": "string", "description": "可选；来自 terminal.list。" },
+                    "runtime_session_id": { "type": "string", "description": from_terminal_list },
                     "cursor": { "type": "integer", "minimum": 0, "description": "上次响应的 UTF-8 字节游标，原样传回；不是字符数，不要自行累加。省略时读取最近输出。返回游标总是指向快照末尾，truncated=true 时省略的历史不会在下次自动补回。" },
                     "max_chars": { "type": "integer", "minimum": 1, "default": TERMINAL_READ_DEFAULT_CHARS, "description": max_chars_description }
                 }), &[]),
             ),
             mcp_tool_list_entry(
-                "terminal.write",
+                agent_tool_exposed_name(naming, "terminal.write"),
                 "操作可见终端",
                 "将数据写入指定可见 SSH 终端并回读新增输出；未指定 runtime_session_id 时使用绑定目标或同一 SSH 连接的回退目标；指令和输出保留在该终端滚动屏。",
                 object_schema(json!({
@@ -1373,11 +1415,11 @@ fn build_agent_tools_list(binding: &AgentMcpBinding) -> Value {
                 }), &["data"]),
             ),
             mcp_tool_list_entry(
-                "terminal.close",
+                agent_tool_exposed_name(naming, "terminal.close"),
                 "关闭可见终端",
                 "关闭指定可见 SSH 终端；不提供 runtime_session_id 时关闭绑定目标或同一 SSH 连接的回退目标。",
                 object_schema(json!({
-                    "runtime_session_id": { "type": "string", "description": "可选；来自 terminal.list。" }
+                    "runtime_session_id": { "type": "string", "description": from_terminal_list }
                 }), &[]),
             ),
         ]
@@ -1489,15 +1531,28 @@ async fn handle_agent_json_rpc(
 ) -> AppResult<Value> {
     let (id, method) = parse_rpc_envelope(&body);
     let result = match method {
-        "initialize" => initialize_result(
-            "zTerm Visible Terminal",
-            "这是 zTerm Agent 侧栏的 Visible Terminal Profile。当前连接、当前标签、激活标签指 zTerm 活动 SSH 终端，不是本机。每次先调用 terminal.list 读取 active_runtime_session_id，再显式指定 runtime_session_id 读写；为 null 时请用户激活 SSH 标签，不探索本机或猜目标。所有服务器命令必须写入可见 SSH 终端并保留在滚动屏；可以列出连接、在标签或新分屏打开其他 SSH 连接，再按 runtime_session_id 操作其滚动屏。不得使用 headless ssh.execute。审批按目标 SSH 连接的实时模式执行：每次批准逐项确认，高效审批仅确认高风险或不可逆操作，完全自动由外部 AI 决定操作和审批需要，zTerm 不追加风险审批；缺少本地认证输入时仍需在 zTerm 输入。需要确认或输入时原 tools/call 会等待 zTerm 的结果，不要重新提交原操作。",
-        ),
+        "initialize" => {
+            let terminal_list_name = agent_tool_exposed_name(binding.tool_naming, "terminal.list");
+            let instructions = format!(
+                "这是 zTerm Agent 侧栏的 Visible Terminal Profile。当前连接、当前标签、激活标签指 zTerm 活动 SSH 终端，不是本机。每次先调用 {terminal_list_name} 读取 active_runtime_session_id，再显式指定 runtime_session_id 读写；为 null 时请用户激活 SSH 标签，不探索本机或猜目标。所有服务器命令必须写入可见 SSH 终端并保留在滚动屏；可以列出连接、在标签或新分屏打开其他 SSH 连接，再按 runtime_session_id 操作其滚动屏。不得使用 headless ssh.execute 或 ssh_execute。审批按目标 SSH 连接的实时模式执行：每次批准逐项确认，高效审批仅确认高风险或不可逆操作，完全自动由外部 AI 决定操作和审批需要，zTerm 不追加风险审批；缺少本地认证输入时仍需在 zTerm 输入。需要确认或输入时原 tools/call 会等待 zTerm 的结果，不要重新提交原操作。"
+            );
+            initialize_result("zTerm Visible Terminal", &instructions)
+        }
         "ping" => json!({}),
         "tools/list" => build_agent_tools_list(binding),
         "tools/call" => {
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-            let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+            let requested_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(name) = canonical_agent_tool_name(binding.tool_naming, requested_name) else {
+                return Ok(mcp_json_rpc_error(
+                    id,
+                    -32601,
+                    "sidebar agents may only operate visible zTerm SSH terminals",
+                ));
+            };
             let Some(allowed) = agent_tool_allowed_keys(name) else {
                 return Ok(mcp_json_rpc_error(
                     id,
@@ -1519,7 +1574,9 @@ async fn handle_agent_json_rpc(
             ) {
                 return Ok(mcp_json_rpc_error(id, code, message));
             }
-            return Ok(finish_mcp_tool_call(id, store, tools, name, arguments, wait_for_approval).await);
+            return Ok(
+                finish_mcp_tool_call(id, store, tools, name, arguments, wait_for_approval).await,
+            );
         }
         _ => return Ok(mcp_json_rpc_error(id, -32601, "method not found")),
     };

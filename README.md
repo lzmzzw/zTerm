@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Download](https://github.com/lzmzzw/zTerm/releases/latest) · [Development docs](docs/README.md)
 
-zTerm is a desktop workbench for SSH and local terminals. Keep saved connections within reach, work in tabs and splits, and browse remote files or check server resources without leaving the app. For AI-assisted work, open a locally installed Codex CLI or Claude Code CLI in the Agent sidebar.
+zTerm is a desktop workbench for SSH and local terminals. Keep saved connections within reach, work in tabs and splits, and browse remote files or check server resources without leaving the app. For AI-assisted work, open a locally installed Codex CLI, Claude Code CLI, or Antigravity CLI in the Agent sidebar.
 
 ![zTerm workbench with the session tree, terminal area, and tools](assets/screenshots/workbench.png)
 
@@ -22,7 +22,7 @@ The session tree sits on the left, with the terminal workspace in the center and
 
 ![Tabbed terminals arranged in splits](assets/screenshots/split-terminals.png)
 
-## Agent sidebar: Codex CLI and Claude Code CLI
+## Agent sidebar: Codex CLI, Claude Code CLI, and Antigravity CLI
 
 With a local, SSH, or SSH container terminal active, open **Agent** from the title bar and choose a CLI you have already installed and signed in to. If an Agent is already running for that connection, zTerm shows it again without launching a duplicate. Hiding the sidebar keeps it running. Use the CLI's context menu to restart the same CLI or close it before switching. Each CLI uses its own login and model settings; zTerm does not manage model accounts or call models itself.
 
@@ -30,7 +30,7 @@ With a local, SSH, or SSH container terminal active, open **Agent** from the tit
 - **Local terminal tabs:** the CLI starts with its normal local configuration, without a zTerm-scoped MCP binding.
 - **External MCP clients:** enable the local MCP service in **Settings → MCP** and use the **Headless Profile**. SSH execution and transfers run separately and return structured results without opening a terminal or reading or writing its scrollback. The endpoint is loopback-only and requires a bearer token. The service is not started at app launch by default.
 
-On a scoped SSH launch, Claude Code uses a dedicated, stable local workspace. If Claude Code asks you to trust it the first time, review the prompt in the CLI; zTerm neither grants trust nor skips Claude Code's permission checks. The scoped launch excludes user and project instructions, disables built-in tools, skills, and automatic memory, and loads only the session's zTerm MCP. Codex uses a per-session workspace and a read-only local sandbox, with the local shell tool and other MCP servers disabled. These restrictions do not apply to CLI launches from local terminal tabs.
+On a scoped SSH launch, Claude Code uses a dedicated, stable local workspace. If Claude Code asks you to trust it the first time, review the prompt in the CLI; zTerm neither grants trust nor skips Claude Code's permission checks. The scoped launch excludes user and project instructions, disables built-in tools, skills, and automatic memory, and loads only the session's zTerm MCP. Codex uses a per-session workspace and a read-only local sandbox, with the local shell tool and other MCP servers disabled. Antigravity CLI (`agy`) also uses a per-session workspace, passes session-only `--settings` to trust the working directory without modifying global `settings.json`, denies local shell, file writes, web access, and other MCP servers, and connects automatically to the session's `zterm_sidebar` Visible Terminal MCP (using underscore tool names). These restrictions do not apply to CLI launches from local terminal tabs.
 
 ### Connection approvals
 

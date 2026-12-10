@@ -16,6 +16,7 @@ pub enum AgentCli {
     #[default]
     Codex,
     Claude,
+    Antigravity,
 }
 
 impl AgentCli {
@@ -23,6 +24,7 @@ impl AgentCli {
         match self {
             Self::Codex => "Codex CLI",
             Self::Claude => "Claude Code CLI",
+            Self::Antigravity => "Antigravity CLI",
         }
     }
 }

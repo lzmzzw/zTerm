@@ -239,7 +239,7 @@ export function RightToolsPanel({
                 <div className="zt-agent-codex-state zt-agent-cli-picker">
                   <span>{t(language, "agentChooseCli")}</span>
                   <div>
-                    {(["codex", "claude"] as const).map((cli) => (
+                    {(["codex", "claude", "antigravity"] as const).map((cli) => (
                       <button key={cli} type="button" className="zt-button zt-button-default" aria-label={agentCliLabels[cli]} onClick={() => void agent.onStart(cli)}>
                         {agentCliLabels[cli]}
                       </button>

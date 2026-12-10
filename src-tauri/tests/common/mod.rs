@@ -22,7 +22,7 @@ use zterm_lib::{
     },
     services::{
         credential_service::MemorySecretStore,
-        mcp_service::{AgentMcpBinding, McpService},
+        mcp_service::{AgentMcpBinding, AgentMcpToolNaming, McpService},
     },
     storage::sqlite::SqliteStore,
 };
@@ -315,6 +315,7 @@ pub fn agent_binding(
         saved_session_id: saved_session_id.map(str::to_string),
         target_runtime_kind,
         target_label: target_label.to_string(),
+        tool_naming: AgentMcpToolNaming::Dotted,
     }
 }
 

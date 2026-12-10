@@ -2,7 +2,7 @@
 
 [English](README.md) · [下载安装](https://github.com/lzmzzw/zTerm/releases/latest) · [开发文档](docs/README.md)
 
-zTerm 是一个桌面终端工作台。常用 SSH 和本地会话可以保存在同一处，用标签和分屏并排操作，也能直接浏览远程文件、查看服务器资源。需要 AI 辅助时，可在 Agent 侧栏启动本机的 Codex CLI 或 Claude Code CLI。
+zTerm 是一个桌面终端工作台。常用 SSH 和本地会话可以保存在同一处，用标签和分屏并排操作，也能直接浏览远程文件、查看服务器资源。需要 AI 辅助时，可在 Agent 侧栏启动本机的 Codex CLI、Claude Code CLI 或 Antigravity CLI。
 
 ![zTerm 工作台：会话树、终端区与工具面板](assets/screenshots/workbench.png)
 
@@ -22,7 +22,7 @@ zTerm 是一个桌面终端工作台。常用 SSH 和本地会话可以保存在
 
 ![标签与分屏终端](assets/screenshots/split-terminals.png)
 
-## Agent 侧栏：Codex CLI 与 Claude Code CLI
+## Agent 侧栏：Codex CLI、Claude Code CLI 与 Antigravity CLI
 
 先激活本地、SSH 或 SSH 容器终端，再从标题栏打开 **Agent**，选择已安装并登录的 CLI。当前连接已有 Agent 时会回到原来的 CLI，不会重复启动；收起侧栏也不会停止它。可以通过右键菜单重启同一种 CLI，或先关闭再切换。CLI 沿用自己的登录状态和模型设置，zTerm 不管理模型账号，也不直接调用模型。
 
@@ -30,7 +30,7 @@ zTerm 是一个桌面终端工作台。常用 SSH 和本地会话可以保存在
 - **本地终端标签：**CLI 沿用自己的本地配置，zTerm 不注入专用 MCP。
 - **外部 MCP 客户端：**在**设置 → MCP**启用本机服务后，可使用 **Headless Profile（无界面）**。SSH 执行与文件传输独立运行，返回结构化结果，不打开终端，也不读写终端滚动记录。服务只监听回环地址，使用 Bearer token 鉴权，默认不随应用启动。
 
-从 SSH 侧栏启动时，Claude Code 使用专用且固定的本地工作目录。首次若出现目录信任提示，请在 CLI 中核对后自行决定；zTerm 不预置信任，也不跳过 Claude Code 的权限检查。这种启动方式不加载用户和项目指令，停用内置工具、Skill 和自动记忆，只加载本次会话的 zTerm MCP。Codex 则使用每次会话独立的工作目录和只读本地沙箱，禁用本地 Shell 工具及其他 MCP。以上限制不适用于从本地终端标签启动的 CLI。
+从 SSH 侧栏启动时，Claude Code 使用专用且固定的本地工作目录。首次若出现目录信任提示，请在 CLI 中核对后自行决定；zTerm 不预置信任，也不跳过 Claude Code 的权限检查。这种启动方式不加载用户和项目指令，停用内置工具、Skill 和自动记忆，只加载本次会话的 zTerm MCP。Codex 则使用每次会话独立的工作目录和只读本地沙箱，禁用本地 Shell 工具及其他 MCP。Antigravity CLI（`agy`）同样使用会话独立工作目录，通过会话级 `--settings` 自动信任当前工作目录（不修改用户全局 `settings.json`），禁用本地命令、文件写入、联网及其他 MCP，并自动接入本次会话的 `zterm_sidebar` 可见终端 MCP（使用下划线工具名）。以上限制不适用于从本地终端标签启动的 CLI。
 
 ### 连接审批
 

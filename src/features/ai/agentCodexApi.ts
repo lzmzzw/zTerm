@@ -4,7 +4,11 @@ import { invokeTauri, invokeTypedTauri } from "../../lib/tauriClient";
 import type { McpApprovalMode, McpToolPendingInvocation } from "./mcpStore";
 import type { RuntimeSessionInfo } from "../terminal/terminalStore";
 
-export const agentCliLabels = { codex: "Codex CLI", claude: "Claude Code CLI" } as const;
+export const agentCliLabels = {
+  codex: "Codex CLI",
+  claude: "Claude Code CLI",
+  antigravity: "Antigravity CLI",
+} as const;
 export type AgentCli = keyof typeof agentCliLabels;
 
 export interface AgentCodexSession {
