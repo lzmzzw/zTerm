@@ -102,28 +102,36 @@ export function normalizeTerminalLayoutTabsPaneIds<T extends { active_pane_id: s
 
 function normalizeTerminalLayoutTabPaneIds<T extends { active_pane_id: string; root: PaneNode }>(tab: T): T {
   const reservedPaneIds = new Set<string>();
-  collectPaneIds(tab.root, reservedPaneIds);
+  const reservedTabIds = new Set<string>();
+  collectPaneAndTabIds(tab.root, reservedPaneIds, reservedTabIds);
   const seenPaneIds = new Set<string>();
-  const normalizedRoot = normalizePaneIds(tab.root, seenPaneIds, reservedPaneIds);
+  const seenTabIds = new Set<string>();
+  const normalizedRoot = normalizePaneIds(tab.root, seenPaneIds, reservedPaneIds, seenTabIds, reservedTabIds);
   const activePaneId = findLeafPane(normalizedRoot, tab.active_pane_id)
     ? tab.active_pane_id
     : firstLeafPaneId(normalizedRoot) ?? tab.active_pane_id;
   return { ...tab, active_pane_id: activePaneId, root: normalizedRoot };
 }
 
-function normalizePaneIds(root: PaneNode, seenPaneIds: Set<string>, reservedPaneIds: Set<string>): PaneNode {
+function normalizePaneIds(
+  root: PaneNode,
+  seenPaneIds: Set<string>,
+  reservedPaneIds: Set<string>,
+  seenTabIds: Set<string>,
+  reservedTabIds: Set<string>,
+): PaneNode {
   if (root.kind === "split") {
     return {
       ...root,
-      first: normalizePaneIds(root.first, seenPaneIds, reservedPaneIds),
-      second: normalizePaneIds(root.second, seenPaneIds, reservedPaneIds),
+      first: normalizePaneIds(root.first, seenPaneIds, reservedPaneIds, seenTabIds, reservedTabIds),
+      second: normalizePaneIds(root.second, seenPaneIds, reservedPaneIds, seenTabIds, reservedTabIds),
     };
   }
 
   const originalId = root.id;
   if (!seenPaneIds.has(originalId)) {
     seenPaneIds.add(originalId);
-    return normalizeLeafTerminalTabIds(root);
+    return normalizeLeafTerminalTabIds(root, seenTabIds, reservedTabIds);
   }
 
   const id = nextAvailablePaneId(reservedPaneIds);
@@ -138,14 +146,20 @@ function normalizePaneIds(root: PaneNode, seenPaneIds: Set<string>, reservedPane
     id,
     active_terminal_tab_id: activeTerminalTabId,
     terminal_tabs: terminalTabs,
-  });
+  }, seenTabIds, reservedTabIds);
 }
 
-function normalizeLeafTerminalTabIds(root: LeafPane): LeafPane {
+function normalizeLeafTerminalTabIds(
+  root: LeafPane,
+  seenIds: Set<string>,
+  reservedIds: Set<string>,
+): LeafPane {
   const terminalTabs = getLeafTerminalTabs(root);
-  const reservedIds = new Set(terminalTabs.map((terminalTab) => terminalTab.id));
-  const seenIds = new Set<string>();
+  for (const terminalTab of terminalTabs) {
+    reservedIds.add(terminalTab.id);
+  }
   let changed = false;
+  let activeTerminalTabId = root.active_terminal_tab_id;
   const normalizedTabs = terminalTabs.map((terminalTab) => {
     if (!seenIds.has(terminalTab.id)) {
       seenIds.add(terminalTab.id);
@@ -154,9 +168,12 @@ function normalizeLeafTerminalTabIds(root: LeafPane): LeafPane {
     changed = true;
     const id = nextAvailableTerminalTabId(root.id, reservedIds);
     seenIds.add(id);
+    if (activeTerminalTabId === terminalTab.id) {
+      activeTerminalTabId = id;
+    }
     return { ...terminalTab, id };
   });
-  return changed ? { ...root, terminal_tabs: normalizedTabs } : root;
+  return changed ? { ...root, active_terminal_tab_id: activeTerminalTabId, terminal_tabs: normalizedTabs } : root;
 }
 
 function nextAvailableTerminalTabId(paneId: string, reservedIds: Set<string>): string {
@@ -170,14 +187,17 @@ function nextAvailableTerminalTabId(paneId: string, reservedIds: Set<string>): s
   return id;
 }
 
-function collectPaneIds(root: PaneNode, paneIds: Set<string>) {
+function collectPaneAndTabIds(root: PaneNode, paneIds: Set<string>, tabIds: Set<string>) {
   if (root.kind === "leaf") {
     paneIds.add(root.id);
+    for (const tab of getLeafTerminalTabs(root)) {
+      tabIds.add(tab.id);
+    }
     return;
   }
 
-  collectPaneIds(root.first, paneIds);
-  collectPaneIds(root.second, paneIds);
+  collectPaneAndTabIds(root.first, paneIds, tabIds);
+  collectPaneAndTabIds(root.second, paneIds, tabIds);
 }
 
 function nextAvailablePaneId(reservedPaneIds: Set<string>): string {

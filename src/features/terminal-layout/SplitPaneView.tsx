@@ -25,8 +25,8 @@ import {
 import type { PaneNode, PaneSplitDirection } from "./types";
 import { terminalTabLabel } from "./terminalTabLabel";
 
-const ACTIVE_XTERM_MOUNT_DELAY_MS = 48;
-const INACTIVE_XTERM_MOUNT_DELAY_MS = 96;
+const ACTIVE_XTERM_MOUNT_DELAY_MS = 0;
+const INACTIVE_XTERM_MOUNT_DELAY_MS = 64;
 const PANE_TAB_DRAG_THRESHOLD = 6;
 const EMPTY_LIVE_OUTPUT_CHUNKS: never[] = [];
 type TerminalRuntimeKind = "local" | "ssh" | "ssh_container" | "rdp_placeholder";
@@ -354,11 +354,13 @@ function LeafPane({
     key: number;
     kind: TerminalReplayKind;
     runtimeSessionId: string | null;
+    throughSerial: number | null;
   }>({
     data: "",
     key: 0,
     kind: "raw",
     runtimeSessionId: null,
+    throughSerial: null,
   });
   const scheduledRuntimeSessionIdRef = useRef<string | null>(null);
   const allowXterm = visualMode === "normal" && terminalLayoutActive;
@@ -428,6 +430,7 @@ function LeafPane({
             key: current.runtimeSessionId === activeRuntimeSessionId ? current.key + 1 : 1,
             kind: replay.kind,
             runtimeSessionId: activeRuntimeSessionId,
+            throughSerial: replay.throughSerial ?? null,
           }));
           setXtermRuntimeSessionId(activeRuntimeSessionId);
         };
@@ -447,6 +450,7 @@ function LeafPane({
         key: current.runtimeSessionId === activeRuntimeSessionId ? current.key + 1 : 1,
         kind: replay.kind,
         runtimeSessionId: activeRuntimeSessionId,
+        throughSerial: replay.throughSerial ?? null,
       }));
     };
     applyTerminalReplay(useTerminalStore.getState().getReplayOutput(activeRuntimeSessionId), applyReplay);
@@ -854,6 +858,7 @@ function LeafPane({
           }
           replayKey={xtermReplay.key}
           replayKind={xtermReplay.kind}
+          replayThroughSerial={xtermReplay.throughSerial}
           savedSessionId={runtime.saved_session_id ?? null}
           streamId={runtime.runtime_session_id}
           syncInputActive={activeSyncChannelMember}

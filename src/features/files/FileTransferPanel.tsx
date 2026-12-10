@@ -15,7 +15,7 @@ import {
   RefreshCw,
   Server,
 } from "lucide-react";
-import { type CSSProperties, type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, memo, type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 
@@ -675,7 +675,7 @@ export function FileTransferPanel({ language: _language = "zhCN" }: FileTransfer
   );
 }
 
-function EndpointPane({
+const EndpointPane = memo(function EndpointPane({
   side,
   title,
   pane,
@@ -783,8 +783,23 @@ function EndpointPane({
           },
     ),
   ];
-  const visibleEntries = showHidden ? pane.entries : pane.entries.filter((entry) => !entry.name.startsWith("."));
+  const visibleEntries = useMemo(
+    () => (showHidden ? pane.entries : pane.entries.filter((entry) => !entry.name.startsWith("."))),
+    [pane.entries, showHidden],
+  );
   const sortedEntries = useMemo(() => sortFileEntries(visibleEntries, sort), [sort, visibleEntries]);
+  const selectedPathSet = useMemo(() => new Set(pane.selectedPaths), [pane.selectedPaths]);
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const virtualized = sortedEntries.length > FILE_LIST_VIRTUALIZE_THRESHOLD && viewportHeight > 0;
+  const visibleStart = virtualized ? Math.max(0, Math.floor(scrollTop / FILE_LIST_ROW_HEIGHT) - FILE_LIST_OVERSCAN) : 0;
+  const visibleEnd = virtualized
+    ? Math.min(sortedEntries.length, Math.ceil((scrollTop + viewportHeight) / FILE_LIST_ROW_HEIGHT) + FILE_LIST_OVERSCAN)
+    : sortedEntries.length;
+  const renderedEntries = virtualized ? sortedEntries.slice(visibleStart, visibleEnd) : sortedEntries;
+  const topSpacerHeight = virtualized ? visibleStart * FILE_LIST_ROW_HEIGHT : 0;
+  const bottomSpacerHeight = virtualized ? (sortedEntries.length - visibleEnd) * FILE_LIST_ROW_HEIGHT : 0;
   const endpointReady = pane.endpoint.kind === "local" || Boolean(pane.endpoint.saved_session_id);
   const localRoot = rootPathFor(pane.endpoint.path);
   const rootOptions = Array.from(new Set([...localRoots, ...(localRoot ? [localRoot] : [])])).map((root) => ({
@@ -917,23 +932,32 @@ function EndpointPane({
         <FileColumnHeader label="最近修改" sortKey="modified" sort={sort} numeric onSort={toggleSort} />
       </div>
       <div
+        ref={listScrollRef}
         className="zt-file-transfer-list"
         role="list"
         aria-label={`${title}文件列表`}
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          setScrollTop(el.scrollTop);
+          if (el.clientHeight !== viewportHeight) setViewportHeight(el.clientHeight);
+        }}
         onKeyDown={(event) => {
           if ((!event.ctrlKey && !event.metaKey) || event.altKey || event.key.toLowerCase() !== "a") return;
           event.preventDefault();
           onSelectAll(sortedEntries.map((entry) => entry.path));
         }}
       >
-        {sortedEntries.map((entry) => (
+        {topSpacerHeight > 0 ? <div aria-hidden="true" style={{ height: topSpacerHeight, flexShrink: 0 }} /> : null}
+        {renderedEntries.map((entry) => {
+          const isSelected = selectedPathSet.has(entry.path);
+          return (
           <button
             key={entry.path}
             type="button"
             role="listitem"
             data-transfer-draggable={transferKindFromFileKind(entry.kind) !== null ? "true" : "false"}
-            aria-selected={pane.selectedPaths.includes(entry.path)}
-            className={pane.selectedPaths.includes(entry.path) ? "active" : ""}
+            aria-selected={isSelected}
+            className={isSelected ? "active" : ""}
             onPointerDown={(event) => {
               if (event.button !== 0 || !transferKindFromFileKind(entry.kind)) return;
               event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -963,13 +987,15 @@ function EndpointPane({
             </span>
             <strong title={entry.path}>{entry.name}</strong>
             <small>{entry.kind === "directory" ? "-" : formatBytes(entry.size, { maxUnit: "MB" })}</small>
-            <small title={formatFileModifiedTime(entry.modified_at_ms)}>{entry.modified_at_ms ? new Date(entry.modified_at_ms).toLocaleDateString(undefined, { month: "2-digit", day: "2-digit" }) : "-"}</small>
+            <small title={formatFileModifiedTime(entry.modified_at_ms)}>{entry.modified_at_ms ? SHORT_DATE_FORMATTER.format(entry.modified_at_ms) : "-"}</small>
           </button>
-        ))}
+          );
+        })}
+        {bottomSpacerHeight > 0 ? <div aria-hidden="true" style={{ height: bottomSpacerHeight, flexShrink: 0 }} /> : null}
       </div>
     </section>
   );
-}
+});
 
 function FileColumnHeader({
   label,
@@ -1052,9 +1078,15 @@ function sortFileEntries(entries: FileEntry[], sort: FileSortState) {
     .map(({ entry }) => entry);
 }
 
+const FILE_LIST_VIRTUALIZE_THRESHOLD = 120;
+const FILE_LIST_ROW_HEIGHT = 28;
+const FILE_LIST_OVERSCAN = 16;
+const FILE_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const SHORT_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, { month: "2-digit", day: "2-digit" });
+
 function compareFileEntries(left: FileEntry, right: FileEntry, key: FileSortKey) {
   if (key === "name") {
-    return left.name.localeCompare(right.name, undefined, { numeric: true, sensitivity: "base" });
+    return FILE_NAME_COLLATOR.compare(left.name, right.name);
   }
   if (key === "size") return left.size - right.size;
   if (left.modified_at_ms === null && right.modified_at_ms === null) return 0;

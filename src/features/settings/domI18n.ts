@@ -497,6 +497,8 @@ export function useDomI18n(language: AppLanguage | null | undefined) {
     const observer = new MutationObserver((mutations) => {
       if (applying) return;
       for (const mutation of mutations) {
+        const targetEl = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+        if (targetEl?.closest(".xterm, .terminal, [data-no-i18n]")) continue;
         if (mutation.type === "childList") {
           mutation.addedNodes.forEach((node) => scheduleTranslate(node));
         } else if (mutation.type === "attributes" || mutation.type === "characterData") {
@@ -614,18 +616,39 @@ function translateTextNode(node: Text, language: AppLanguage) {
   if (node.textContent !== next) node.textContent = next;
 }
 
+const CJK_PATTERN = /[\u3400-\u9fff]/;
+const translationCache = new Map<string, string>();
+
 function translate(value: string) {
+  if (!value || !CJK_PATTERN.test(value)) return value;
+  const cached = translationCache.get(value);
+  if (cached !== undefined) return cached;
   const trimmed = value.trim();
   const leading = value.slice(0, value.indexOf(trimmed));
   const trailing = value.slice(value.indexOf(trimmed) + trimmed.length);
+  let result = value;
   const exactMatch = exact[trimmed];
-  if (exactMatch) return `${leading}${exactMatch}${trailing}`;
-  for (const [pattern, replace] of patterns) {
-    const match = trimmed.match(pattern);
-    if (match) return `${leading}${replace(match)}${trailing}`;
+  if (exactMatch) {
+    result = `${leading}${exactMatch}${trailing}`;
+  } else {
+    let matched = false;
+    for (const [pattern, replace] of patterns) {
+      const match = trimmed.match(pattern);
+      if (match) {
+        result = `${leading}${replace(match)}${trailing}`;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      for (const [from, to] of prefixes) {
+        if (trimmed.startsWith(from)) {
+          result = `${leading}${to}${trimmed.slice(from.length)}${trailing}`;
+          break;
+        }
+      }
+    }
   }
-  for (const [from, to] of prefixes) {
-    if (trimmed.startsWith(from)) return `${leading}${to}${trimmed.slice(from.length)}${trailing}`;
-  }
-  return value;
+  if (translationCache.size < 2048) translationCache.set(value, result);
+  return result;
 }

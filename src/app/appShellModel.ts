@@ -2,7 +2,6 @@
 import type { TransferConflict, TransferConflictPolicy } from "../features/files/fileTypes";
 import type { SavedSession, SavedSessionDraft, SshOptions, SshTunnel } from "../features/sessions/types";
 import type { SshContainerInfo } from "../features/terminal/sshContainerApi";
-import type { RightTool } from "./rightTools";
 
 export type LeftTool = "sessions";
 
@@ -98,15 +97,6 @@ export type PendingSshTunnelDelete = ActiveSshTunnelTarget & {
 export function readString(value: Record<string, unknown>, key: string) {
   const item = value[key];
   return typeof item === "string" && item.trim() ? item.trim() : null;
-}
-
-export function rightToolFromValue(value: string | null | undefined): RightTool | null {
-  if (!value) return null;
-  const normalized = value.trim();
-  if (["agent", "files", "history", "monitor", "tunnels", "containers"].includes(normalized)) {
-    return normalized as RightTool;
-  }
-  return null;
 }
 
 export function waitForUiTurn() {

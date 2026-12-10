@@ -45,6 +45,25 @@ interface TerminalActionDependencies {
   activeRuntimeSessionId: string | null;
 }
 
+const pendingBindGenerations = new Map<string, number>();
+
+function nextBindGeneration(workbenchId: string, tabId: string, paneId: string, paneTabId: string): number {
+  const key = `${workbenchId}::${tabId}::${paneId}::${paneTabId}`;
+  const next = (pendingBindGenerations.get(key) ?? 0) + 1;
+  pendingBindGenerations.set(key, next);
+  return next;
+}
+
+function isLatestBindGeneration(
+  workbenchId: string,
+  tabId: string,
+  paneId: string,
+  paneTabId: string,
+  generation: number,
+): boolean {
+  return pendingBindGenerations.get(`${workbenchId}::${tabId}::${paneId}::${paneTabId}`) === generation;
+}
+
 export function createTerminalActions({
   workbenchId,
   workbenchTabId,
@@ -67,10 +86,14 @@ export function createTerminalActions({
     const targetTerminalLayoutTabId = activeTab.id;
     const targetPaneId = activeTab.active_pane_id;
     const targetPaneTab = isReusableConnectionTab(activePaneTab) ? activePaneTab : addPaneTab(targetPaneId);
+    const generation = nextBindGeneration(targetWorkbenchId, targetTerminalLayoutTabId, targetPaneId, targetPaneTab.id);
     setTerminalError(null);
     try {
       const runtime = await openTerminal(session.id, targetPaneId);
-      if (!hasPaneTerminalTab(targetWorkbenchId, targetTerminalLayoutTabId, targetPaneId, targetPaneTab.id)) {
+      if (
+        !isLatestBindGeneration(targetWorkbenchId, targetTerminalLayoutTabId, targetPaneId, targetPaneTab.id, generation) ||
+        !hasPaneTerminalTab(targetWorkbenchId, targetTerminalLayoutTabId, targetPaneId, targetPaneTab.id)
+      ) {
         await closeTerminal(runtime.runtime_session_id);
         return;
       }
@@ -107,11 +130,13 @@ export function createTerminalActions({
       ? getLeafTerminalTabs(targetPane).find((tab) => tab.id === paneTabId)
       : null;
     if (!targetPaneTab) return;
+    const generation = nextBindGeneration(workbenchId, workbenchTabId, paneId, paneTabId);
     setTerminalError(null);
     try {
       if (runtimeSessionId) {
         await closeTerminal(runtimeSessionId, { releaseExternalSession: !isExternalSessionId(savedSessionId) });
       }
+      if (!isLatestBindGeneration(workbenchId, workbenchTabId, paneId, paneTabId, generation)) return;
       updatePaneTerminalTab(workbenchId, workbenchTabId, paneId, paneTabId, {
         runtime_session_id: null,
         restore_status: "pending",
@@ -127,7 +152,10 @@ export function createTerminalActions({
               targetPaneTab.container_target.name ?? null,
             )
           : await openTerminal(savedSessionId, paneId);
-      if (!hasPaneTerminalTab(workbenchId, workbenchTabId, paneId, paneTabId)) {
+      if (
+        !isLatestBindGeneration(workbenchId, workbenchTabId, paneId, paneTabId, generation) ||
+        !hasPaneTerminalTab(workbenchId, workbenchTabId, paneId, paneTabId)
+      ) {
         await closeTerminal(runtime.runtime_session_id, { releaseExternalSession: !isExternalSessionId(savedSessionId) });
         return;
       }

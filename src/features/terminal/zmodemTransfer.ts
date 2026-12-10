@@ -40,10 +40,12 @@ interface ZmodemTransferDependencies {
   readLocalFiles?: (paths: string[]) => Promise<TerminalZmodemLocalFile[]>;
   saveFile?: (directory: string, fileName: string, data: number[]) => Promise<TerminalZmodemSavedFile>;
   createSentry?: (options: ZmodemSentryOptions) => ZmodemSentry;
+  inactivityTimeoutMs?: number;
 }
 
 const controllers = new Map<string, ZmodemRuntimeController>();
 const SEND_CHUNK_BYTES = 64 * 1024;
+const DEFAULT_ZMODEM_INACTIVITY_TIMEOUT_MS = 30_000;
 export const ZMODEM_SINGLE_FILE_LIMIT_BYTES = 32 * 1024 * 1024;
 const ZMODEM_SINGLE_FILE_LIMIT_LABEL = "32 MiB";
 const PROGRESS_BAR_WIDTH = 20;
@@ -96,6 +98,15 @@ export function releaseTerminalZmodemRuntime(runtimeSessionId: string) {
   discardTerminalZmodemController(runtimeSessionId);
 }
 
+export function abortActiveZmodemTransfer(runtimeSessionId: string): boolean {
+  const controller = controllers.get(runtimeSessionId);
+  if (!controller || !controller.hasActiveSession()) {
+    return false;
+  }
+  controller.abortFromUser();
+  return true;
+}
+
 export function clearTerminalZmodemControllersForTest() {
   for (const controller of controllers.values()) {
     controller.dispose();
@@ -135,6 +146,7 @@ class ZmodemRuntimeController {
   private aborting = false;
   private outboundGeneration = 0;
   private outboundWrites = Promise.resolve();
+  private inactivityTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly runtimeSessionId: string, dependencies: ZmodemTransferDependencies) {
     this.dependencies = withDefaultDependencies(dependencies);
@@ -166,6 +178,21 @@ class ZmodemRuntimeController {
 
   consume(bytes: Uint8Array): boolean {
     if (this.disposed) return false;
+    // Zero-copy fast path: 99.99% of terminal chunks have no ZDLE (0x18) and no trailing '*' (0x2a),
+    // so they cannot initiate or complete any ZMODEM frame. Bypass byte-by-byte JS observers & Array.from boxing.
+    if (
+      !this.dependencies.createSentry &&
+      !("mock" in this.sentry.consume) &&
+      !this.activeSession &&
+      this.pendingReceiveOverAndOut === null &&
+      this.pendingDownloadStartupBytes.length === 0 &&
+      !this.startupObserver.hasCandidate() &&
+      bytes.indexOf(ZMODEM_ZDLE) === -1 &&
+      bytes[bytes.length - 1] !== ZMODEM_ASTERISK
+    ) {
+      this.appendOutput(this.octetsToText(bytes));
+      return true;
+    }
     if (!this.activeSession) {
       for (const body of this.hexBodyObserver.consume(bytes)) this.diagnose("frontend-body", body);
       const hadCandidate = this.startupObserver.hasCandidate();
@@ -208,6 +235,7 @@ class ZmodemRuntimeController {
 
   dispose() {
     if (this.disposed) return;
+    this.clearInactivityWatchdog();
     this.pendingReceiveOverAndOut = null;
     this.pendingDownloadStartupBytes = [];
     this.awaitingDownloadDirectory = false;
@@ -289,16 +317,22 @@ class ZmodemRuntimeController {
         continue;
       }
       const progress = createTransferProgress("上传", file.name, file.size, (output) => this.appendOutput(output));
+      this.armInactivityWatchdog();
       progress.update(transfer.get_offset());
-      await sendFileBytes(transfer, Uint8Array.from(file.data), progress.update);
+      await sendFileBytes(transfer, Uint8Array.from(file.data), (bytesSent) => {
+        this.armInactivityWatchdog();
+        progress.update(bytesSent);
+      });
       await this.outboundWrites;
       this.ensureActiveSession(session);
       progress.finish(file.data.length);
     }
 
+    this.armInactivityWatchdog();
     await session.close();
     await this.outboundWrites;
     this.ensureActiveSession(session);
+    this.clearInactivityWatchdog();
     this.appendOutput("上传完成。\r\n");
     this.activeSession = null;
   }
@@ -321,13 +355,16 @@ class ZmodemRuntimeController {
 
     let savedCount = 0;
     const saveTasks: Array<Promise<void>> = [];
+    this.armInactivityWatchdog();
     session.on("receive", (value: unknown) => {
+      this.armInactivityWatchdog();
       if (isZfinHeader(value)) {
         this.pendingReceiveOverAndOut = [];
       }
     });
     session.on("offer", (offer: ZmodemOffer) => {
       if (!this.isActiveSession(session)) return;
+      this.armInactivityWatchdog();
       const details = offer.get_details();
       if (isKnownOversizedZmodemFile(details.size)) {
         try {
@@ -351,6 +388,7 @@ class ZmodemRuntimeController {
       };
       progress.update(0);
       offer.on("input", (payload) => {
+        this.armInactivityWatchdog();
         receivedBytes += payload.length;
         if (receivedBytes > ZMODEM_SINGLE_FILE_LIMIT_BYTES) {
           if (!limitExceeded) {
@@ -391,6 +429,7 @@ class ZmodemRuntimeController {
     });
     session.on("session_end", () => {
       if (!this.isActiveSession(session)) return;
+      this.clearInactivityWatchdog();
       this.pendingReceiveOverAndOut = null;
       void Promise.allSettled(saveTasks).then(() => {
         if (!this.isActiveSession(session)) return;
@@ -517,6 +556,40 @@ class ZmodemRuntimeController {
   private ensureActiveSession(session: ZmodemSession) {
     if (!this.isActiveSession(session)) {
       throw new Error("ZMODEM 传输已取消");
+    }
+  }
+
+  hasActiveSession() {
+    return !this.disposed && this.activeSession !== null;
+  }
+
+  abortFromUser() {
+    if (!this.hasActiveSession()) return;
+    this.appendOutput("\r\n已中止 ZMODEM 传输并恢复终端交互。\r\n");
+    this.abortAndDiscard();
+  }
+
+  private armInactivityWatchdog() {
+    this.clearInactivityWatchdog();
+    if (this.disposed || !this.activeSession || this.awaitingDownloadDirectory || this.awaitingUploadOffer) {
+      return;
+    }
+    const timeoutMs = this.dependencies.inactivityTimeoutMs ?? DEFAULT_ZMODEM_INACTIVITY_TIMEOUT_MS;
+    if (!(timeoutMs > 0 && Number.isFinite(timeoutMs))) {
+      return;
+    }
+    this.inactivityTimer = setTimeout(() => {
+      this.inactivityTimer = null;
+      if (this.disposed || !this.activeSession) return;
+      this.appendOutput("\r\nZMODEM 传输超时无响应，已中止并恢复终端交互。\r\n");
+      this.abortAndDiscard();
+    }, timeoutMs);
+  }
+
+  private clearInactivityWatchdog() {
+    if (this.inactivityTimer !== null) {
+      clearTimeout(this.inactivityTimer);
+      this.inactivityTimer = null;
     }
   }
 

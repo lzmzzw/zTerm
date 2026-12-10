@@ -9,6 +9,7 @@ import { useTerminalLayoutStore } from "../terminal-layout/terminalLayoutStore";
 import { listSshContainers as listSshContainersApi, type SshContainerInfo } from "./sshContainerApi";
 import { parseSimpleCdTarget, trackTerminalInput } from "./terminalCwd";
 import {
+  abortActiveZmodemTransfer,
   consumeTerminalZmodemData,
   releaseTerminalZmodemRuntime,
 } from "./zmodemTransfer";
@@ -307,7 +308,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
       await writeTerminalBytes(runtimeSessionId, Array.from(data, character => character.charCodeAt(0) & 255));
       return;
     }
-    if (data === "\x03") reportZmodemDiagnostic("frontend-ctrl-c", "", runtimeSessionId);
+    if (data === "\x03") {
+      reportZmodemDiagnostic("frontend-ctrl-c", "", runtimeSessionId);
+      abortActiveZmodemTransfer(runtimeSessionId);
+    } else if (data === "\x18") {
+      abortActiveZmodemTransfer(runtimeSessionId);
+    }
     const resources = terminalRuntimeResources.acquire(runtimeSessionId);
     await invokeTypedTauri("terminal_write", { runtimeSessionId, data });
     if (!terminalRuntimeResources.isCurrent(runtimeSessionId, resources)) return;
@@ -450,7 +456,12 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   getReplayOutput(runtimeSessionId) {
     const resources = terminalRuntimeResources.get(runtimeSessionId);
     const rawOutput = resources?.outputTail ?? "";
-    return resources?.replayBuffer?.replay(rawOutput) ?? { data: rawOutput, kind: "raw" };
+    const throughSerial = resources?.outputSerial ?? 0;
+    const replay = resources?.replayBuffer?.replay(rawOutput) ?? { data: rawOutput, kind: "raw" as const };
+    if (replay instanceof Promise) {
+      return replay.then((resolved) => ({ ...resolved, throughSerial }));
+    }
+    return { ...replay, throughSerial };
   },
   getVisualOutputTail(runtimeSessionId) {
     return terminalRuntimeResources.get(runtimeSessionId)?.visualOutputTail ?? "";
@@ -637,18 +648,35 @@ function terminalExitMessage(event: TerminalExitEvent) {
   return event.exit_code === null ? "终端已退出" : `终端已退出（退出码 ${event.exit_code}）`;
 }
 
-function trimTerminalOutput(output: string) {
-  if (output.length <= MAX_TERMINAL_OUTPUT_CHARS) {
+function sliceTailPreservingSurrogatesAndAnsi(output: string, maxChars: number) {
+  if (output.length <= maxChars) {
     return output;
   }
-  return output.slice(-MAX_TERMINAL_OUTPUT_CHARS);
+  let start = output.length - maxChars;
+  if (start < output.length) {
+    const code = output.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      start += 1;
+    }
+  }
+  const lookbackStart = Math.max(0, start - 64);
+  const lastEsc = output.lastIndexOf("\x1b", start - 1);
+  if (lastEsc >= lookbackStart) {
+    const afterEsc = output.slice(lastEsc, Math.min(output.length, start + 64));
+    const completeMatch = /^(?:\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])/.exec(afterEsc);
+    if (completeMatch && lastEsc + completeMatch[0].length > start) {
+      start = lastEsc + completeMatch[0].length;
+    }
+  }
+  return output.slice(start);
+}
+
+function trimTerminalOutput(output: string) {
+  return sliceTailPreservingSurrogatesAndAnsi(output, MAX_TERMINAL_OUTPUT_CHARS);
 }
 
 function trimTerminalVisualTail(output: string) {
-  if (output.length <= MAX_TERMINAL_VISUAL_TAIL_CHARS) {
-    return output;
-  }
-  return output.slice(-MAX_TERMINAL_VISUAL_TAIL_CHARS);
+  return sliceTailPreservingSurrogatesAndAnsi(output, MAX_TERMINAL_VISUAL_TAIL_CHARS);
 }
 
 function replayBufferFor(resources: TerminalRuntimeResources, runtime: RuntimeSessionInfo | undefined) {

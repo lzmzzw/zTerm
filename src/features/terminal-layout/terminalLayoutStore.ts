@@ -254,8 +254,12 @@ export const useTerminalLayoutStore = create<TerminalLayoutStore>((set, get) => 
     const terminalLayout = activeTerminalLayoutFromState(state);
     const tab = terminalLayout?.tabs.find((item) => item.id === terminalLayout.activeTabId);
     const pane = tab ? findLeafPane(tab.root, runtime.pane_id) : null;
-    const paneTab = pane ? getActiveTerminalTab(pane) : null;
-    if (!terminalLayout || !tab || !paneTab) return;
+    if (!terminalLayout || !tab || !pane) return;
+    // Materialize a real tab when binding into an emptied split pane (INV-18).
+    const paneTab = getLeafTerminalTabs(pane).length === 0
+      ? get().addPaneTab(runtime.pane_id)
+      : getActiveTerminalTab(pane);
+    if (!paneTab) return;
     get().bindRuntimeToPaneTab(terminalLayout.id, tab.id, runtime.pane_id, paneTab.id, runtime);
   },
   bindRuntimeToPaneTab: (terminalLayoutId, terminalLayoutTabId, paneId, paneTabId, runtime) =>
@@ -474,17 +478,17 @@ function terminalLayoutDraftFromRuntime(terminalLayout: TerminalLayoutRuntime): 
   };
 }
 
-function stripRuntimeState(root: PaneNode): PaneNode {
+function stripRuntimeState(root: PaneNode, usedTabIds = collectAllTabIds(root)): PaneNode {
   if (root.kind === "split") {
     return {
       ...root,
-      first: stripRuntimeState(root.first),
-      second: stripRuntimeState(root.second),
+      first: stripRuntimeState(root.first, usedTabIds),
+      second: stripRuntimeState(root.second, usedTabIds),
     };
   }
 
   const retainedTabs = getLeafTerminalTabs(root).filter((tab) => !isTransientConnectionTab(tab));
-  const sourceTabs = retainedTabs.length > 0 ? retainedTabs : [emptyPersistedTerminalTab(root.id)];
+  const sourceTabs = retainedTabs.length > 0 ? retainedTabs : [emptyPersistedTerminalTab(root.id, usedTabIds)];
   const terminalTabs = sourceTabs.map((tab) => ({
     ...stripTerminalVisualSnapshot(tab),
     runtime_session_id: null,
@@ -507,9 +511,16 @@ function isTransientConnectionTab(tab: PaneTerminalTab): boolean {
   return tab.connection_source === "external_ssh" || tab.connection_source === "external_local" || tab.saved_session_id?.startsWith("external:") === true;
 }
 
-function emptyPersistedTerminalTab(paneId: string): PaneTerminalTab {
+function emptyPersistedTerminalTab(paneId: string, usedTabIds: Set<string>): PaneTerminalTab {
+  let counter = 1;
+  let id = `${paneId}-tab-${counter}`;
+  while (usedTabIds.has(id)) {
+    counter += 1;
+    id = `${paneId}-tab-${counter}`;
+  }
+  usedTabIds.add(id);
   return {
-    id: `${paneId}-tab-1`,
+    id,
     title: "新建终端",
     runtime_session_id: null,
     saved_session_id: null,
@@ -517,6 +528,18 @@ function emptyPersistedTerminalTab(paneId: string): PaneTerminalTab {
     restore_status: null,
     restore_error: null,
   };
+}
+
+function collectAllTabIds(root: PaneNode, ids = new Set<string>()): Set<string> {
+  if (root.kind === "leaf") {
+    for (const tab of getLeafTerminalTabs(root)) {
+      ids.add(tab.id);
+    }
+    return ids;
+  }
+  collectAllTabIds(root.first, ids);
+  collectAllTabIds(root.second, ids);
+  return ids;
 }
 
 function clearRuntimeSessionFromRoot(root: PaneNode, runtimeSessionId: string): PaneNode {

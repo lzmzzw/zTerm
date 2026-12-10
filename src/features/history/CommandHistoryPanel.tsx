@@ -80,9 +80,10 @@ export function CommandHistoryPanel({
     () => [...entries].sort((left, right) => historyEntryTime(left) - historyEntryTime(right)),
     [entries],
   );
+  const selectedEntryIdSet = useMemo(() => new Set(selectedEntryIds), [selectedEntryIds]);
   const selectedEntries = useMemo(
-    () => orderedEntries.filter((entry) => selectedEntryIds.includes(entry.id)),
-    [orderedEntries, selectedEntryIds],
+    () => orderedEntries.filter((entry) => selectedEntryIdSet.has(entry.id)),
+    [orderedEntries, selectedEntryIdSet],
   );
   const selectedCommands = useMemo(
     () => selectedEntries.map((entry) => entry.command),
@@ -386,7 +387,7 @@ export function CommandHistoryPanel({
           <div className="zt-history-list" role="list" ref={historyListRef}>
             {orderedEntries.length === 0 ? <div className="zt-empty-line">{t(language, "noHistory")}</div> : null}
             {orderedEntries.map((entry) => {
-              const selected = selectedEntryIds.includes(entry.id);
+              const selected = selectedEntryIdSet.has(entry.id);
               return (
                 <article
                   className={`zt-history-entry${selected ? " is-selected" : ""}`}

@@ -51,6 +51,7 @@ interface XtermPaneProps {
   onLiveChunksQueued?: (throughSerial: number) => void;
   replayKey?: number | string | null;
   replayKind?: TerminalReplayKind;
+  replayThroughSerial?: number | null;
   savedSessionId?: string | null;
   streamId?: string | null;
   syncInputActive?: boolean;
@@ -132,7 +133,7 @@ const DIGE_WHITE_TERMINAL_THEME = {
   brightWhite: "#708090",
 };
 const MAX_REPLAY_OUTPUT_CHARS = 16_000;
-const MAX_TERMINAL_WRITE_CHUNK_CHARS = 4_096;
+const MAX_TERMINAL_WRITE_CHUNK_CHARS = 65_536;
 const MAX_APPLICATION_WRITE_CHUNK_CHARS = 65_536;
 const TERMINAL_STATUS_QUERY_PATTERN = /\x1b\[[0-9?;]*n/g;
 const ANSI_CONTROL_SEQUENCE_PATTERN = /\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*?(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
@@ -156,6 +157,7 @@ export function XtermPane({
   onLiveChunksQueued,
   replayKey = null,
   replayKind = "raw",
+  replayThroughSerial = null,
   savedSessionId = null,
   streamId = null,
   syncInputActive = false,
@@ -197,6 +199,11 @@ export function XtermPane({
   const outputWriteInProgressRef = useRef(false);
   const outputWriteGenerationRef = useRef(0);
   const outputWriteTimerRef = useRef<number | null>(null);
+  const activeOutputWriteItemRef = useRef<{
+    data: string;
+    suppressGeneratedInput: boolean;
+    onComplete?: () => void;
+  } | null>(null);
   const lineInputRef = useRef("");
   const lineTrackingSuspendedRef = useRef(false);
   const cwdRef = useRef<string | null>(initialCwd);
@@ -229,11 +236,18 @@ export function XtermPane({
 
   const cancelQueuedOutputWrites = useCallback(() => {
     outputWriteGenerationRef.current += 1;
-    outputWriteQueueRef.current = [];
+    const activeItem = activeOutputWriteItemRef.current;
+    activeOutputWriteItemRef.current = null;
+    const droppedItems = outputWriteQueueRef.current.splice(0);
     outputWriteInProgressRef.current = false;
     replayingOutputRef.current = false;
     clearOutputWriteTimer();
     cursorPresentationRef.current?.reset();
+    // Always settle flow-control acknowledgements for cancelled/superseded items (INV-03).
+    activeItem?.onComplete?.();
+    for (const item of droppedItems) {
+      item.onComplete?.();
+    }
   }, [clearOutputWriteTimer]);
 
   const syncGhostPosition = useCallback(() => {
@@ -265,10 +279,14 @@ export function XtermPane({
 
     const generation = outputWriteGenerationRef.current;
     outputWriteInProgressRef.current = true;
+    activeOutputWriteItemRef.current = item;
     replayingOutputRef.current = item.suppressGeneratedInput;
     let offset = 0;
 
     const finishItem = () => {
+      if (activeOutputWriteItemRef.current === item) {
+        activeOutputWriteItemRef.current = null;
+      }
       if (item.suppressGeneratedInput) {
         replayingOutputRef.current = false;
       }
@@ -286,7 +304,7 @@ export function XtermPane({
       // Keep typical TUI redraws together; xterm already budgets parsing time.
       // Retain a finite cap for unusually large output and the shell's smaller chunks.
       const chunkSize = applicationMode ? MAX_APPLICATION_WRITE_CHUNK_CHARS : MAX_TERMINAL_WRITE_CHUNK_CHARS;
-      const chunk = item.data.slice(offset, offset + chunkSize);
+      const chunk = sliceTerminalChunkSafe(item.data, offset, chunkSize);
       offset += chunk.length;
       cursorPresentationRef.current?.begin();
       parsingOutputRef.current = true;
@@ -315,6 +333,7 @@ export function XtermPane({
       const output = suppressGeneratedInput ? prepareReplayOutput(data, replayKind) : data;
       if (!output) {
         replayingOutputRef.current = false;
+        onComplete?.();
         return;
       }
       outputWriteQueueRef.current.push({
@@ -831,17 +850,21 @@ export function XtermPane({
     const terminal = terminalRef.current;
     if (!terminal) return;
 
-    const replayFlow = liveChunksCoveredByReplay(data, liveChunks)
-      ? liveChunks?.at(-1)?.flow
-      : undefined;
+    const coveredSerial =
+      replayThroughSerial !== null && replayThroughSerial !== undefined
+        ? replayThroughSerial
+        : liveChunksCoveredByReplay(data, liveChunks)
+          ? (liveChunks?.at(-1)?.serial ?? 0)
+          : 0;
+    const replayFlow =
+      coveredSerial > 0
+        ? liveChunks?.filter((chunk) => chunk.serial <= coveredSerial && chunk.flow).at(-1)?.flow
+        : undefined;
 
     const enqueueReplayOutput = (output: string, suppressGeneratedInput: boolean, onComplete?: () => void) => {
-      // Only the chunks present when replay is actually queued can be covered by it.
-      // Later spaces, repeated characters and cursor controls are new output even
-      // when their bytes happen to match the frozen replay suffix.
-      replayCoveredLiveSerialRef.current = liveChunksCoveredByReplay(data, liveChunks)
-        ? (liveChunks?.at(-1)?.serial ?? 0)
-        : 0;
+      // Only the chunks explicitly included in the replay snapshot (by monotonic serial, INV-02)
+      // can be skipped by the live stream; later chunks are always written verbatim.
+      replayCoveredLiveSerialRef.current = coveredSerial;
       enqueueTerminalOutput(output, suppressGeneratedInput, onComplete);
     };
 
@@ -930,6 +953,7 @@ export function XtermPane({
     liveChunks,
     liveSerial,
     replayKey,
+    replayThroughSerial,
     streamId,
   ]);
 
@@ -1193,8 +1217,43 @@ function isAlternateTerminalBuffer(terminal: Terminal | null) {
 function prepareReplayOutput(data: string, replayKind: TerminalReplayKind) {
   const tail = replayKind === "screen" || data.length <= MAX_REPLAY_OUTPUT_CHARS
     ? data
-    : data.slice(-MAX_REPLAY_OUTPUT_CHARS);
+    : sliceTerminalTailSafe(data, MAX_REPLAY_OUTPUT_CHARS);
   return tail.replace(TERMINAL_STATUS_QUERY_PATTERN, "");
+}
+
+function sliceTerminalChunkSafe(data: string, offset: number, maxLength: number) {
+  let end = Math.min(data.length, offset + maxLength);
+  // Avoid splitting a UTF-16 surrogate pair across xterm write chunks (INV-04).
+  if (end < data.length) {
+    const lastCode = data.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      end = end > offset + 1 ? end - 1 : Math.min(data.length, end + 1);
+    }
+  }
+  return data.slice(offset, end);
+}
+
+function sliceTerminalTailSafe(data: string, maxLength: number) {
+  if (data.length <= maxLength) return data;
+  let start = data.length - maxLength;
+  // Avoid starting on a UTF-16 low surrogate (INV-04).
+  if (start < data.length) {
+    const code = data.charCodeAt(start);
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      start += 1;
+    }
+  }
+  // Avoid landing mid-ANSI escape sequence when slicing raw terminal history.
+  const lookbackStart = Math.max(0, start - 64);
+  const lastEsc = data.lastIndexOf("\x1b", start - 1);
+  if (lastEsc >= lookbackStart) {
+    const afterEsc = data.slice(lastEsc, Math.min(data.length, start + 64));
+    const completeMatch = /^(?:\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])/.exec(afterEsc);
+    if (completeMatch && lastEsc + completeMatch[0].length > start) {
+      start = lastEsc + completeMatch[0].length;
+    }
+  }
+  return data.slice(start);
 }
 
 function isOnlyTerminalStatusQuery(data: string) {

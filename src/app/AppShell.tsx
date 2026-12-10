@@ -36,7 +36,6 @@ import {
   EMPTY_MCP_PANEL_STATE,
   EMPTY_TRANSFER_PANEL_STATE,
   readString,
-  rightToolFromValue,
   savedSessionDraftWithSshOptions,
   waitForUiTurn,
   type ActiveSshTunnelTarget,
@@ -989,25 +988,7 @@ export function AppShell() {
   async function handleZtermToolAction(event: ZtermToolActionEvent) {
     const args = event.arguments ?? {};
     switch (event.action) {
-      case "tool.open": {
-        const tool = rightToolFromValue(readString(args, "tool") ?? readString(args, "right_tool"));
-        if (tool) setActiveTool(tool);
-        break;
-      }
-      case "terminal.split": {
-        const direction = readString(args, "direction") === "vertical" ? "vertical" : "horizontal";
-        handleSplitPane(direction);
-        break;
-      }
-      case "terminal.focus": {
-        const paneId = readString(args, "pane_id");
-        const paneTabId = readString(args, "pane_tab_id");
-        if (paneId) setActivePane(paneId);
-        if (paneId && paneTabId) selectPaneTab(paneId, paneTabId);
-        break;
-      }
-      case "terminal.open":
-      case "sessions.open": {
+      case "terminal.open": {
         const savedSessionId = readString(args, "saved_session_id") ?? readString(args, "id");
         if (!savedSessionId) break;
         const session = sessions.find((item) => item.id === savedSessionId);
@@ -1029,25 +1010,14 @@ export function AppShell() {
         }
         break;
       }
-      case "sftp.list":
-      case "sftp.mkdir":
       case "sftp.upload":
-      case "sftp.download":
-      case "sftp.delete":
-      case "sftp.rename": {
+      case "sftp.download": {
         setActiveTool("files");
         if (activeSshSessionId) {
           await listFiles(activeSshSessionId, filePath);
         }
         break;
       }
-      case "server_info.snapshot":
-        setActiveTool("monitor");
-        break;
-      case "ssh_container.list":
-        setActiveTool("containers");
-        await refreshActiveSshContainers();
-        break;
       default:
         break;
     }

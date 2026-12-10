@@ -122,24 +122,26 @@ export function TransferPanel({
     });
   };
 
-  const list = renderTransferList(
-    tasks.filter((task) => taskFilter === "all" || (taskFilter === "current" ? activeTransferStatuses.has(task.status) : !activeTransferStatuses.has(task.status))),
-    collapsedGroupIds,
-    (groupId) =>
-      setCollapsedGroupIds((current) => {
-        const next = new Set(current);
-        if (next.has(groupId)) next.delete(groupId);
-        else next.add(groupId);
-        return next;
-      }),
-    onRetry,
-    onPause,
-    onResume,
-    onCancel,
-    requestDelete,
-    busyTaskIds,
-    runTaskAction,
-  );
+  const list = collapsed
+    ? null
+    : renderTransferList(
+        tasks.filter((task) => taskFilter === "all" || (taskFilter === "current" ? activeTransferStatuses.has(task.status) : !activeTransferStatuses.has(task.status))),
+        collapsedGroupIds,
+        (groupId) =>
+          setCollapsedGroupIds((current) => {
+            const next = new Set(current);
+            if (next.has(groupId)) next.delete(groupId);
+            else next.add(groupId);
+            return next;
+          }),
+        onRetry,
+        onPause,
+        onResume,
+        onCancel,
+        requestDelete,
+        busyTaskIds,
+        runTaskAction,
+      );
 
   useEffect(() => {
     onCollapsedChange?.(collapsed);

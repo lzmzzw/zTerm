@@ -163,20 +163,24 @@ export function createTerminalSemanticHighlighter(
       const bufferLine = buffer.getLine(lineIndex);
       if (!bufferLine) continue;
       const line = readTerminalLine(bufferLine, terminal.cols);
+      const isCursorLine = lineIndex === cursorLine;
+      const existing = highlightedLines.get(lineIndex);
+      // Fast-path: check line + cursor signature BEFORE running 17+ semantic regexes!
+      // In applicationMode, cursor-line background is disabled so cursor moves don't invalidate decorations.
+      const signature = `${line.signature}\u0000${!applicationMode && isCursorLine ? "1" : "0"}`;
+      if (existing?.signature === signature) continue;
+      if (existing) disposeHighlightedLine(highlightedLines, lineIndex, existing);
+
       const highlights = findTerminalSemanticHighlights(line.text);
       // Readline uses default-color inverse video for pasted regions. Render both colors
       // with the selection palette; retain explicitly colored shell output unchanged.
       const backgroundColor = applicationMode || line.cells.some((cell) => !cell.defaultBackground)
         ? undefined
-        : lineIndex === cursorLine
+        : isCursorLine
         ? linePalette.cursorLineBackground
         : highlights.some((highlight) => highlight.role === "prompt")
           ? linePalette.commandLineBackground
           : undefined;
-      const existing = highlightedLines.get(lineIndex);
-      const signature = `${line.signature}\u0000${backgroundColor ?? ""}`;
-      if (existing?.signature === signature) continue;
-      if (existing) disposeHighlightedLine(highlightedLines, lineIndex, existing);
 
       const selectionCells = line.cells.filter((cell) => cell.selectionStyled);
       if (!backgroundColor && highlights.length === 0 && selectionCells.length === 0) continue;
@@ -361,6 +365,20 @@ function disposeLine(line: HighlightedTerminalLine) {
 }
 
 const MONTH = "(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)";
+const URL_REGEX = /\b(?:https?|ftps?|file|scp|sftp):\/\/[^\s<>'"]+[^\s<>'".,;:!?)]/gi;
+const IP_REGEX = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
+const MONTH_DATE_REGEX = new RegExp(`\\b${MONTH}\\s+\\d{1,2}\\s+(?:\\d{1,2}:\\d{2}(?::\\d{2})?|\\d{4})\\b`, "gi");
+const ISO_DATE_REGEX = /\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b/g;
+const SHORT_DATE_REGEX = /\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g;
+const TIME_REGEX = /\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s+(?:AM|PM|GMT))?\b/gi;
+const DIR_REGEX = /<DIR>/gi;
+const SUCCESS_REGEX = /\b(?:success(?:ful(?:ly)?)?|passed|pass|supported|valid|yes|ok)\b/gi;
+const WARNING_REGEX = /\b(?:warning|warn|closed|exited|debug|disconnected|skipped|stopped|terminated)\b/gi;
+const ERROR_REGEX = /\b(?:bad|cannot|denied|deprecated|disabled|errors?|failed|fail|failure|incorrect|invalid|refused|unknown|unsupported|wrong)\b/gi;
+const INFO_REGEX = /\b(?:access|authentication|connection|disconnection|info|login|operation|password|permission)\b/gi;
+const WIN_PATH_REGEX = /\b[A-Za-z]:[\\/][^\s<>"|?*]+/g;
+const OPTION_REGEX = /(?:^|\s)([-/]{1,2}[A-Za-z][\w-]*)\b/g;
+const NUMBER_REGEX = /(?<![\w.-])\d+(?:\.\d+)*%?(?![\w-])/g;
 
 export function findTerminalSemanticHighlights(line: string): TerminalSemanticHighlight[] {
   const highlights: TerminalSemanticHighlight[] = [];
@@ -368,55 +386,20 @@ export function findTerminalSemanticHighlights(line: string): TerminalSemanticHi
   addUnixPermissions(line, highlights);
   addPowerShellAttributes(line, highlights);
   addShellPrompt(line, highlights);
-  addMatches(
-    line,
-    /\b(?:https?|ftps?|file|scp|sftp):\/\/[^\s<>'"]+[^\s<>'".,;:!?)]/gi,
-    "url",
-    highlights,
-  );
-  addMatches(
-    line,
-    /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g,
-    "ip",
-    highlights,
-  );
-  addMatches(
-    line,
-    new RegExp(`\\b${MONTH}\\s+\\d{1,2}\\s+(?:\\d{1,2}:\\d{2}(?::\\d{2})?|\\d{4})\\b`, "gi"),
-    "date",
-    highlights,
-  );
-  addMatches(line, /\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b/g, "date", highlights);
-  addMatches(line, /\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, "date", highlights);
-  addMatches(line, /\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s+(?:AM|PM|GMT))?\b/gi, "date", highlights);
-  addMatches(line, /<DIR>/gi, "info", highlights);
-  addMatches(
-    line,
-    /\b(?:success(?:ful(?:ly)?)?|passed|pass|supported|valid|yes|ok)\b/gi,
-    "success",
-    highlights,
-  );
-  addMatches(
-    line,
-    /\b(?:warning|warn|closed|exited|debug|disconnected|skipped|stopped|terminated)\b/gi,
-    "warning",
-    highlights,
-  );
-  addMatches(
-    line,
-    /\b(?:bad|cannot|denied|deprecated|disabled|errors?|failed|fail|failure|incorrect|invalid|refused|unknown|unsupported|wrong)\b/gi,
-    "error",
-    highlights,
-  );
-  addMatches(
-    line,
-    /\b(?:access|authentication|connection|disconnection|info|login|operation|password|permission)\b/gi,
-    "info",
-    highlights,
-  );
-  addMatches(line, /\b[A-Za-z]:[\\/][^\s<>"|?*]+/g, "path", highlights);
-  addCapturedMatches(line, /(?:^|\s)([-/]{1,2}[A-Za-z][\w-]*)\b/g, 1, "option", highlights);
-  addMatches(line, /(?<![\w.-])\d+(?:\.\d+)*%?(?![\w-])/g, "number", highlights);
+  addMatches(line, URL_REGEX, "url", highlights);
+  addMatches(line, IP_REGEX, "ip", highlights);
+  addMatches(line, MONTH_DATE_REGEX, "date", highlights);
+  addMatches(line, ISO_DATE_REGEX, "date", highlights);
+  addMatches(line, SHORT_DATE_REGEX, "date", highlights);
+  addMatches(line, TIME_REGEX, "date", highlights);
+  addMatches(line, DIR_REGEX, "info", highlights);
+  addMatches(line, SUCCESS_REGEX, "success", highlights);
+  addMatches(line, WARNING_REGEX, "warning", highlights);
+  addMatches(line, ERROR_REGEX, "error", highlights);
+  addMatches(line, INFO_REGEX, "info", highlights);
+  addMatches(line, WIN_PATH_REGEX, "path", highlights);
+  addCapturedMatches(line, OPTION_REGEX, 1, "option", highlights);
+  addMatches(line, NUMBER_REGEX, "number", highlights);
 
   return highlights.sort((left, right) => left.start - right.start || left.end - right.end);
 }

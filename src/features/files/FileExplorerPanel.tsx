@@ -67,9 +67,10 @@ export function FileExplorerPanel({
     () => (showHiddenFiles ? entries : entries.filter((entry) => !entry.name.startsWith("."))),
     [entries, showHiddenFiles],
   );
+  const selectedPathSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const selectedEntries = useMemo(
-    () => entries.filter((entry) => selectedPaths.includes(entry.path)),
-    [entries, selectedPaths],
+    () => entries.filter((entry) => selectedPathSet.has(entry.path)),
+    [entries, selectedPathSet],
   );
   const disabled = !savedSessionId;
 
@@ -185,13 +186,15 @@ export function FileExplorerPanel({
           <span>大小</span>
           <span>修改时间</span>
         </div>
-        {visibleEntries.map((entry) => (
+        {visibleEntries.map((entry) => {
+          const isSelected = selectedPathSet.has(entry.path);
+          return (
           <button
             type="button"
             role="listitem"
             key={entry.path}
-            aria-selected={selectedPaths.includes(entry.path)}
-            className={selectedPaths.includes(entry.path) ? "active" : ""}
+            aria-selected={isSelected}
+            className={isSelected ? "active" : ""}
             onClick={(event) =>
               onSelect(
                 entry.path,
@@ -211,8 +214,8 @@ export function FileExplorerPanel({
             onContextMenu={(event) => {
               event.preventDefault();
               event.stopPropagation();
-              const contextEntries = selectedPaths.includes(entry.path) ? selectedEntries : [entry];
-              if (!selectedPaths.includes(entry.path)) onSelect(entry.path, undefined, visibleEntries);
+              const contextEntries = isSelected ? selectedEntries : [entry];
+              if (!isSelected) onSelect(entry.path, undefined, visibleEntries);
               setContextMenu({ x: event.clientX, y: event.clientY, entries: contextEntries });
             }}
           >
@@ -223,7 +226,8 @@ export function FileExplorerPanel({
             <small>{entry.kind === "directory" ? "-" : formatBytes(entry.size, { maxUnit: "MB" })}</small>
             <small title={formatFileModifiedTime(entry.modified_at_ms)}>{formatListModifiedTime(entry.modified_at_ms)}</small>
           </button>
-        ))}
+          );
+        })}
       </div>
       {dragActive ? <div className="zt-file-drop-overlay">释放以上传到当前目录</div> : null}
       {confirmDeletePaths ? (

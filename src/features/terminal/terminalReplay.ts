@@ -11,6 +11,7 @@ const DEFAULT_ROWS = 32;
 export interface TerminalReplayOutput {
   data: string;
   kind: TerminalReplayKind;
+  throughSerial?: number;
 }
 
 export type TerminalReplayResult = TerminalReplayOutput | Promise<TerminalReplayOutput>;
