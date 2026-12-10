@@ -22,6 +22,7 @@ import {
   type TerminalOutputFlowEvent,
 } from "./terminalOutputFlow";
 import { TerminalReplayBuffer, type TerminalReplayResult } from "./terminalReplay";
+import { sliceTerminalTailSafe } from "./xtermHelpers";
 import {
   TerminalRuntimeResourceRegistry,
   type TerminalRuntimeResources,
@@ -692,35 +693,12 @@ function terminalExitMessage(event: TerminalExitEvent) {
   return event.exit_code === null ? "终端已退出" : `终端已退出（退出码 ${event.exit_code}）`;
 }
 
-function sliceTailPreservingSurrogatesAndAnsi(output: string, maxChars: number) {
-  if (output.length <= maxChars) {
-    return output;
-  }
-  let start = output.length - maxChars;
-  if (start < output.length) {
-    const code = output.charCodeAt(start);
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      start += 1;
-    }
-  }
-  const lookbackStart = Math.max(0, start - 64);
-  const lastEsc = output.lastIndexOf("\x1b", start - 1);
-  if (lastEsc >= lookbackStart) {
-    const afterEsc = output.slice(lastEsc, Math.min(output.length, start + 64));
-    const completeMatch = /^(?:\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_])/.exec(afterEsc);
-    if (completeMatch && lastEsc + completeMatch[0].length > start) {
-      start = lastEsc + completeMatch[0].length;
-    }
-  }
-  return output.slice(start);
-}
-
 function trimTerminalOutput(output: string) {
-  return sliceTailPreservingSurrogatesAndAnsi(output, MAX_TERMINAL_OUTPUT_CHARS);
+  return sliceTerminalTailSafe(output, MAX_TERMINAL_OUTPUT_CHARS);
 }
 
 function trimTerminalVisualTail(output: string) {
-  return sliceTailPreservingSurrogatesAndAnsi(output, MAX_TERMINAL_VISUAL_TAIL_CHARS);
+  return sliceTerminalTailSafe(output, MAX_TERMINAL_VISUAL_TAIL_CHARS);
 }
 
 function replayBufferFor(resources: TerminalRuntimeResources, runtime: RuntimeSessionInfo | undefined) {

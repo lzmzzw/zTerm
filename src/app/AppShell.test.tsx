@@ -1,7 +1,8 @@
 // Author: Liz
 import { act, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { findInput as input, renderTestUi as render } from "../test/harness";
+import { createDeferred as deferred } from "../test/fixtures";
+import { changeInput as change, findInput as input, renderTestUi as render } from "../test/harness";
 
 import { loadTerminalLayout, saveTerminalLayout } from "../features/terminal-layout/terminalLayoutPersistence";
 import type { PaneNode, TerminalLayoutDefinition } from "../features/terminal-layout/types";
@@ -677,30 +678,11 @@ async function startAgent(container: HTMLElement, cli: AgentCli = "codex") {
 }
 
 
-function change(element: HTMLInputElement | HTMLTextAreaElement, value: string) {
-  act(() => {
-    const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value");
-    descriptor?.set?.call(element, value);
-    element.dispatchEvent(new Event("input", { bubbles: true }));
-    element.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-}
-
 async function flushDomI18n() {
   await act(async () => {
     await Promise.resolve();
     await Promise.resolve();
   });
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((innerResolve, innerReject) => {
-    resolve = innerResolve;
-    reject = innerReject;
-  });
-  return { promise, resolve, reject };
 }
 
 async function clickButton(container: HTMLElement, label: string) {
@@ -709,32 +691,39 @@ async function clickButton(container: HTMLElement, label: string) {
   });
 }
 
-
-
-
-
-function activeTerminalTerminalLayoutTab() {
+function singlePaneTab(
+  title: string,
+  runtimeSessionId: string | null = null,
+  savedSessionId: string | null = null,
+  tabOverrides: Record<string, unknown> = {},
+) {
+  const tabId = (tabOverrides.id as string | undefined) ?? "pane-1-tab-1";
   return {
     id: "tab-1",
-    title: "开发机 A",
+    title,
     active_pane_id: "pane-1",
     root: {
       kind: "leaf",
       id: "pane-1",
-      title: "开发机 A",
-      runtime_session_id: "runtime-1",
-      saved_session_id: "session-1",
-      active_terminal_tab_id: "pane-1-tab-1",
+      title,
+      runtime_session_id: runtimeSessionId,
+      saved_session_id: savedSessionId,
+      active_terminal_tab_id: tabId,
       terminal_tabs: [
         {
-          id: "pane-1-tab-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
+          id: tabId,
+          title,
+          runtime_session_id: runtimeSessionId,
+          saved_session_id: savedSessionId,
+          ...tabOverrides,
         },
       ],
     },
   };
+}
+
+function activeTerminalTerminalLayoutTab() {
+  return singlePaneTab("开发机 A", "runtime-1", "session-1");
 }
 
 function sharedSshConnectionTerminalLayoutTab(activePaneTabId = "pane-1-tab-1") {
@@ -902,29 +891,7 @@ describe("AppShell", () => {
     storeMocks.terminalState.inputSerialByRuntime = {};
     storeMocks.terminalState.visualTails = {};
     storeMocks.terminalLayoutState.activeTerminalLayoutId = "default-terminalLayout";
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "新建终端",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "新建终端",
-          runtime_session_id: null,
-          saved_session_id: null,
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "新建终端",
-              runtime_session_id: null,
-              saved_session_id: null,
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("新建终端", null, null)];
     storeMocks.terminalLayoutState.activeTabId = "tab-1";
     storeMocks.buildActiveTerminalLayoutDraft.mockReturnValue({
       id: "default-terminalLayout",
@@ -1298,30 +1265,7 @@ describe("AppShell", () => {
         channel_policy: "multi_channel",
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "ops@cloud.example.test:2200",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "ops@cloud.example.test:2200",
-          runtime_session_id: "runtime-external",
-          saved_session_id: "external:launch-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "ops@cloud.example.test:2200",
-              runtime_session_id: "runtime-external",
-              saved_session_id: "external:launch-1",
-              connection_source: "external_ssh",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("ops@cloud.example.test:2200", "runtime-external", "external:launch-1", { connection_source: "external_ssh" })];
 
     const view = render(<AppShell />);
     await act(async () => {
@@ -1393,30 +1337,7 @@ describe("AppShell", () => {
         channel_policy: "single_channel",
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "bhost",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "bhost",
-          runtime_session_id: "runtime-external",
-          saved_session_id: "external:launch-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "bhost",
-              runtime_session_id: "runtime-external",
-              saved_session_id: "external:launch-1",
-              connection_source: "external_ssh",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("bhost", "runtime-external", "external:launch-1", { connection_source: "external_ssh" })];
 
     const view = render(<AppShell />);
     await act(async () => {
@@ -1446,30 +1367,7 @@ describe("AppShell", () => {
         channel_policy: "multi_channel",
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "ops@cloud.example.test:2200",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "ops@cloud.example.test:2200",
-          runtime_session_id: "runtime-external",
-          saved_session_id: "external:launch-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "ops@cloud.example.test:2200",
-              runtime_session_id: "runtime-external",
-              saved_session_id: "external:launch-1",
-              connection_source: "external_ssh",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("ops@cloud.example.test:2200", "runtime-external", "external:launch-1", { connection_source: "external_ssh" })];
 
     const view = render(<AppShell />);
     await act(async () => {
@@ -1691,29 +1589,7 @@ describe("AppShell", () => {
   });
 
   it("opens a second-instance external SSH launch in a new pane tab", async () => {
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "Existing SSH",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "Existing SSH",
-          runtime_session_id: "runtime-existing",
-          saved_session_id: "session-existing",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "Existing SSH",
-              runtime_session_id: "runtime-existing",
-              saved_session_id: "session-existing",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("Existing SSH", "runtime-existing", "session-existing")];
     storeMocks.addPaneTab.mockReturnValue({ id: "pane-1-tab-2" });
 
     const view = render(<AppShell />);
@@ -1843,29 +1719,7 @@ describe("AppShell", () => {
   });
 
   it("starts a bound Codex session without capturing target output in the React agent layer", async () => {
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1")];
     storeMocks.terminalState.outputTails = { "runtime-1": "line\n".repeat(1200) };
     const view = render(<AppShell />);
 
@@ -2482,29 +2336,7 @@ describe("AppShell", () => {
         updated_at_ms: 1,
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "172.16.41.180",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "172.16.41.180",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-existing",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "172.16.41.180",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-existing",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("172.16.41.180", "runtime-1", "session-existing")];
     const view = render(<AppShell />);
 
     await act(async () => {
@@ -2543,29 +2375,7 @@ describe("AppShell", () => {
   });
 
   it("opens the default terminal after the last pane tab is closed", async () => {
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "172.16.41.180",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "172.16.41.180",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "172.16.41.180",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("172.16.41.180", "runtime-1", "session-1")];
     storeMocks.closePaneTab.mockImplementationOnce(() => {
       storeMocks.terminalLayoutState.tabs[0].root = {
         kind: "leaf", id: "pane-1", title: "新建终端", runtime_session_id: null,
@@ -2587,29 +2397,7 @@ describe("AppShell", () => {
   });
 
   it("opens the default terminal after the only pane is closed", async () => {
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "172.16.41.180",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "172.16.41.180",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "172.16.41.180",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("172.16.41.180", "runtime-1", "session-1")];
     storeMocks.closePane.mockImplementationOnce(() => {
       storeMocks.terminalLayoutState.tabs[0].root = {
         kind: "leaf", id: "pane-1", title: "新建终端", runtime_session_id: null,
@@ -2668,29 +2456,7 @@ describe("AppShell", () => {
         updated_at_ms: 1,
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1")];
     const view = render(<AppShell />);
     const filesButton = view.container.querySelector('.zt-terminal-tools [aria-label="SFTP 文件"]') as HTMLButtonElement;
 
@@ -2732,29 +2498,7 @@ describe("AppShell", () => {
         updated_at_ms: 1,
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1")];
     const view = render(<AppShell />);
     const transferButton = view.container.querySelector('.zt-titlebar-navigation [aria-label="文件传输"]') as HTMLButtonElement;
 
@@ -2790,29 +2534,7 @@ describe("AppShell", () => {
         kind: "ssh",
       },
     };
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1")];
     const view = render(<AppShell />);
     const historyButton = view.container.querySelector('.zt-terminal-tools [aria-label="历史"]') as HTMLButtonElement;
 
@@ -2831,29 +2553,7 @@ describe("AppShell", () => {
     expect(storeMocks.historyPanelProps?.historyScopeKind).toBe("saved_session");
     expect(storeMocks.historyPanelProps?.historyScopeId).toBe("session-1");
 
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 B",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 B",
-          runtime_session_id: "runtime-2",
-          saved_session_id: "session-2",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 B",
-              runtime_session_id: "runtime-2",
-              saved_session_id: "session-2",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 B", "runtime-2", "session-2")];
 
     await act(async () => {
       view.rerender(<AppShell />);
@@ -2883,29 +2583,7 @@ describe("AppShell", () => {
         kind: "ssh",
       },
     };
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1")];
     storeMocks.terminalState.inputSerialByRuntime = { "runtime-1": 0 };
     const view = render(<AppShell />);
     const historyButton = view.container.querySelector('.zt-terminal-tools [aria-label="历史"]') as HTMLButtonElement;
@@ -3062,29 +2740,7 @@ describe("AppShell", () => {
   });
 
   it("refreshes history and command groups for the active local terminal profile", async () => {
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "PowerShell 7",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "PowerShell 7",
-          runtime_session_id: "runtime-pwsh",
-          saved_session_id: null,
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "PowerShell 7",
-              runtime_session_id: "runtime-pwsh",
-              saved_session_id: null,
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("PowerShell 7", "runtime-pwsh", null)];
     storeMocks.terminalState.runtimes = {
       "runtime-pwsh": {
         runtime_session_id: "runtime-pwsh",
@@ -3136,29 +2792,7 @@ describe("AppShell", () => {
         updated_at_ms: 1,
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "Windows",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "Windows",
-          runtime_session_id: "runtime-rdp",
-          saved_session_id: "rdp-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "Windows",
-              runtime_session_id: "runtime-rdp",
-              saved_session_id: "rdp-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("Windows", "runtime-rdp", "rdp-1")];
     storeMocks.terminalState.runtimes = {
       "runtime-rdp": {
         runtime_session_id: "runtime-rdp",
@@ -3199,29 +2833,7 @@ describe("AppShell", () => {
         updated_at_ms: 1,
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1")];
     const view = render(<AppShell />);
     const monitorButton = view.container.querySelector('.zt-terminal-tools [aria-label="资源监控"]') as HTMLButtonElement;
 
@@ -3244,31 +2856,7 @@ describe("AppShell", () => {
   });
 
   it("duplicates the clicked saved connection into a new adjacent pane tab", async () => {
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "生产机",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "生产机",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "生产机",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-              connection_source: "saved_session",
-              path: "/srv/app",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("生产机", "runtime-1", "session-1", { connection_source: "saved_session", path: "/srv/app" })];
     const view = render(<AppShell />);
 
     await act(async () => {
@@ -3451,29 +3039,7 @@ describe("AppShell", () => {
         ssh_options: { tunnels: [] },
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1")];
     const view = render(<AppShell />);
     const tunnelButton = view.container.querySelector('.zt-terminal-tools [aria-label="SSH 隧道"]') as HTMLButtonElement;
 
@@ -3497,29 +3063,7 @@ describe("AppShell", () => {
     expect(view.container.textContent).toContain("127.0.0.1:8080");
     expect(view.container.textContent).toContain("手动打开");
 
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 B",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 B",
-          runtime_session_id: "runtime-2",
-          saved_session_id: "session-2",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 B",
-              runtime_session_id: "runtime-2",
-              saved_session_id: "session-2",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 B", "runtime-2", "session-2")];
 
     await act(async () => {
       view.rerender(<AppShell />);
@@ -3744,30 +3288,7 @@ describe("AppShell", () => {
         },
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-              connection_source: "saved_session",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1", { connection_source: "saved_session" })];
     const view = render(<AppShell />);
     const containerButton = view.container.querySelector('.zt-terminal-tools [aria-label="SSH 容器"]') as HTMLButtonElement;
 
@@ -3858,29 +3379,7 @@ describe("AppShell", () => {
         },
       },
     ];
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "开发机 A",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "开发机 A",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "开发机 A",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("开发机 A", "runtime-1", "session-1")];
 
     const view = render(<AppShell />);
 
@@ -3890,29 +3389,7 @@ describe("AppShell", () => {
   });
 
   it("adds a terminal tab in the active pane before opening a session when the current tab is connected", async () => {
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "172.16.41.180",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "172.16.41.180",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "172.16.41.180",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("172.16.41.180", "runtime-1", "session-1")];
     const view = render(<AppShell />);
 
     await clickButton(view.container, "会话");
@@ -3930,29 +3407,7 @@ describe("AppShell", () => {
   });
 
   it("binds an asynchronously opened SSH session to the pane tab chosen before focus changes", async () => {
-    storeMocks.terminalLayoutState.tabs = [
-      {
-        id: "tab-1",
-        title: "172.16.41.180",
-        active_pane_id: "pane-1",
-        root: {
-          kind: "leaf",
-          id: "pane-1",
-          title: "172.16.41.180",
-          runtime_session_id: "runtime-1",
-          saved_session_id: "session-1",
-          active_terminal_tab_id: "pane-1-tab-1",
-          terminal_tabs: [
-            {
-              id: "pane-1-tab-1",
-              title: "172.16.41.180",
-              runtime_session_id: "runtime-1",
-              saved_session_id: "session-1",
-            },
-          ],
-        },
-      },
-    ];
+    storeMocks.terminalLayoutState.tabs = [singlePaneTab("172.16.41.180", "runtime-1", "session-1")];
     storeMocks.addPaneTab.mockReturnValueOnce({
       id: "pane-1-tab-2",
       title: "新建终端",

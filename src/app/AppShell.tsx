@@ -28,32 +28,22 @@ import { openSavedSessionTarget } from "./savedSessionActions";
 import { visibleRightTools, type ActiveConnectionKind, type RightTool } from "./rightTools";
 import { useAppShortcutKeys } from "./useAppShortcutKeys";
 import { useAppTextInputDialog } from "./useAppTextInputDialog";
+import { useAgentSidebarController } from "./useAgentSidebarController";
+import { useSshTunnelAndContainerController } from "./useSshTunnelAndContainerController";
 import {
   DEFAULT_EXTERNAL_SSH_OPTIONS,
-  EMPTY_CONTAINER_PANEL_STATE,
   EMPTY_FILE_PANEL_STATE,
   EMPTY_HISTORY_PANEL_STATE,
   EMPTY_MCP_PANEL_STATE,
   EMPTY_TRANSFER_PANEL_STATE,
   readString,
-  savedSessionDraftWithSshOptions,
   waitForUiTurn,
-  type ActiveSshTunnelTarget,
   type ConnectionDialogTarget,
   type LeftTool,
-  type PendingSshTunnelDelete,
-  type SshTunnelEditorState,
   type TransferConflictDialogState,
   type ZtermToolActionEvent,
 } from "./appShellModel";
 import { ZtCenteredPageLayout, ZtConfirmDialog, ZtInlineError } from "../components/ZtUi";
-import {
-  agentCliLabels,
-  closeAgentCodex,
-  openAgentCodex,
-  type AgentCli,
-  type AgentCodexSession,
-} from "../features/ai/agentCodexApi";
 import { useActiveAgentTerminalSync } from "../features/ai/useActiveAgentTerminalSync";
 import { setMcpAffectedDomainsHandler, useMcpStore } from "../features/ai/mcpStore";
 import { FileTransferDialog } from "../features/files/FileTransferDialog";
@@ -65,16 +55,14 @@ import { resolveHistoryScope } from "../features/history/historyScopeModel";
 import { useHistoryStore } from "../features/history/historyStore";
 import { LOCAL_SERVER_INFO_TARGET_ID } from "../features/monitor/serverInfoApi";
 import { SessionTree } from "../features/sessions/SessionTree";
-import { emptySshTunnel } from "../features/sessions/sshSessionModel";
 import { useSessionStore } from "../features/sessions/sessionStore";
-import type { SavedSession, SshOptions, SshTunnel } from "../features/sessions/types";
+import type { SavedSession, SshOptions } from "../features/sessions/types";
 import { SettingsPage } from "../features/settings/SettingsPage";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { applyAppSettings, subscribeSystemThemeChange } from "../features/settings/applyAppSettings";
 import { useDomI18n } from "../features/settings/domI18n";
 import { t } from "../features/settings/i18n";
 import { useSettingsStore } from "../features/settings/settingsStore";
-import { listSshContainers, startSshContainer, type SshContainerInfo } from "../features/terminal/sshContainerApi";
 import {
   externalSshChannelPolicy,
   externalSshHostServiceTarget,
@@ -82,7 +70,6 @@ import {
   isExternalSessionId,
   takePendingExternalLaunches,
   takePendingExternalLocalLaunches,
-  updateExternalSshOptions,
   type ExternalSshLaunchEvent,
 } from "../features/terminal/externalLaunchApi";
 import { useTerminalStore, type RuntimeSessionInfo } from "../features/terminal/terminalStore";
@@ -94,44 +81,9 @@ import {
 } from "../features/terminal-layout/terminalLayoutLayout";
 import { isReusableConnectionTab } from "../features/terminal-layout/terminalLayoutShellModel";
 import { useTerminalLayoutStore } from "../features/terminal-layout/terminalLayoutStore";
-import type { PaneNode, TerminalLayoutTab } from "../features/terminal-layout/types";
 import { listenTauri } from "../lib/tauriClient";
 import { pickStoreKeys } from "../lib/pickStoreKeys";
-import { fallbackOnlyErrorMessage, unknownErrorMessage } from "../lib/unknownErrorMessage";
-
-async function stopAgentCodexSession(session: AgentCodexSession) {
-  await closeAgentCodex(session);
-}
-
-function agentConnectionKey(
-  savedSessionId: string | null,
-  runtimeSessionId: string | null,
-  isContainerConnection = false,
-) {
-  if (savedSessionId && !isContainerConnection) return `connection:${savedSessionId}`;
-  return runtimeSessionId ? `runtime:${runtimeSessionId}` : null;
-}
-
-function collectLiveAgentConnectionKeys(tabs: TerminalLayoutTab[]) {
-  const keys = new Set<string>();
-  const visit = (node: PaneNode) => {
-    if (node.kind === "split") {
-      visit(node.first);
-      visit(node.second);
-      return;
-    }
-    for (const terminalTab of getLeafTerminalTabs(node)) {
-      const key = agentConnectionKey(
-        terminalTab.saved_session_id,
-        terminalTab.runtime_session_id,
-        terminalTab.connection_source === "ssh_container",
-      );
-      if (key) keys.add(key);
-    }
-  };
-  tabs.forEach((tab) => visit(tab.root));
-  return keys;
-}
+import { fallbackOnlyErrorMessage } from "../lib/unknownErrorMessage";
 
 function useLatestRef<T>(value: T) {
   const ref = useRef(value);
@@ -172,14 +124,6 @@ export function AppShell() {
   const [viewMode, setViewMode] = useState<"workbench" | "settings">("workbench");
   const [activeLeftTool, setActiveLeftTool] = useState<LeftTool | null>(null);
   const [activeTool, setActiveTool] = useState<RightTool | null>(null);
-  const [agentSessionsByConnectionKey, setAgentSessionsByConnectionKey] = useState<Record<string, AgentCodexSession>>({});
-  const agentSessionsRef = useRef<Record<string, AgentCodexSession>>({});
-  const agentOpenPromisesRef = useRef<Map<string, Promise<AgentCodexSession | null>>>(new Map());
-  const agentStoppingSessionIdsRef = useRef<Set<string>>(new Set());
-  const [agentOpeningClis, setAgentOpeningClis] = useState<Record<string, AgentCli>>({});
-  const [agentOpenError, setAgentOpenError] = useState<string | null>(null);
-  const previousAgentConnectionKeyRef = useRef<string | null>(null);
-  const [containerPanelState, setContainerPanelState] = useState(EMPTY_CONTAINER_PANEL_STATE);
   const [externalSshSessions, setExternalSshSessions] = useState<Record<string, ExternalSshLaunchEvent>>({});
   const { textInputDialog, requestTextInput, resolveTextInputDialog } = useAppTextInputDialog();
   const [transferConflictDialog, setTransferConflictDialog] = useState<TransferConflictDialogState | null>(null);
@@ -187,10 +131,6 @@ export function AppShell() {
   const [connectionDialogError, setConnectionDialogError] = useState<string | null>(null);
   const [connectionOpening, setConnectionOpening] = useState(false);
   const [externalSshOptionsById, setExternalSshOptionsById] = useState<Record<string, SshOptions>>({});
-  const [externalSshTunnelEditor, setExternalSshTunnelEditor] = useState<string | null>(null);
-  const [sshTunnelEditor, setSshTunnelEditor] = useState<SshTunnelEditorState | null>(null);
-  const [pendingSshTunnelDelete, setPendingSshTunnelDelete] = useState<PendingSshTunnelDelete | null>(null);
-  const [sshTunnelNeedsReconnectBySessionId, setSshTunnelNeedsReconnectBySessionId] = useState<Record<string, boolean>>({});
   const syncChannel = useSyncInputStore((state) => state.channel);
   const createSyncChannel = useSyncInputStore((state) => state.createChannel);
   const retainSyncChannelMembers = useSyncInputStore((state) => state.retainMembers);
@@ -283,18 +223,6 @@ export function AppShell() {
       ? activeSavedSession.ssh_options?.container?.enabled === true
       : activeExternalSshOptions?.container?.enabled === true && activeExternalSshMultiChannel;
   const activeRuntimeSessionId = activePaneTab?.runtime_session_id ?? null;
-  const containerTargetKey = `${activeSshSessionId ?? ""}:${activeRuntimeSessionId ?? ""}:${activePaneTab?.id ?? ""}:${activeExternalSshOptions?.container?.runtime ?? activeSavedSession?.ssh_options?.container?.runtime ?? ""}`;
-  const containerTargetKeyRef = useLatestRef(containerTargetKey);
-  const containerStartPendingRef = useRef(false);
-  const activeAgentConnectionKey = agentConnectionKey(
-    activeSavedSessionId,
-    activeRuntimeSessionId,
-    activePaneTab?.connection_source === "ssh_container",
-  );
-  const activeAgentSession = activeAgentConnectionKey
-    ? (agentSessionsByConnectionKey[activeAgentConnectionKey] ?? null)
-    : null;
-  const activeAgentConnectionKeyRef = useLatestRef(activeAgentConnectionKey);
   const terminalRuntimes = useTerminalStore((state) => state.runtimes);
   const sessionById = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
   const syncChannelCandidates = useMemo(
@@ -309,14 +237,15 @@ export function AppShell() {
       }),
     [tabs, terminalRuntimes, sessionById, externalSshSessions],
   );
-  const bindTerminalEvents = useTerminalStore((state) => state.bindTerminalEvents);
-  const openTerminal = useTerminalStore((state) => state.openTerminal);
-  const openSshContainerTerminal = useTerminalStore((state) => state.openSshContainerTerminal);
-  const enterSshContainerRuntime = useTerminalStore((state) => state.enterSshContainerRuntime);
-  const openDefaultLocalTerminal = useTerminalStore((state) => state.openDefaultLocalTerminal);
-  const closeTerminal = useTerminalStore((state) => state.closeTerminal);
-  const forgetTerminalRuntime = useTerminalStore((state) => state.forgetTerminalRuntime);
-  const writeTerminal = useTerminalStore((state) => state.writeTerminal);
+  const {
+    bindTerminalEvents, openTerminal, openSshContainerTerminal, enterSshContainerRuntime,
+    openDefaultLocalTerminal, closeTerminal, forgetTerminalRuntime, writeTerminal,
+  } = useTerminalStore(
+    useShallow((state) => pickStoreKeys(state, [
+      "bindTerminalEvents", "openTerminal", "openSshContainerTerminal", "enterSshContainerRuntime",
+      "openDefaultLocalTerminal", "closeTerminal", "forgetTerminalRuntime", "writeTerminal",
+    ])),
+  );
   const activeRuntimeInfo = useTerminalStore((state) =>
     activeRuntimeSessionId ? (state.runtimes[activeRuntimeSessionId] ?? null) : null,
   );
@@ -337,10 +266,6 @@ export function AppShell() {
       activeRuntimeInfo?.kind === "ssh_container")
       ? activeRuntimeSessionId
       : null;
-  const canStartActiveAgent = Boolean(
-    activeAgentConnectionKey && activeRuntimeSessionId && activePaneTab &&
-      activeRuntimeInfo?.kind !== "rdp_placeholder" && activeSavedSession?.type !== "rdp",
-  );
   const activeAgentTargetLabel = activeAgentRuntimeSessionId
     ? activeSavedSession?.name?.trim()
       || activeExternalSshSession?.name?.trim()
@@ -348,6 +273,29 @@ export function AppShell() {
       || activePaneTab?.title?.trim()
       || null
     : null;
+  const {
+    agentSessionsByConnectionKey,
+    activeAgentConnectionKey,
+    activeAgentSession,
+    agentOpeningClis,
+    agentOpenError,
+    setAgentOpenError,
+    canStartActiveAgent,
+    startActiveAgent,
+    restartActiveAgentCodex,
+    closeActiveAgentCodex,
+  } = useAgentSidebarController({
+    tabs,
+    terminalRuntimes,
+    activePaneTab,
+    activeSavedSessionId,
+    activeSavedSession,
+    activeRuntimeSessionId,
+    activeRuntimeInfo,
+    activeAgentTargetLabel,
+    forgetTerminalRuntime,
+    setActiveTool,
+  });
   const activeConnectionKind: ActiveConnectionKind = (() => {
     if (!activeRuntimeSessionId || activePaneTab?.connection_source === "ssh_container") return "none";
     if (activeExternalSshSession) {
@@ -411,40 +359,6 @@ export function AppShell() {
       activePaneTab?.connection_source === "default_local" || activePaneTab?.connection_source === "external_local"
       ? null : activeAgentRuntimeSessionId,
   );
-
-  useEffect(() => {
-    if (previousAgentConnectionKeyRef.current === activeAgentConnectionKey) return;
-    previousAgentConnectionKeyRef.current = activeAgentConnectionKey;
-    setAgentOpenError(null);
-    setActiveTool((current) => {
-      if (activeAgentConnectionKey && agentSessionsByConnectionKey[activeAgentConnectionKey]) return "agent";
-      return current === "agent" ? null : current;
-    });
-  }, [activeAgentConnectionKey, agentSessionsByConnectionKey]);
-
-  useEffect(() => {
-    const liveConnectionKeys = collectLiveAgentConnectionKeys(tabs);
-    const removed = Object.entries(agentSessionsByConnectionKey).filter(([connectionKey]) => !liveConnectionKeys.has(connectionKey));
-    if (removed.length === 0) return;
-    for (const [, session] of removed) {
-      void stopAgentCodexSessionAndForgetRuntime(session).catch(() => undefined);
-    }
-    const next = Object.fromEntries(Object.entries(agentSessionsRef.current).filter(([connectionKey]) => liveConnectionKeys.has(connectionKey)));
-    agentSessionsRef.current = next;
-    setAgentSessionsByConnectionKey(next);
-  }, [agentSessionsByConnectionKey, tabs]);
-
-  useEffect(() => {
-    const exited = Object.entries(agentSessionsByConnectionKey).filter(([, session]) =>
-      !terminalRuntimes[session.runtime.runtime_session_id] &&
-      !agentStoppingSessionIdsRef.current.has(session.agent_session_id),
-    );
-    if (exited.length === 0) return;
-    for (const [connectionKey, session] of exited) {
-      removeAgentCodexSession(connectionKey, session);
-      void stopAgentCodexSessionAndForgetRuntime(session).catch(() => undefined);
-    }
-  }, [agentSessionsByConnectionKey, terminalRuntimes]);
 
   const syncChannelCandidateKey = syncChannelCandidates
     .map((candidate) => `${candidate.id}:${candidate.runtimeSessionId}:${candidate.host}`)
@@ -586,24 +500,6 @@ export function AppShell() {
       setActiveTool(null);
     }
   }, [activeConnectionKind, activeTool]);
-
-  useEffect(() => {
-    if (activeTool !== "containers") return undefined;
-    if (!activeSshContainersEnabled || !activeSshSessionId) {
-      setContainerPanelState(EMPTY_CONTAINER_PANEL_STATE);
-      return undefined;
-    }
-
-    let cancelled = false;
-    void loadSshContainers(
-      activeSshSessionId,
-      isExternalSessionId(activeSshSessionId) ? activeRuntimeSessionId : null,
-      () => cancelled,
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [activeRuntimeSessionId, activeSshContainersEnabled, activeSshSessionId, activeTool]);
 
   useEffect(() => {
     if (activeTool !== "history") {
@@ -1037,400 +933,6 @@ export function AppShell() {
     setActiveTool("agent");
   }
 
-  function removeAgentCodexSession(connectionKey: string, expectedSession?: AgentCodexSession) {
-    if (expectedSession && agentSessionsRef.current[connectionKey] !== expectedSession) return;
-    const next = Object.fromEntries(
-      Object.entries(agentSessionsRef.current).filter(([currentConnectionKey]) => currentConnectionKey !== connectionKey),
-    );
-    agentSessionsRef.current = next;
-    setAgentSessionsByConnectionKey(next);
-  }
-
-  async function stopAgentCodexSessionAndForgetRuntime(session: AgentCodexSession) {
-    agentStoppingSessionIdsRef.current.add(session.agent_session_id);
-    let stopped = false;
-    try {
-      await stopAgentCodexSession(session);
-      stopped = true;
-    } finally {
-      if (stopped) forgetTerminalRuntime(session.runtime.runtime_session_id);
-      agentStoppingSessionIdsRef.current.delete(session.agent_session_id);
-    }
-  }
-
-  function setAgentConnectionOpening(connectionKey: string, cli: AgentCli | null) {
-    setAgentOpeningClis((current) => {
-      if (cli) return { ...current, [connectionKey]: cli };
-      if (!current[connectionKey]) return current;
-      const { [connectionKey]: _removed, ...next } = current;
-      return next;
-    });
-  }
-
-  function setAgentOpenErrorForConnection(connectionKey: string, error: string | null) {
-    if (activeAgentConnectionKeyRef.current === connectionKey) setAgentOpenError(error);
-  }
-
-  function isAgentConnectionLive(connectionKey: string) {
-    return collectLiveAgentConnectionKeys(useTerminalLayoutStore.getState().tabs).has(connectionKey);
-  }
-
-  function openAgentCodexForConnection(
-    connectionKey: string,
-    request: Parameters<typeof openAgentCodex>[0],
-  ) {
-    const existing = agentSessionsRef.current[connectionKey];
-    if (existing) return Promise.resolve(existing);
-    const opening = agentOpenPromisesRef.current.get(connectionKey);
-    if (opening) return opening;
-
-    setAgentConnectionOpening(connectionKey, request.cli);
-    let operation: Promise<AgentCodexSession | null>;
-    operation = openAgentCodex(request)
-      .then(async (session) => {
-        if (!isAgentConnectionLive(connectionKey)) {
-          await stopAgentCodexSessionAndForgetRuntime(session).catch(() => undefined);
-          return null;
-        }
-        useTerminalStore.setState((state) => ({
-          runtimes: {
-            ...state.runtimes,
-            [session.runtime.runtime_session_id]: session.runtime,
-          },
-        }));
-        const next = { ...agentSessionsRef.current, [connectionKey]: session };
-        agentSessionsRef.current = next;
-        setAgentSessionsByConnectionKey(next);
-        return session;
-      })
-      .finally(() => {
-        if (agentOpenPromisesRef.current.get(connectionKey) === operation) {
-          agentOpenPromisesRef.current.delete(connectionKey);
-        }
-        setAgentConnectionOpening(connectionKey, null);
-      });
-    agentOpenPromisesRef.current.set(connectionKey, operation);
-    return operation;
-  }
-
-  async function startActiveAgent(cli: AgentCli) {
-    if (!canStartActiveAgent || !activeAgentConnectionKey || !activeRuntimeSessionId || !activePaneTab) {
-      setAgentOpenError("请先打开一个可操作的终端标签页。");
-      return;
-    }
-    if (agentSessionsRef.current[activeAgentConnectionKey] || agentOpenPromisesRef.current.has(activeAgentConnectionKey)) return;
-    const connectionKey = activeAgentConnectionKey;
-    const request = {
-      tabId: activePaneTab.id,
-      targetRuntimeSessionId: activeRuntimeSessionId,
-      targetSavedSessionId: activeSavedSessionId,
-      targetLabel: activeAgentTargetLabel ?? (activePaneTab.title || activeSavedSession?.name || "当前终端"),
-      cli,
-    };
-    setAgentOpenErrorForConnection(connectionKey, null);
-    try {
-      await openAgentCodexForConnection(connectionKey, request);
-    } catch (error) {
-      setAgentOpenErrorForConnection(connectionKey, unknownErrorMessage(error, `${agentCliLabels[cli]} 启动失败`));
-    }
-  }
-
-  function canManageActiveAgentSession(connectionKey: string, session: AgentCodexSession) {
-    return activeAgentConnectionKeyRef.current === connectionKey &&
-      agentSessionsRef.current[connectionKey] === session &&
-      !agentOpenPromisesRef.current.has(connectionKey) &&
-      !agentStoppingSessionIdsRef.current.has(session.agent_session_id);
-  }
-
-  async function restartActiveAgentCodex() {
-    const connectionKey = activeAgentConnectionKey;
-    const previousSession = activeAgentSession;
-    if (!connectionKey || !previousSession || !canManageActiveAgentSession(connectionKey, previousSession)) return;
-    setAgentOpenErrorForConnection(connectionKey, null);
-    try {
-      await stopAgentCodexSessionAndForgetRuntime(previousSession);
-      removeAgentCodexSession(connectionKey, previousSession);
-      if (!activePaneTab || !activeRuntimeSessionId) return;
-      await openAgentCodexForConnection(connectionKey, {
-        tabId: activePaneTab.id,
-        targetRuntimeSessionId: activeRuntimeSessionId,
-        targetSavedSessionId: activeSavedSessionId,
-        targetLabel: activeAgentTargetLabel ?? (activePaneTab.title || activeSavedSession?.name || previousSession.target_label),
-        cli: previousSession.cli,
-      });
-    } catch (error) {
-      setAgentOpenErrorForConnection(connectionKey, unknownErrorMessage(error, `${agentCliLabels[previousSession.cli]} 重启失败`));
-    }
-  }
-
-  async function closeActiveAgentCodex() {
-    const connectionKey = activeAgentConnectionKey;
-    const session = activeAgentSession;
-    if (!connectionKey || !session || !canManageActiveAgentSession(connectionKey, session)) return;
-    setAgentOpenErrorForConnection(connectionKey, null);
-    try {
-      await stopAgentCodexSessionAndForgetRuntime(session);
-      removeAgentCodexSession(connectionKey, session);
-      if (activeAgentConnectionKeyRef.current === connectionKey) setActiveTool(null);
-    } catch (error) {
-      setAgentOpenErrorForConnection(connectionKey, unknownErrorMessage(error, `${agentCliLabels[session.cli]} 关闭失败`));
-    }
-  }
-
-  async function loadSshContainers(
-    savedSessionId: string,
-    runtimeSessionId: string | null = null,
-    isCancelled: () => boolean = () => false,
-  ) {
-    setContainerPanelState((current) => ({ ...current, loading: true, error: null }));
-    try {
-      const items = isExternalSessionId(savedSessionId)
-        ? await listSshContainers(savedSessionId, { runtimeSessionId })
-        : await listSshContainers(savedSessionId);
-      if (isCancelled()) return;
-      setContainerPanelState({ items, loading: false, error: null });
-    } catch (error) {
-      if (isCancelled()) return;
-      setContainerPanelState({
-        items: [],
-        loading: false,
-        error: isExternalSessionId(savedSessionId)
-          ? unknownErrorMessage(error, "加载容器失败", { blankStringFallback: true, objectMessage: true })
-          : fallbackOnlyErrorMessage(error, "加载容器失败"),
-      });
-    }
-  }
-
-  async function refreshActiveSshContainers() {
-    if (!activeSshContainersEnabled || !activeSshSessionId) {
-      setContainerPanelState(EMPTY_CONTAINER_PANEL_STATE);
-      return;
-    }
-    await loadSshContainers(
-      activeSshSessionId,
-      isExternalSessionId(activeSshSessionId) ? activeRuntimeSessionId : null,
-    );
-  }
-
-  async function changeExternalContainerRuntime(runtime: string) {
-    if (!activeExternalSshSession || !activeExternalSshOptions) return;
-    const nextOptions: SshOptions = {
-      ...activeExternalSshOptions,
-      container: {
-        ...(activeExternalSshOptions.container ?? DEFAULT_EXTERNAL_SSH_OPTIONS.container!),
-        enabled: true,
-        runtime,
-      },
-    };
-    try {
-      const savedOptions = await updateExternalSshOptions(activeExternalSshSession.id, nextOptions);
-      setExternalSshOptionsById((current) => ({ ...current, [activeExternalSshSession.id]: savedOptions }));
-      await loadSshContainers(activeExternalSshSession.id, activeRuntimeSessionId);
-    } catch (error) {
-      setTerminalError(fallbackOnlyErrorMessage(error, "更新临时 SSH 容器类型失败"));
-    }
-  }
-
-  async function saveExternalTunnelOptions(sessionId: string, options: SshOptions) {
-    try {
-      const savedOptions = await updateExternalSshOptions(sessionId, options);
-      setExternalSshOptionsById((current) => ({ ...current, [sessionId]: savedOptions }));
-      setSshTunnelNeedsReconnectBySessionId((current) => ({ ...current, [sessionId]: true }));
-      setExternalSshTunnelEditor(null);
-    } catch (error) {
-      setTerminalError(fallbackOnlyErrorMessage(error, "保存临时 SSH 隧道失败"));
-    }
-  }
-
-  function activeSshTunnelTarget(): ActiveSshTunnelTarget | null {
-    if (!activeSshSessionId) return null;
-    if (activeSavedSession?.type === "ssh") {
-      return {
-        sessionId: activeSavedSession.id,
-        savedSession: activeSavedSession,
-        baseOptions: activeSavedSession.ssh_options ?? {},
-        host: activeSavedSession.host,
-        hostServiceTargetHost: activeSavedSession.host,
-        external: false,
-      };
-    }
-    if (activeExternalSshSession) {
-      return {
-        sessionId: activeExternalSshSession.id,
-        savedSession: null,
-        baseOptions: activeExternalSshOptions ?? DEFAULT_EXTERNAL_SSH_OPTIONS,
-        host: activeExternalSshSession.host,
-        hostServiceTargetHost: externalSshHostServiceTarget(activeExternalSshSession),
-        external: true,
-      };
-    }
-    return null;
-  }
-
-  function openActiveSshTunnelEditor(mode: "create" | "edit", index: number | null = null) {
-    const target = activeSshTunnelTarget();
-    if (!target) return;
-    const tunnels = target.baseOptions.tunnels ?? [];
-    const selectedTunnel = mode === "edit" && index !== null ? tunnels[index] : null;
-    if (mode === "edit" && !selectedTunnel) return;
-    const initialTunnel = selectedTunnel ?? {
-      ...emptySshTunnel("host_service"),
-      remote_host: target.hostServiceTargetHost,
-    };
-    setSshTunnelEditor({
-      ...target,
-      mode,
-      index: mode === "edit" ? index : null,
-      tunnel: initialTunnel,
-    });
-  }
-
-  function requestDeleteActiveSshTunnel(index: number) {
-    const target = activeSshTunnelTarget();
-    const tunnel = target?.baseOptions.tunnels?.[index];
-    if (!target || !tunnel) return;
-    setPendingSshTunnelDelete({ ...target, index, tunnel });
-  }
-
-  async function persistSshTunnelChanges(target: ActiveSshTunnelTarget, tunnels: SshTunnel[]) {
-    const options = { ...target.baseOptions, tunnels };
-    if (target.external) {
-      const savedOptions = await updateExternalSshOptions(target.sessionId, options);
-      setExternalSshOptionsById((current) => ({ ...current, [target.sessionId]: savedOptions }));
-    } else {
-      if (!target.savedSession) throw new Error("SSH 会话不存在");
-      await saveSession(savedSessionDraftWithSshOptions(target.savedSession, options));
-    }
-    setSshTunnelNeedsReconnectBySessionId((current) => ({ ...current, [target.sessionId]: true }));
-  }
-
-  async function saveSshTunnel(tunnel: SshTunnel) {
-    const editor = sshTunnelEditor;
-    if (!editor) return;
-    const tunnels = [...(editor.baseOptions.tunnels ?? [])];
-    if (editor.mode === "create") {
-      tunnels.push(tunnel);
-    } else if (editor.index !== null) {
-      tunnels[editor.index] = tunnel;
-    }
-    try {
-      await persistSshTunnelChanges(editor, tunnels);
-      setSshTunnelEditor(null);
-    } catch (error) {
-      setTerminalError(fallbackOnlyErrorMessage(error, "保存 SSH 隧道失败"));
-    }
-  }
-
-  async function confirmDeleteSshTunnel() {
-    const pending = pendingSshTunnelDelete;
-    if (!pending) return;
-    try {
-      const tunnels = (pending.baseOptions.tunnels ?? []).filter((_, index) => index !== pending.index);
-      await persistSshTunnelChanges(pending, tunnels);
-      setPendingSshTunnelDelete(null);
-    } catch (error) {
-      setTerminalError(fallbackOnlyErrorMessage(error, "删除 SSH 隧道失败"));
-    }
-  }
-
-  function reconnectActiveSsh() {
-    if (!activePaneTab?.runtime_session_id || !activePaneTab.saved_session_id) return;
-    void terminalActions.reconnectTerminal(
-      activeTab?.active_pane_id ?? "",
-      activePaneTab.id,
-      activePaneTab.saved_session_id,
-      activePaneTab.runtime_session_id,
-    );
-    setSshTunnelNeedsReconnectBySessionId((current) => ({
-      ...current,
-      [activePaneTab.saved_session_id as string]: false,
-    }));
-  }
-
-  async function startStoppedSshContainer(container: SshContainerInfo) {
-    if (!activeSshContainersEnabled || !activeSshSessionId || container.running || containerStartPendingRef.current) return;
-    containerStartPendingRef.current = true;
-    const sessionId = activeSshSessionId;
-    const runtimeId = isExternalSessionId(sessionId) ? activeRuntimeSessionId : null;
-    const sourceTargetKey = containerTargetKey;
-    const isCancelled = () => containerTargetKeyRef.current !== sourceTargetKey;
-    setContainerPanelState((current) => ({ ...current, error: null }));
-    try {
-      await startSshContainer(sessionId, container.id, runtimeId);
-      if (!isCancelled()) await loadSshContainers(sessionId, runtimeId, isCancelled);
-    } catch (error) {
-      if (isCancelled()) return;
-      setContainerPanelState((current) => ({
-        ...current,
-        error: unknownErrorMessage(error, "启动容器失败", { blankStringFallback: true, objectMessage: true }),
-      }));
-    } finally {
-      containerStartPendingRef.current = false;
-    }
-  }
-
-  async function enterSshContainer(container: SshContainerInfo) {
-    const terminalLayoutState = useTerminalLayoutStore.getState();
-    const latestActiveTab = terminalLayoutState.tabs.find((tab) => tab.id === terminalLayoutState.activeTabId) ?? terminalLayoutState.tabs[0];
-    const latestActivePane = latestActiveTab ? findPane(latestActiveTab.root, latestActiveTab.active_pane_id) : null;
-    const latestActiveLeaf = latestActivePane?.kind === "leaf" ? latestActivePane : null;
-    const latestActivePaneTab = latestActiveLeaf ? getActiveTerminalTab(latestActiveLeaf) : null;
-    const latestSavedSessionId = latestActivePaneTab?.saved_session_id ?? null;
-    const latestSavedSession = latestSavedSessionId
-      ? (useSessionStore.getState().sessions.find((session) => session.id === latestSavedSessionId) ?? null)
-      : null;
-    const latestExternalOptions =
-      latestSavedSessionId && isExternalSessionId(latestSavedSessionId)
-        ? (externalSshOptionsById[latestSavedSessionId] ?? DEFAULT_EXTERNAL_SSH_OPTIONS)
-        : null;
-    const latestContainerEnabled =
-      latestSavedSession?.type === "ssh"
-        ? latestSavedSession.ssh_options?.container?.enabled === true
-        : latestExternalOptions?.container?.enabled === true;
-    if (!latestActiveTab || !latestActivePaneTab || !latestContainerEnabled || !latestSavedSessionId) return;
-
-    const targetTerminalLayoutId = terminalLayoutState.activeTerminalLayoutId;
-    const targetTerminalLayoutTabId = latestActiveTab.id;
-    const targetPaneId = latestActiveTab.active_pane_id;
-    const afterPaneTabId = latestActivePaneTab.id;
-    const targetSavedSessionId = latestSavedSessionId;
-    if (isExternalSessionId(targetSavedSessionId)) {
-      const targetRuntimeSessionId = latestActivePaneTab.runtime_session_id;
-      if (!targetRuntimeSessionId) return;
-      try {
-        await enterSshContainerRuntime(targetSavedSessionId, targetRuntimeSessionId, container.id);
-      } catch (error) {
-        setTerminalError(fallbackOnlyErrorMessage(error, "进入容器失败"));
-      }
-      return;
-    }
-    const title = container.name?.trim() || container.id.slice(0, 12);
-    const targetPaneTab = addPaneTabAfter(targetPaneId, afterPaneTabId);
-    setTerminalError(null);
-    updatePaneTerminalTab(targetTerminalLayoutId, targetTerminalLayoutTabId, targetPaneId, targetPaneTab.id, {
-      title: `容器: ${title}`,
-      saved_session_id: targetSavedSessionId,
-      connection_source: "ssh_container",
-      container_target: {
-        id: container.id,
-        name: container.name?.trim() || null,
-      },
-      restore_status: "pending",
-      restore_error: null,
-    });
-    try {
-      const runtime = await openSshContainerTerminal(targetSavedSessionId, targetPaneId, container.id, container.name);
-      await bindOpenedTerminalRuntime(targetTerminalLayoutId, targetTerminalLayoutTabId, targetPaneId, targetPaneTab.id, runtime);
-    } catch (error) {
-      const message = fallbackOnlyErrorMessage(error, "进入容器失败");
-      updatePaneTerminalTab(targetTerminalLayoutId, targetTerminalLayoutTabId, targetPaneId, targetPaneTab.id, {
-        restore_status: "failed",
-        restore_error: message,
-      });
-      setTerminalError(message);
-    }
-  }
-
   function toggleLeftTool(tool: LeftTool) {
     setActiveLeftTool((current) => (current === tool ? null : tool));
   }
@@ -1462,6 +964,48 @@ export function AppShell() {
       useTerminalLayoutStore.getState().hasPaneTerminalTab(terminalLayoutId, terminalLayoutTabId, paneId, paneTabId),
     writeTerminal,
     activeRuntimeSessionId,
+  });
+
+  const {
+    containerPanelState,
+    externalSshTunnelEditor,
+    setExternalSshTunnelEditor,
+    sshTunnelEditor,
+    setSshTunnelEditor,
+    pendingSshTunnelDelete,
+    setPendingSshTunnelDelete,
+    sshTunnelNeedsReconnectBySessionId,
+    refreshActiveSshContainers,
+    changeExternalContainerRuntime,
+    saveExternalTunnelOptions,
+    openActiveSshTunnelEditor,
+    requestDeleteActiveSshTunnel,
+    saveSshTunnel,
+    confirmDeleteSshTunnel,
+    reconnectActiveSsh,
+    startStoppedSshContainer,
+    enterSshContainer,
+  } = useSshTunnelAndContainerController({
+    activeTool,
+    activeTab,
+    activePaneTab,
+    activeSavedSession,
+    activeExternalSshSession,
+    activeExternalSshOptions,
+    activeSshSessionId,
+    activeSshContainersEnabled,
+    activeRuntimeSessionId,
+    externalSshOptionsById,
+    setExternalSshOptionsById,
+    setTerminalError,
+    saveSession,
+    enterSshContainerRuntime,
+    openSshContainerTerminal,
+    addPaneTabAfter,
+    updatePaneTerminalTab,
+    bindOpenedTerminalRuntime,
+    onReconnectTerminal: (paneId, paneTabId, savedSessionId, runtimeSessionId) =>
+      terminalActions.reconnectTerminal(paneId, paneTabId, savedSessionId, runtimeSessionId),
   });
 
   useEffect(() => {
