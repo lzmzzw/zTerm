@@ -266,19 +266,21 @@ fn copy_windows_dacl(target: &[u16], partial: &[u16]) -> std::io::Result<()> {
 
 /// A staged overwrite replaces the inode, so preserve the existing regular
 /// file's ownership and mode before commit. Do not silently replace symlinks.
+/// Returns `Ok(Some(mode))` when metadata from an existing target was applied,
+/// or `Ok(None)` when the target does not exist or the policy is not overwrite.
 pub(super) async fn preserve_remote_overwrite_metadata(
     sftp: &RusshSftpSession,
     partial: &str,
     target: &str,
     policy: TransferConflictPolicy,
-) -> AppResult<()> {
+) -> AppResult<Option<u32>> {
     if !matches!(policy, TransferConflictPolicy::Overwrite) {
-        return Ok(());
+        return Ok(None);
     }
     let target_attrs = match sftp.symlink_metadata(target).await {
         Ok(attrs) => attrs,
         Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-            return Ok(())
+            return Ok(None)
         }
         Err(error) => return Err(sftp_error(error)),
     };
@@ -336,7 +338,7 @@ pub(super) async fn preserve_remote_overwrite_metadata(
             "临时文件未保留原目标权限或所有者，未发布目标文件",
         ));
     }
-    Ok(())
+    Ok(Some(mode))
 }
 
 #[cfg(windows)]

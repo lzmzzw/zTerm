@@ -23,6 +23,7 @@ mod ssh_native_tunnels;
 pub mod ssh_openssh_config;
 mod ssh_proxy_process_guard;
 pub mod ssh_terminal_service;
+pub(crate) mod ssh_transport;
 pub mod terminal_manager;
 pub mod terminal_output_dispatcher;
 pub mod terminal_output_flow;

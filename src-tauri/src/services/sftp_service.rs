@@ -1,6 +1,6 @@
 // Author: Liz
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
     io,
@@ -543,6 +543,8 @@ impl SftpService {
                     on_progress(progress_update(transferred, None))?;
                     return Ok(());
                 };
+                let mut created_dirs = HashSet::new();
+                record_remote_dir_ancestors(&mut created_dirs, &remote_root);
                 let mut stack = vec![(local_path, remote_root)];
                 while let Some((local_dir, remote_dir)) = stack.pop() {
                     transfer_checkpoint(control.as_ref()).await?;
@@ -555,9 +557,10 @@ impl SftpService {
                         let entry_metadata = entry.metadata().await?;
                         if entry_metadata.is_dir() {
                             ensure_remote_directory(&sftp, &remote_entry).await?;
+                            created_dirs.insert(remote_entry.clone());
                             stack.push((entry_path, remote_entry));
                         } else {
-                            transferred = upload_file(
+                            transferred = upload_file_with_dir_cache(
                                 &sftp,
                                 &publisher,
                                 &entry_path,
@@ -565,6 +568,7 @@ impl SftpService {
                                 conflict_policy,
                                 transferred,
                                 control.as_ref(),
+                                Some(&mut created_dirs),
                                 &mut on_progress,
                             )
                             .await?;
@@ -747,6 +751,10 @@ impl SftpService {
     {
         let source_path = required_remote_path(source_path)?;
         let destination_path = validate_destructive_remote_path(destination_path)?;
+        let same_host = source_session.id == destination_session.id
+            && source_session.host == destination_session.host
+            && source_session.port == destination_session.port
+            && source_session.username == destination_session.username;
         let source_connection = connect_sftp_for_transfer(
             source_session,
             source_all_sessions,
@@ -754,17 +762,26 @@ impl SftpService {
             control.as_ref(),
         )
         .await?;
-        let destination_connection = connect_sftp_for_transfer(
-            destination_session,
-            destination_all_sessions,
-            secrets,
-            control.as_ref(),
-        )
-        .await?;
+        let destination_connection = if same_host {
+            None
+        } else {
+            Some(
+                connect_sftp_for_transfer(
+                    destination_session,
+                    destination_all_sessions,
+                    secrets,
+                    control.as_ref(),
+                )
+                .await?,
+            )
+        };
         let source_sftp = &source_connection.sftp;
-        let destination_sftp = &destination_connection.sftp;
+        let (destination_sftp, destination_chain) = match destination_connection.as_ref() {
+            Some(connection) => (&connection.sftp, &connection.connection),
+            None => (&source_connection.sftp, &source_connection.connection),
+        };
         let (publisher, _publisher_connection) = connect_transfer_publisher(
-            &destination_connection.connection,
+            destination_chain,
             destination_session,
             destination_all_sessions,
             secrets,
@@ -783,11 +800,15 @@ impl SftpService {
                     .await?
             else {
                 source_connection.close("sftp remote copy completed").await;
-                destination_connection
-                    .close("sftp remote copy completed")
-                    .await;
+                if let Some(destination_connection) = destination_connection {
+                    destination_connection
+                        .close("sftp remote copy completed")
+                        .await;
+                }
                 return Ok(());
             };
+            let mut created_dirs = HashSet::new();
+            record_remote_dir_ancestors(&mut created_dirs, &destination_root);
             let mut stack = vec![(source_path, destination_root)];
             while let Some((source_dir, destination_dir)) = stack.pop() {
                 transfer_checkpoint(control.as_ref()).await?;
@@ -803,6 +824,7 @@ impl SftpService {
                     let destination_entry = join_remote_path(&destination_dir, &entry_name);
                     if entry.metadata().file_type().is_dir() {
                         ensure_remote_directory(destination_sftp, &destination_entry).await?;
+                        created_dirs.insert(destination_entry.clone());
                         stack.push((source_entry, destination_entry));
                     } else {
                         transferred = copy_remote_file(
@@ -814,6 +836,7 @@ impl SftpService {
                             conflict_policy,
                             transferred,
                             control.as_ref(),
+                            Some(&mut created_dirs),
                             &mut on_progress,
                         )
                         .await?;
@@ -830,6 +853,7 @@ impl SftpService {
                 conflict_policy,
                 transferred,
                 control.as_ref(),
+                None,
                 &mut on_progress,
             )
             .await?;
@@ -837,10 +861,62 @@ impl SftpService {
 
         let _ = on_progress(progress_update(transferred, None));
         source_connection.close("sftp remote copy completed").await;
-        destination_connection
-            .close("sftp remote copy completed")
-            .await;
+        if let Some(destination_connection) = destination_connection {
+            destination_connection
+                .close("sftp remote copy completed")
+                .await;
+        }
         Ok(())
+    }
+
+    pub async fn check_paths_exist(
+        &self,
+        session: &SavedSession,
+        all_sessions: &[SavedSession],
+        secrets: &dyn SshCommandSecretResolver,
+        paths: &[String],
+    ) -> AppResult<Vec<bool>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let normalized = paths
+            .iter()
+            .map(|path| required_remote_path(path))
+            .collect::<AppResult<Vec<_>>>()?;
+        for attempt in 0..SFTP_LIST_MAX_ATTEMPTS {
+            match self
+                .check_paths_exist_once(session, all_sessions, secrets, &normalized)
+                .await
+            {
+                Ok(flags) => return Ok(flags),
+                Err(error)
+                    if attempt + 1 < SFTP_LIST_MAX_ATTEMPTS
+                        && should_retry_sftp_list_error(&error) =>
+                {
+                    sleep_sftp_list_retry_delay(attempt).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("SFTP batch existence check must return from the retry loop")
+    }
+
+    async fn check_paths_exist_once(
+        &self,
+        session: &SavedSession,
+        all_sessions: &[SavedSession],
+        secrets: &dyn SshCommandSecretResolver,
+        normalized_paths: &[String],
+    ) -> AppResult<Vec<bool>> {
+        let lease = self
+            .cached_sftp_session(session, all_sessions, secrets)
+            .await?;
+        let sftp = lease.entry.sftp.lock().await;
+        check_remote_paths_exist_batched(&sftp, normalized_paths)
+            .await
+            .inspect_err(|_| {
+                self.cache.remove_key_if_entry(&lease.key, &lease.entry);
+            })
     }
 
     pub async fn check_transfer_conflicts(
@@ -860,22 +936,29 @@ impl SftpService {
             .filter(|item| item.direction == TransferDirection::Upload)
             .collect::<Vec<_>>();
         if !upload_items.is_empty() {
+            let remote_paths = upload_items
+                .iter()
+                .map(|item| required_remote_path(&item.remote_path))
+                .collect::<AppResult<Vec<_>>>()?;
             let lease = self
                 .cached_sftp_session(session, all_sessions, secrets)
                 .await?;
             let sftp = lease.entry.sftp.lock().await;
-            for item in upload_items {
-                let remote_path = required_remote_path(&item.remote_path)?;
-                match sftp.try_exists(remote_path.clone()).await {
-                    Ok(true) => conflicts.push(TransferConflict {
+            let exists_flags = check_remote_paths_exist_batched(&sftp, &remote_paths)
+                .await
+                .inspect_err(|_| {
+                    self.cache.remove_key_if_entry(&lease.key, &lease.entry);
+                })?;
+            for ((item, remote_path), exists) in upload_items
+                .into_iter()
+                .zip(remote_paths)
+                .zip(exists_flags)
+            {
+                if exists {
+                    conflicts.push(TransferConflict {
                         direction: item.direction,
                         path: remote_path,
-                    }),
-                    Ok(false) => {}
-                    Err(error) => {
-                        self.cache.remove_key_if_entry(&lease.key, &lease.entry);
-                        return Err(AppError::sftp(error.to_string()));
-                    }
+                    });
                 }
             }
         }
@@ -2112,6 +2195,207 @@ mod tests {
         assert!(validate_destructive_local_path(root).is_err());
         assert!(validate_destructive_local_path("relative/file.txt").is_err());
     }
+
+    #[tokio::test]
+    async fn batched_conflict_check_reads_each_parent_directory_once_and_falls_back_on_denied() {
+        use russh_sftp::protocol::{Attrs, File, Handle, Name, Status, StatusCode};
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct BatchCheckServer {
+            dirs: Arc<StdMutex<HashMap<String, Vec<String>>>>,
+            denied_dirs: Arc<StdMutex<HashSet<String>>>,
+            existing_paths: Arc<StdMutex<HashSet<String>>>,
+            opendir_calls: Arc<AtomicUsize>,
+            stat_calls: Arc<AtomicUsize>,
+            dir_cursors: Arc<StdMutex<HashMap<String, bool>>>,
+        }
+
+        impl russh_sftp::server::Handler for BatchCheckServer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+                self.opendir_calls.fetch_add(1, Ordering::SeqCst);
+                if self.denied_dirs.lock().unwrap().contains(&path) {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                if !self.dirs.lock().unwrap().contains_key(&path) {
+                    return Err(StatusCode::NoSuchFile);
+                }
+                let handle = format!("dir:{id}:{path}");
+                self.dir_cursors
+                    .lock()
+                    .unwrap()
+                    .insert(handle.clone(), false);
+                Ok(Handle { id, handle })
+            }
+            async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+                let mut cursors = self.dir_cursors.lock().unwrap();
+                let consumed = cursors.get_mut(&handle).ok_or(StatusCode::Failure)?;
+                if *consumed {
+                    return Err(StatusCode::Eof);
+                }
+                *consumed = true;
+                let path = handle.splitn(3, ':').nth(2).unwrap_or("");
+                let names = self
+                    .dirs
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(Name {
+                    id,
+                    files: names.into_iter().map(File::dummy).collect(),
+                })
+            }
+            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat_calls.fetch_add(1, Ordering::SeqCst);
+                if self.existing_paths.lock().unwrap().contains(&path) {
+                    Ok(Attrs {
+                        id,
+                        attrs: super::FileAttributes::default(),
+                    })
+                } else {
+                    Err(StatusCode::NoSuchFile)
+                }
+            }
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat(id, path).await
+            }
+            async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+                self.dir_cursors.lock().unwrap().remove(&handle);
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+        }
+
+        let server = BatchCheckServer::default();
+        {
+            let mut dirs = server.dirs.lock().unwrap();
+            dirs.insert("/dir_a".into(), vec!["a0.txt".into(), "a2.txt".into()]);
+            dirs.insert("/dir_b".into(), vec!["b1.txt".into()]);
+        }
+        server.denied_dirs.lock().unwrap().insert("/secret".into());
+        server
+            .existing_paths
+            .lock()
+            .unwrap()
+            .insert("/secret/hidden.txt".into());
+
+        let (client, peer) = tokio::io::duplex(65536);
+        russh_sftp::server::run(peer, server.clone()).await;
+        let sftp = super::RusshSftpSession::new(client).await.unwrap();
+
+        let paths = vec![
+            "/dir_a/a0.txt".to_string(),
+            "/dir_a/a1.txt".to_string(),
+            "/dir_a/a2.txt".to_string(),
+            "/dir_b/b0.txt".to_string(),
+            "/dir_b/b1.txt".to_string(),
+            "/missing_dir/x.txt".to_string(),
+            "/missing_dir/y.txt".to_string(),
+            "/secret/hidden.txt".to_string(),
+            "/secret/absent.txt".to_string(),
+        ];
+
+        let results = super::check_remote_paths_exist_batched(&sftp, &paths)
+            .await
+            .expect("batched check should succeed");
+
+        assert_eq!(
+            results,
+            vec![true, false, true, false, true, false, false, true, false]
+        );
+        // 4 unique parent directories: /dir_a, /dir_b, /missing_dir, /secret
+        assert_eq!(server.opendir_calls.load(Ordering::SeqCst), 4);
+        // Only the 2 files inside the PermissionDenied /secret dir fall back to stat!
+        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 2);
+        sftp.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_remote_dir_creation_skips_already_verified_ancestors() {
+        use russh_sftp::protocol::{Attrs, Status, StatusCode};
+        use std::collections::HashSet;
+        use std::sync::Mutex as StdMutex;
+
+        #[derive(Clone, Default)]
+        struct DirServer {
+            dirs: Arc<StdMutex<HashSet<String>>>,
+            stat_calls: Arc<AtomicUsize>,
+            mkdir_calls: Arc<AtomicUsize>,
+        }
+
+        impl russh_sftp::server::Handler for DirServer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat_calls.fetch_add(1, Ordering::SeqCst);
+                if self.dirs.lock().unwrap().contains(&path) {
+                    Ok(Attrs {
+                        id,
+                        attrs: super::FileAttributes::default(),
+                    })
+                } else {
+                    Err(StatusCode::NoSuchFile)
+                }
+            }
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat(id, path).await
+            }
+            async fn mkdir(
+                &mut self,
+                id: u32,
+                path: String,
+                _: super::FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                self.mkdir_calls.fetch_add(1, Ordering::SeqCst);
+                self.dirs.lock().unwrap().insert(path);
+                Ok(Status {
+                    id,
+                    status_code: StatusCode::Ok,
+                    error_message: String::new(),
+                    language_tag: String::new(),
+                })
+            }
+        }
+
+        let server = DirServer::default();
+        let (client, peer) = tokio::io::duplex(65536);
+        russh_sftp::server::run(peer, server.clone()).await;
+        let sftp = super::RusshSftpSession::new(client).await.unwrap();
+
+        let mut created = HashSet::new();
+        super::create_remote_dir_all_cached(&sftp, "/a/b/c", &mut created)
+            .await
+            .unwrap();
+        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 3);
+
+        // Repeat calls to the same path or sibling subdirs must skip cached ancestors!
+        super::create_remote_dir_all_cached(&sftp, "/a/b/c", &mut created)
+            .await
+            .unwrap();
+        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 3);
+
+        super::create_remote_dir_all_cached(&sftp, "/a/b/d", &mut created)
+            .await
+            .unwrap();
+        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 4);
+        sftp.close().await.unwrap();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2172,8 +2456,37 @@ async fn upload_file<F>(
     local_path: &Path,
     remote_path: &str,
     conflict_policy: TransferConflictPolicy,
+    transferred: u64,
+    control: Option<&TransferRunControl>,
+    on_progress: &mut F,
+) -> AppResult<u64>
+where
+    F: FnMut(TransferProgressUpdate) -> AppResult<()>,
+{
+    upload_file_with_dir_cache(
+        sftp,
+        publisher,
+        local_path,
+        remote_path,
+        conflict_policy,
+        transferred,
+        control,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_file_with_dir_cache<F>(
+    sftp: &RusshSftpSession,
+    publisher: &RemotePublisher,
+    local_path: &Path,
+    remote_path: &str,
+    conflict_policy: TransferConflictPolicy,
     mut transferred: u64,
     control: Option<&TransferRunControl>,
+    created_dirs: Option<&mut HashSet<String>>,
     on_progress: &mut F,
 ) -> AppResult<u64>
 where
@@ -2182,7 +2495,11 @@ where
     transfer_checkpoint(control).await?;
     let mut local = fs::File::open(local_path).await?;
     if let Some(parent) = remote_parent_path(remote_path) {
-        create_remote_dir_all(sftp, &parent).await?;
+        if let Some(created_dirs) = created_dirs {
+            create_remote_dir_all_cached(sftp, &parent, created_dirs).await?;
+        } else {
+            create_remote_dir_all(sftp, &parent).await?;
+        }
     }
     let before = local.metadata().await?;
     let file_size = before.len();
@@ -2199,7 +2516,9 @@ where
     let (partial, mut remote) = remote_partial(sftp, remote_path).await?;
     let start = transferred;
     let result = async {
-        preserve_remote_overwrite_metadata(sftp, &partial, remote_path, conflict_policy).await?;
+        let preserved_mode =
+            preserve_remote_overwrite_metadata(sftp, &partial, remote_path, conflict_policy)
+                .await?;
         let mut buffer = vec![0_u8; TRANSFER_BUFFER_SIZE];
         loop {
             transfer_checkpoint(control).await?;
@@ -2228,7 +2547,10 @@ where
         validate_local_source(&before, &local.metadata().await?, copied)?;
         validate_local_source(&before, &fs::metadata(local_path).await?, copied)?;
         finish_remote_partial(&mut remote, copied, control).await?;
-        preserve_remote_overwrite_metadata(sftp, &partial, remote_path, conflict_policy).await?;
+        if preserved_mode.is_some_and(|mode| mode & 0o7000 != 0) {
+            preserve_remote_overwrite_metadata(sftp, &partial, remote_path, conflict_policy)
+                .await?;
+        }
         transfer_checkpoint(control).await?;
         let _publish_guard = control.map(TransferRunControl::begin_publish).transpose()?;
         publisher
@@ -2382,6 +2704,7 @@ async fn copy_remote_file<F>(
     conflict_policy: TransferConflictPolicy,
     mut transferred: u64,
     control: Option<&TransferRunControl>,
+    created_dirs: Option<&mut HashSet<String>>,
     on_progress: &mut F,
 ) -> AppResult<u64>
 where
@@ -2389,7 +2712,11 @@ where
 {
     transfer_checkpoint(control).await?;
     if let Some(parent) = remote_parent_path(destination_path) {
-        create_remote_dir_all(destination_sftp, &parent).await?;
+        if let Some(created_dirs) = created_dirs {
+            create_remote_dir_all_cached(destination_sftp, &parent, created_dirs).await?;
+        } else {
+            create_remote_dir_all(destination_sftp, &parent).await?;
+        }
     }
     let mut source = source_sftp
         .open(source_path.to_string())
@@ -2419,7 +2746,7 @@ where
     let (partial, mut destination) = remote_partial(destination_sftp, destination_path).await?;
     let start = transferred;
     let result = async {
-        preserve_remote_overwrite_metadata(
+        let preserved_mode = preserve_remote_overwrite_metadata(
             destination_sftp,
             &partial,
             destination_path,
@@ -2467,13 +2794,15 @@ where
             .await
             .map_err(|e| AppError::sftp(e.to_string()))?;
         finish_remote_partial(&mut destination, copied, control).await?;
-        preserve_remote_overwrite_metadata(
-            destination_sftp,
-            &partial,
-            destination_path,
-            conflict_policy,
-        )
-        .await?;
+        if preserved_mode.is_some_and(|mode| mode & 0o7000 != 0) {
+            preserve_remote_overwrite_metadata(
+                destination_sftp,
+                &partial,
+                destination_path,
+                conflict_policy,
+            )
+            .await?;
+        }
         transfer_checkpoint(control).await?;
         let _publish_guard = control.map(TransferRunControl::begin_publish).transpose()?;
         publisher
@@ -2523,11 +2852,94 @@ async fn remove_remote_dir_recursive(sftp: &RusshSftpSession, root: &str) -> App
     Ok(())
 }
 
-async fn create_remote_dir_all(sftp: &RusshSftpSession, path: &str) -> AppResult<()> {
+/// Batch-checks existence of normalized remote paths by grouping them per unique
+/// parent directory and issuing a single `read_dir` per directory instead of one
+/// `try_exists` RTT per path. Falls back to `try_exists` for any parent whose
+/// listing is denied or for paths without a clean parent/name split.
+async fn check_remote_paths_exist_batched(
+    sftp: &RusshSftpSession,
+    normalized_paths: &[String],
+) -> AppResult<Vec<bool>> {
+    use russh_sftp::{client::error::Error as SftpError, protocol::StatusCode};
+
+    let mut exists = vec![false; normalized_paths.len()];
+    let mut by_parent: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+    let mut direct_fallback: Vec<usize> = Vec::new();
+
+    for (index, path) in normalized_paths.iter().enumerate() {
+        let trimmed = path.trim_end_matches('/');
+        let name = trimmed.rsplit('/').next().unwrap_or("");
+        if let Some(parent) = remote_parent_path(path) {
+            if !name.is_empty() && name != "." && name != ".." {
+                by_parent
+                    .entry(parent)
+                    .or_default()
+                    .push((index, name.to_string()));
+                continue;
+            }
+        }
+        direct_fallback.push(index);
+    }
+
+    for (parent, children) in by_parent {
+        match sftp.read_dir(parent).await {
+            Ok(entries) => {
+                let existing_names: HashSet<String> =
+                    entries.map(|entry| entry.file_name()).collect();
+                for (index, name) in children {
+                    exists[index] = existing_names.contains(&name);
+                }
+            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                // Parent directory does not exist, so none of its children exist.
+            }
+            Err(_) => {
+                for (index, _) in children {
+                    direct_fallback.push(index);
+                }
+            }
+        }
+    }
+
+    for index in direct_fallback {
+        exists[index] = sftp
+            .try_exists(normalized_paths[index].clone())
+            .await
+            .map_err(|error| AppError::sftp(error.to_string()))?;
+    }
+
+    Ok(exists)
+}
+
+fn record_remote_dir_ancestors(created_dirs: &mut HashSet<String>, path: &str) {
     let mut current = String::new();
     for segment in path.split('/').filter(|segment| !segment.is_empty()) {
         current.push('/');
         current.push_str(segment);
+        created_dirs.insert(current.clone());
+    }
+}
+
+async fn create_remote_dir_all(sftp: &RusshSftpSession, path: &str) -> AppResult<()> {
+    let mut visited = HashSet::new();
+    create_remote_dir_all_cached(sftp, path, &mut visited).await
+}
+
+async fn create_remote_dir_all_cached(
+    sftp: &RusshSftpSession,
+    path: &str,
+    created_dirs: &mut HashSet<String>,
+) -> AppResult<()> {
+    if created_dirs.contains(path) {
+        return Ok(());
+    }
+    let mut current = String::new();
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        current.push('/');
+        current.push_str(segment);
+        if created_dirs.contains(&current) {
+            continue;
+        }
         if !sftp
             .try_exists(current.clone())
             .await
@@ -2537,6 +2949,7 @@ async fn create_remote_dir_all(sftp: &RusshSftpSession, path: &str) -> AppResult
                 .await
                 .map_err(|error| AppError::sftp(error.to_string()))?;
         }
+        created_dirs.insert(current.clone());
     }
     Ok(())
 }

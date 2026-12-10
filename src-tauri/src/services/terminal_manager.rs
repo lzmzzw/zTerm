@@ -4,7 +4,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Child as ProcessChild,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, LockResult, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -40,8 +40,40 @@ const OUTPUT_CHUNK_BYTES: usize = 4096;
 pub struct TerminalManager {
     sessions: Mutex<HashMap<String, Arc<RuntimeSession>>>,
     infos: Mutex<HashMap<String, RuntimeSessionInfo>>,
-    output_buffers: Mutex<HashMap<String, Arc<Mutex<OutputBuffer>>>>,
+    output_buffers: Mutex<HashMap<String, Arc<OutputChannel>>>,
+    output_buffers_changed: Condvar,
     output_suppressions: Mutex<HashMap<String, OutputSuppression>>,
+}
+
+#[derive(Default)]
+struct OutputChannel {
+    state: Mutex<OutputBuffer>,
+    changed: Condvar,
+}
+
+impl OutputChannel {
+    fn lock(&self) -> LockResult<MutexGuard<'_, OutputBuffer>> {
+        self.state.lock()
+    }
+
+    fn append(&self, data: &str) -> AppResult<()> {
+        let mut buffer = self
+            .state
+            .lock()
+            .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?;
+        buffer.append(data);
+        drop(buffer);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn mark_closed(&self) {
+        if let Ok(mut buffer) = self.state.lock() {
+            buffer.closed = true;
+            drop(buffer);
+            self.changed.notify_all();
+        }
+    }
 }
 
 pub struct OpenedPtySession {
@@ -94,6 +126,7 @@ struct OutputBuffer {
     start_cursor: usize,
     end_cursor: usize,
     updated_at_ms: i64,
+    closed: bool,
 }
 
 struct OutputChunk {
@@ -754,7 +787,9 @@ impl TerminalManager {
             RuntimeSession::Placeholder => {}
         }
         if let Ok(mut buffers) = self.output_buffers.lock() {
-            buffers.remove(runtime_session_id);
+            if let Some(channel) = buffers.remove(runtime_session_id) {
+                channel.mark_closed();
+            }
         }
         if let Ok(mut suppressions) = self.output_suppressions.lock() {
             suppressions.remove(runtime_session_id);
@@ -844,18 +879,22 @@ impl TerminalManager {
 
     pub fn record_output(&self, runtime_session_id: &str, data: &str) -> AppResult<()> {
         // 全局锁只负责取得会话缓冲；追加、裁剪和读取都使用各自会话的锁。
-        let buffer = self
-            .output_buffers
-            .lock()
-            .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?
-            .entry(runtime_session_id.to_string())
-            .or_default()
-            .clone();
-        buffer
-            .lock()
-            .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?
-            .append(data);
-        Ok(())
+        let (channel, inserted) = {
+            let mut buffers = self
+                .output_buffers
+                .lock()
+                .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?;
+            let existed = buffers.contains_key(runtime_session_id);
+            let channel = buffers
+                .entry(runtime_session_id.to_string())
+                .or_default()
+                .clone();
+            (channel, !existed)
+        };
+        if inserted {
+            self.output_buffers_changed.notify_all();
+        }
+        channel.append(data)
     }
 
     pub fn begin_output_suppression(
@@ -1004,59 +1043,98 @@ impl TerminalManager {
     ) -> AppResult<Option<OutputRead>> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let quiet = Duration::from_millis(quiet_ms);
-        let mut observed_at: Option<Instant> = None;
-        let mut last_cursor = cursor;
 
-        loop {
-            let cursor_expired = self.output_cursor_is_expired(runtime_session_id, cursor)?;
-            let read = self.output_read_after_cursor(runtime_session_id, cursor, max_chars)?;
-            if cursor_expired {
-                return Ok(Some(read));
-            }
-            if read.cursor > cursor {
-                if read.cursor != last_cursor {
-                    last_cursor = read.cursor;
-                    observed_at = Some(Instant::now());
-                } else if observed_at
-                    .map(|instant| instant.elapsed() >= quiet)
-                    .unwrap_or(false)
-                {
-                    return Ok(Some(read));
-                } else if observed_at.is_none() {
-                    observed_at = Some(Instant::now());
+        let channel = {
+            let mut buffers = self
+                .output_buffers
+                .lock()
+                .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?;
+            loop {
+                if let Some(channel) = buffers.get(runtime_session_id) {
+                    break Arc::clone(channel);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(None);
+                }
+                let (next_buffers, wait_result) = self
+                    .output_buffers_changed
+                    .wait_timeout(buffers, remaining)
+                    .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?;
+                buffers = next_buffers;
+                if wait_result.timed_out() && !buffers.contains_key(runtime_session_id) {
+                    return Ok(None);
                 }
             }
+        };
 
-            if Instant::now() >= deadline {
-                return Ok((read.cursor > cursor).then_some(read));
+        let mut observed_at: Option<Instant> = None;
+        let mut last_cursor = cursor;
+        let mut buffer = channel
+            .lock()
+            .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?;
+
+        loop {
+            if cursor < buffer.start_cursor {
+                return Ok(Some(buffer.read_after(cursor, max_chars)));
             }
-            thread::sleep(Duration::from_millis(50));
+            let now = Instant::now();
+            if buffer.end_cursor > cursor {
+                if buffer.end_cursor != last_cursor {
+                    last_cursor = buffer.end_cursor;
+                    observed_at = Some(now);
+                } else if observed_at.is_none() {
+                    observed_at = Some(now);
+                }
+                if buffer.closed
+                    || observed_at
+                        .map(|instant| now.duration_since(instant) >= quiet)
+                        .unwrap_or(false)
+                {
+                    return Ok(Some(buffer.read_after(cursor, max_chars)));
+                }
+            } else if buffer.closed {
+                return Ok(None);
+            }
+
+            if now >= deadline {
+                return Ok((buffer.end_cursor > cursor)
+                    .then(|| buffer.read_after(cursor, max_chars)));
+            }
+
+            let until_deadline = deadline.saturating_duration_since(now);
+            let wait_duration = if buffer.end_cursor > cursor {
+                let quiet_deadline = observed_at.expect("observed_at recorded") + quiet;
+                until_deadline.min(quiet_deadline.saturating_duration_since(now))
+            } else {
+                until_deadline
+            };
+
+            let (next_buffer, _) = channel
+                .changed
+                .wait_timeout(buffer, wait_duration)
+                .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?;
+            buffer = next_buffer;
         }
     }
 
     fn ensure_output_buffer(&self, runtime_session_id: &str) -> AppResult<()> {
-        self.output_buffers
-            .lock()
-            .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?
-            .entry(runtime_session_id.to_string())
-            .or_default();
+        let inserted = {
+            let mut buffers = self
+                .output_buffers
+                .lock()
+                .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?;
+            let existed = buffers.contains_key(runtime_session_id);
+            buffers.entry(runtime_session_id.to_string()).or_default();
+            !existed
+        };
+        if inserted {
+            self.output_buffers_changed.notify_all();
+        }
         Ok(())
     }
 
-    fn output_cursor_is_expired(&self, runtime_session_id: &str, cursor: usize) -> AppResult<bool> {
-        let Some(buffer) = self.output_buffer(runtime_session_id)? else {
-            return Ok(false);
-        };
-        let buffer = buffer
-            .lock()
-            .map_err(|_| AppError::terminal("terminal output lock was poisoned"))?;
-        Ok(cursor < buffer.start_cursor)
-    }
-
-    fn output_buffer(
-        &self,
-        runtime_session_id: &str,
-    ) -> AppResult<Option<Arc<Mutex<OutputBuffer>>>> {
+    fn output_buffer(&self, runtime_session_id: &str) -> AppResult<Option<Arc<OutputChannel>>> {
         Ok(self
             .output_buffers
             .lock()
@@ -1524,6 +1602,53 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_millis(80),
             "max_chars truncation must not bypass the quiet window"
+        );
+    }
+
+    #[test]
+    fn condvar_output_waiter_wakes_immediately_on_append_and_close() {
+        use std::sync::Arc;
+
+        let manager = Arc::new(TerminalManager::default());
+        let runtime_id = "condvar-wake";
+        let writer = Arc::clone(&manager);
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            writer.record_output(runtime_id, "ready\n").unwrap();
+        });
+
+        let started = Instant::now();
+        let read = manager
+            .wait_for_output_read_after(runtime_id, 0, 1_000, 0, 100)
+            .expect("wait should succeed")
+            .expect("output should arrive");
+        producer.join().unwrap();
+
+        assert_eq!(read.output, "ready\n");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "condvar waiter should wake promptly after output arrives"
+        );
+
+        // Also verify closing wakes an active waiter immediately.
+        let info = manager
+            .open_rdp_placeholder("rdp-w".into(), "pane-w".into(), "W".into())
+            .unwrap();
+        let closer = Arc::clone(&manager);
+        let close_id = info.runtime_session_id.clone();
+        let close_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            closer.close(&close_id).unwrap();
+        });
+        let close_started = Instant::now();
+        let closed_read = manager
+            .wait_for_output_read_after(&info.runtime_session_id, 0, 2_000, 100, 100)
+            .expect("close should unblock waiter cleanly");
+        close_thread.join().unwrap();
+        assert!(closed_read.is_none());
+        assert!(
+            close_started.elapsed() < Duration::from_millis(300),
+            "closing a session should wake waiting readers immediately"
         );
     }
 

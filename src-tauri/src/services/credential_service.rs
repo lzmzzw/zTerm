@@ -30,10 +30,45 @@ pub trait SecretStore: Send + Sync {
     fn delete_secret(&self, credential_ref: &str) -> AppResult<()>;
 }
 
+#[derive(Default)]
+struct SecretCache {
+    entries: Mutex<HashMap<String, String>>,
+}
+
+impl SecretCache {
+    fn get(&self, credential_ref: &str) -> Option<String> {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|entries| entries.get(credential_ref).cloned())
+    }
+
+    fn insert(&self, credential_ref: String, secret: String) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(credential_ref, secret);
+        }
+    }
+
+    fn remove(&self, credential_ref: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.remove(credential_ref);
+        }
+    }
+}
+
+impl Drop for SecretCache {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.clear();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CredentialService {
     storage: Arc<SqliteStore>,
     secret_store: Arc<dyn SecretStore>,
+    cache: Arc<SecretCache>,
 }
 
 impl CredentialService {
@@ -48,6 +83,7 @@ impl CredentialService {
         Self {
             storage,
             secret_store,
+            cache: Arc::new(SecretCache::default()),
         }
     }
 
@@ -73,6 +109,7 @@ impl CredentialService {
         };
 
         self.secret_store.set_secret(&credential_ref, &secret)?;
+        self.cache.remove(&credential_ref);
         let record = upsert_credential_record(
             self.storage.as_ref(),
             &id,
@@ -88,17 +125,26 @@ impl CredentialService {
             } else {
                 let _ = self.secret_store.delete_secret(&credential_ref);
             }
+            self.cache.remove(&credential_ref);
+        } else {
+            self.cache.insert(credential_ref, secret);
         }
         record
     }
 
     pub fn read_secret(&self, credential_ref: &str) -> AppResult<String> {
         let credential_ref = required_text("凭据引用", credential_ref)?;
-        self.secret_store.get_secret(&credential_ref)
+        if let Some(cached) = self.cache.get(&credential_ref) {
+            return Ok(cached);
+        }
+        let secret = self.secret_store.get_secret(&credential_ref)?;
+        self.cache.insert(credential_ref, secret.clone());
+        Ok(secret)
     }
 
     pub fn delete_credential(&self, id: &str) -> AppResult<DeleteResult> {
         let record = get_credential_record(self.storage.as_ref(), id)?;
+        self.cache.remove(&record.credential_ref);
         match self.secret_store.delete_secret(&record.credential_ref) {
             Ok(()) | Err(AppError::NotFound(_)) => {}
             Err(error) => return Err(error),
@@ -108,6 +154,8 @@ impl CredentialService {
 
     pub fn test_credential(&self, id: &str) -> AppResult<CredentialTestResult> {
         let record = get_credential_record(self.storage.as_ref(), id)?;
+        // Always verify directly against the backing secret store, then refresh cache.
+        self.cache.remove(&record.credential_ref);
         let secret = self.read_secret(&record.credential_ref)?;
         if secret.trim().is_empty() {
             return Err(AppError::credential("凭据内容为空"));
@@ -204,4 +252,80 @@ fn normalized_id(id: Option<String>) -> Option<String> {
             Some(value)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::credential::CredentialKind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSecretStore {
+        inner: MemorySecretStore,
+        get_calls: AtomicUsize,
+    }
+
+    impl CountingSecretStore {
+        fn new() -> Self {
+            Self {
+                inner: MemorySecretStore::default(),
+                get_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SecretStore for CountingSecretStore {
+        fn set_secret(&self, credential_ref: &str, secret: &str) -> AppResult<()> {
+            self.inner.set_secret(credential_ref, secret)
+        }
+
+        fn get_secret(&self, credential_ref: &str) -> AppResult<String> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_secret(credential_ref)
+        }
+
+        fn delete_secret(&self, credential_ref: &str) -> AppResult<()> {
+            self.inner.delete_secret(credential_ref)
+        }
+    }
+
+    #[test]
+    fn secret_cache_avoids_repeated_backend_reads_and_invalidates_on_mutations() {
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let backend = Arc::new(CountingSecretStore::new());
+        let service = CredentialService::with_secret_store(store, backend.clone());
+
+        let saved = service
+            .save_credential(CredentialDraft {
+                id: Some("cred-1".into()),
+                name: "SSH".into(),
+                kind: CredentialKind::SshPassword,
+                secret: "first-secret".into(),
+            })
+            .unwrap();
+        // Save populated the cache; repeated reads (even across clones) should hit memory.
+        let cloned = service.clone();
+        assert_eq!(service.read_secret(&saved.credential_ref).unwrap(), "first-secret");
+        assert_eq!(cloned.read_secret(&saved.credential_ref).unwrap(), "first-secret");
+        assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
+
+        // Fresh service starts with cold cache -> reads backend once, then hits cache.
+        let cold_service = CredentialService::with_secret_store(
+            Arc::new(SqliteStore::open_in_memory().unwrap()),
+            backend.clone(),
+        );
+        assert_eq!(
+            cold_service.read_secret(&saved.credential_ref).unwrap(),
+            "first-secret"
+        );
+        assert_eq!(
+            cold_service.read_secret(&saved.credential_ref).unwrap(),
+            "first-secret"
+        );
+        assert_eq!(backend.get_calls.load(Ordering::SeqCst), 1);
+
+        // Delete invalidates cache.
+        service.delete_credential(&saved.id).unwrap();
+        assert!(service.read_secret(&saved.credential_ref).is_err());
+    }
 }

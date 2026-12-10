@@ -44,6 +44,7 @@ const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 5;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MCP_APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const DEFAULT_MCP_PORT: u16 = 9419;
 
@@ -572,17 +573,76 @@ pub async fn handle_http_request(
     {
         return Ok(json_response(401, json!({ "error": "unauthorized" })));
     }
+    let (body, wait_for_approval) = match parse_mcp_http_rpc_body(request)? {
+        Ok(parsed) => parsed,
+        Err(response) => return Ok(response),
+    };
+    let response = handle_json_rpc(storage, &tools, body, wait_for_approval).await?;
+    Ok(json_response(200, response))
+}
+
+fn parse_mcp_http_rpc_body(
+    request: McpHttpRequest,
+) -> AppResult<Result<(Value, bool), McpHttpResponse>> {
+    if request.path != MCP_PATH {
+        return Ok(Err(json_response(404, json!({ "error": "not_found" }))));
+    }
+    if !origin_is_allowed(header(&request.headers, "origin")) {
+        return Ok(Err(json_response(
+            403,
+            json!({ "error": "origin_forbidden" }),
+        )));
+    }
     if request.method != "POST" {
-        return Ok(json_response(405, json!({ "error": "method_not_allowed" })));
+        return Ok(Err(json_response(
+            405,
+            json!({ "error": "method_not_allowed" }),
+        )));
     }
     let body = serde_json::from_slice::<Value>(&request.body)
         .map_err(|error| AppError::ai(format!("MCP 请求不是有效 JSON: {error}")))?;
     if body.get("id").is_none() {
-        return Ok(accepted_response());
+        return Ok(Err(accepted_response()));
     }
     let wait_for_approval = !request_prefers_async(&request.headers);
-    let response = handle_json_rpc(storage, &tools, body, wait_for_approval).await?;
-    Ok(json_response(200, response))
+    Ok(Ok((body, wait_for_approval)))
+}
+
+fn mcp_json_rpc_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn parse_rpc_envelope(body: &Value) -> (Value, &str) {
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    (id, method)
+}
+
+fn check_plaintext_secret_in_args(id: &Value, arguments: &Value) -> Option<Value> {
+    mcp_contains_plaintext_secret(arguments).then(|| {
+        mcp_json_rpc_error(
+            id.clone(),
+            -32602,
+            "MCP tool arguments must not contain plaintext secrets; provide authentication in zTerm",
+        )
+    })
+}
+
+async fn finish_mcp_tool_call(
+    id: Value,
+    store: Arc<SqliteStore>,
+    tools: &AiToolService,
+    name: &str,
+    arguments: Value,
+    wait_for_approval: bool,
+) -> Value {
+    match mcp_tool_call_result(store, tools, name, arguments, wait_for_approval).await {
+        Ok(result) => mcp_json_rpc_result(id, result),
+        Err(error) => mcp_json_rpc_error(id, -32602, error),
+    }
 }
 
 async fn handle_json_rpc(
@@ -591,11 +651,7 @@ async fn handle_json_rpc(
     body: Value,
     wait_for_approval: bool,
 ) -> AppResult<Value> {
-    let id = body.get("id").cloned().unwrap_or(Value::Null);
-    let method = body
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let (id, method) = parse_rpc_envelope(&body);
     let result = match method {
         "initialize" => json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -613,56 +669,27 @@ async fn handle_json_rpc(
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| AppError::validation("MCP tools/call 缺少 name"))?;
             if !cached_mcp_tool_catalog().iter().any(|tool| tool.id == name) {
-                return Ok(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32601,
-                        "message": format!("tool not exposed by zTerm MCP: {name}")
-                    }
-                }));
+                return Ok(mcp_json_rpc_error(
+                    id,
+                    -32601,
+                    format!("tool not exposed by zTerm MCP: {name}"),
+                ));
             }
             let arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if mcp_contains_plaintext_secret(&arguments) {
-                return Ok(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": -32602,
-                        "message": "MCP tool arguments must not contain plaintext secrets; provide authentication in zTerm"
-                    }
-                }));
+            if let Some(error) = check_plaintext_secret_in_args(&id, &arguments) {
+                return Ok(error);
             }
             if let Err(message) = validate_mcp_arguments(name, &arguments) {
-                return Ok(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32602, "message": message }
-                }));
+                return Ok(mcp_json_rpc_error(id, -32602, message));
             }
-            match mcp_tool_call_result(store, tools, name, arguments, wait_for_approval).await {
-                Ok(result) => result,
-                Err(error) => {
-                    return Ok(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32602, "message": error.to_string() }
-                    }));
-                }
-            }
+            return Ok(finish_mcp_tool_call(id, store, tools, name, arguments, wait_for_approval).await);
         }
-        _ => {
-            return Ok(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": "method not found" }
-            }));
-        }
+        _ => return Ok(mcp_json_rpc_error(id, -32601, "method not found")),
     };
-    Ok(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    Ok(mcp_json_rpc_result(id, result))
 }
 
 static MCP_TOOL_CATALOG_CACHE: OnceLock<Vec<McpToolDefinition>> = OnceLock::new();
@@ -1167,15 +1194,53 @@ fn reject_unknown_mcp_keys(
 }
 
 async fn handle_connection(mut stream: TcpStream, context: McpContext) -> AppResult<()> {
-    let request = read_http_request_with_timeout(&mut stream, HTTP_REQUEST_TIMEOUT).await?;
+    let mut buffer = Vec::new();
+    let mut handled_any = false;
+    loop {
+        let timeout_duration = if handled_any {
+            HTTP_KEEP_ALIVE_IDLE_TIMEOUT
+        } else {
+            HTTP_REQUEST_TIMEOUT
+        };
+        let read = tokio::time::timeout(
+            timeout_duration,
+            read_http_request_buffered(&mut stream, &mut buffer),
+        )
+        .await;
+        let (request, keep_alive) = match read {
+            Ok(Ok(Some(item))) => item,
+            Ok(Ok(None)) => return Ok(()),
+            Ok(Err(error)) => return Err(error),
+            Err(_) if handled_any && buffer.is_empty() => return Ok(()),
+            Err(_) => return Err(AppError::ai("MCP 请求读取超时")),
+        };
+        handled_any = true;
+        let response = dispatch_connection_request(&context, request).await?;
+        write_http_response(&mut stream, response, keep_alive).await?;
+        if !keep_alive {
+            return Ok(());
+        }
+    }
+}
+
+async fn dispatch_connection_request(
+    context: &McpContext,
+    request: McpHttpRequest,
+) -> AppResult<McpHttpResponse> {
     let token = context
         .token
         .lock()
         .map_err(|_| AppError::ai("MCP token lock was poisoned"))?
         .clone();
     let authorization = header(&request.headers, "authorization");
-    let response = if authorization.as_deref() == Some(format!("Bearer {token}").as_str()) {
-        handle_http_request(context.storage, context.tools, &token, request).await?
+    if authorization.as_deref() == Some(format!("Bearer {token}").as_str()) {
+        handle_http_request(
+            Arc::clone(&context.storage),
+            context.tools.clone(),
+            &token,
+            request,
+        )
+        .await
     } else {
         let scoped_token = authorization
             .as_deref()
@@ -1189,21 +1254,33 @@ async fn handle_connection(mut stream: TcpStream, context: McpContext) -> AppRes
             .cloned();
         match binding {
             Some(binding) => {
-                handle_agent_http_request(context.storage, context.tools, binding, request).await?
+                handle_agent_http_request(
+                    Arc::clone(&context.storage),
+                    context.tools.clone(),
+                    binding,
+                    request,
+                )
+                .await
             }
-            None => json_response(401, json!({ "error": "unauthorized" })),
+            None => Ok(json_response(401, json!({ "error": "unauthorized" }))),
         }
-    };
-    write_http_response(&mut stream, response).await
+    }
 }
 
+#[cfg(test)]
 async fn read_http_request_with_timeout(
     stream: &mut TcpStream,
     timeout_duration: Duration,
 ) -> AppResult<McpHttpRequest> {
-    tokio::time::timeout(timeout_duration, read_http_request(stream))
-        .await
-        .map_err(|_| AppError::ai("MCP 请求读取超时"))?
+    let mut buffer = Vec::new();
+    let (request, _) = tokio::time::timeout(
+        timeout_duration,
+        read_http_request_buffered(stream, &mut buffer),
+    )
+    .await
+    .map_err(|_| AppError::ai("MCP 请求读取超时"))??
+    .ok_or_else(|| AppError::ai("MCP HTTP 请求为空"))?;
+    Ok(request)
 }
 
 async fn handle_agent_http_request(
@@ -1212,21 +1289,10 @@ async fn handle_agent_http_request(
     binding: AgentMcpBinding,
     request: McpHttpRequest,
 ) -> AppResult<McpHttpResponse> {
-    if request.path != MCP_PATH {
-        return Ok(json_response(404, json!({ "error": "not_found" })));
-    }
-    if !origin_is_allowed(header(&request.headers, "origin")) {
-        return Ok(json_response(403, json!({ "error": "origin_forbidden" })));
-    }
-    if request.method != "POST" {
-        return Ok(json_response(405, json!({ "error": "method_not_allowed" })));
-    }
-    let body = serde_json::from_slice::<Value>(&request.body)
-        .map_err(|error| AppError::ai(format!("MCP 请求不是有效 JSON: {error}")))?;
-    if body.get("id").is_none() {
-        return Ok(accepted_response());
-    }
-    let wait_for_approval = !request_prefers_async(&request.headers);
+    let (body, wait_for_approval) = match parse_mcp_http_rpc_body(request)? {
+        Ok(parsed) => parsed,
+        Err(response) => return Ok(response),
+    };
     let response =
         handle_agent_json_rpc(storage, &tools, &binding, body, wait_for_approval).await?;
     Ok(json_response(200, response))
@@ -1239,11 +1305,7 @@ async fn handle_agent_json_rpc(
     body: Value,
     wait_for_approval: bool,
 ) -> AppResult<Value> {
-    let id = body.get("id").cloned().unwrap_or(Value::Null);
-    let method = body
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let (id, method) = parse_rpc_envelope(&body);
     let result = match method {
         "initialize" => json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -1326,20 +1388,18 @@ async fn handle_agent_json_rpc(
                     | "terminal.write"
                     | "terminal.close"
             ) {
-                return Ok(json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "error": { "code": -32601, "message": "sidebar agents may only operate visible zTerm SSH terminals" }
-                }));
+                return Ok(mcp_json_rpc_error(
+                    id,
+                    -32601,
+                    "sidebar agents may only operate visible zTerm SSH terminals",
+                ));
             }
             let mut arguments = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            if mcp_contains_plaintext_secret(&arguments) {
-                return Ok(json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "error": { "code": -32602, "message": "MCP tool arguments must not contain plaintext secrets; provide authentication in zTerm" }
-                }));
+            if let Some(error) = check_plaintext_secret_in_args(&id, &arguments) {
+                return Ok(error);
             }
             let Some(object) = arguments.as_object_mut() else {
                 return Ok(mcp_json_rpc_error(
@@ -1412,10 +1472,11 @@ async fn handle_agent_json_rpc(
                     if name == "terminal.write"
                         && object.get("data").and_then(Value::as_str).is_none()
                     {
-                        return Ok(json!({
-                            "jsonrpc": "2.0", "id": id,
-                            "error": { "code": -32602, "message": "terminal.write requires data" }
-                        }));
+                        return Ok(mcp_json_rpc_error(
+                            id,
+                            -32602,
+                            "terminal.write requires data",
+                        ));
                     }
                     let explicit_runtime_session_id = object
                         .get("runtime_session_id")
@@ -1449,19 +1510,11 @@ async fn handle_agent_json_rpc(
                 }
                 _ => unreachable!(),
             }
-            match mcp_tool_call_result(store, tools, name, arguments, wait_for_approval).await {
-                Ok(result) => result,
-                Err(error) => return Ok(mcp_json_rpc_error(id, -32602, error)),
-            }
+            return Ok(finish_mcp_tool_call(id, store, tools, name, arguments, wait_for_approval).await);
         }
-        _ => {
-            return Ok(json!({
-                "jsonrpc": "2.0", "id": id,
-                "error": { "code": -32601, "message": "method not found" }
-            }))
-        }
+        _ => return Ok(mcp_json_rpc_error(id, -32601, "method not found")),
     };
-    Ok(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+    Ok(mcp_json_rpc_result(id, result))
 }
 
 fn mcp_json_rpc_error(id: Value, code: i64, message: impl ToString) -> Value {
@@ -1472,23 +1525,31 @@ fn mcp_json_rpc_error(id: Value, code: i64, message: impl ToString) -> Value {
     })
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> AppResult<McpHttpRequest> {
-    let mut buffer = Vec::new();
+async fn read_http_request_buffered(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+) -> AppResult<Option<(McpHttpRequest, bool)>> {
     let header_end = loop {
+        if let Some(index) = find_header_end(buffer) {
+            break index;
+        }
+        if buffer.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(AppError::ai("MCP HTTP 请求头过大"));
+        }
         let mut chunk = [0_u8; 1024];
         let read = stream
             .read(&mut chunk)
             .await
             .map_err(|error| AppError::ai(format!("读取 MCP HTTP 请求失败: {error}")))?;
         if read == 0 {
+            if buffer.is_empty() {
+                return Ok(None);
+            }
             return Err(AppError::ai("MCP HTTP 请求为空"));
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if buffer.len() > MAX_HTTP_HEADER_BYTES {
+        if buffer.len() > MAX_HTTP_HEADER_BYTES && find_header_end(buffer).is_none() {
             return Err(AppError::ai("MCP HTTP 请求头过大"));
-        }
-        if let Some(index) = find_header_end(&buffer) {
-            break index;
         }
     };
     let header_bytes = &buffer[..header_end];
@@ -1500,6 +1561,10 @@ async fn read_http_request(stream: &mut TcpStream) -> AppResult<McpHttpRequest> 
     let mut request_parts = request_line.split_whitespace();
     let method = request_parts.next().unwrap_or_default().to_string();
     let path = request_parts.next().unwrap_or_default().to_string();
+    let is_http_1_0 = request_parts
+        .next()
+        .unwrap_or("HTTP/1.1")
+        .eq_ignore_ascii_case("HTTP/1.0");
     let headers = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
@@ -1512,9 +1577,10 @@ async fn read_http_request(stream: &mut TcpStream) -> AppResult<McpHttpRequest> 
         return Err(AppError::ai("MCP HTTP 请求体过大"));
     }
     let body_start = header_end + 4;
-    let mut body = buffer.get(body_start..).unwrap_or_default().to_vec();
-    while body.len() < content_length {
-        let mut chunk = vec![0_u8; content_length - body.len()];
+    let body_end = body_start + content_length;
+    while buffer.len() < body_end {
+        let remaining = body_end - buffer.len();
+        let mut chunk = vec![0_u8; remaining.min(16 * 1024)];
         let read = stream
             .read(&mut chunk)
             .await
@@ -1522,18 +1588,43 @@ async fn read_http_request(stream: &mut TcpStream) -> AppResult<McpHttpRequest> 
         if read == 0 {
             break;
         }
-        body.extend_from_slice(&chunk[..read]);
+        buffer.extend_from_slice(&chunk[..read]);
     }
-    body.truncate(content_length);
-    Ok(McpHttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    let available_end = body_end.min(buffer.len());
+    let body = buffer[body_start..available_end].to_vec();
+    buffer.drain(..available_end);
+
+    let connection_header = header(&headers, "connection");
+    let keep_alive = if is_http_1_0 {
+        connection_header.as_deref().is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("keep-alive"))
+        })
+    } else {
+        !connection_header.as_deref().is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
+    };
+
+    Ok(Some((
+        McpHttpRequest {
+            method,
+            path,
+            headers,
+            body,
+        },
+        keep_alive,
+    )))
 }
 
-async fn write_http_response(stream: &mut TcpStream, response: McpHttpResponse) -> AppResult<()> {
+async fn write_http_response(
+    stream: &mut TcpStream,
+    response: McpHttpResponse,
+    keep_alive: bool,
+) -> AppResult<()> {
     let status_text = match response.status {
         200 => "OK",
         202 => "Accepted",
@@ -1543,12 +1634,18 @@ async fn write_http_response(stream: &mut TcpStream, response: McpHttpResponse) 
         405 => "Method Not Allowed",
         _ => "OK",
     };
+    let connection_header = if keep_alive {
+        "connection: keep-alive\r\nkeep-alive: timeout=30"
+    } else {
+        "connection: close"
+    };
     let head = format!(
-        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\ncontent-type: {}\r\ncontent-length: {}\r\n{}\r\n\r\n",
         response.status,
         status_text,
         response.content_type,
-        response.body.len()
+        response.body.len(),
+        connection_header
     );
     stream
         .write_all(head.as_bytes())
@@ -1558,6 +1655,10 @@ async fn write_http_response(stream: &mut TcpStream, response: McpHttpResponse) 
         .write_all(&response.body)
         .await
         .map_err(|error| AppError::ai(format!("写入 MCP HTTP 响应体失败: {error}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|error| AppError::ai(format!("刷新 MCP HTTP 响应失败: {error}")))?;
     Ok(())
 }
 
@@ -1792,5 +1893,62 @@ mod tests {
         assert!(error.to_string().contains("请求读取超时"));
         client_task.abort();
         let _ = client_task.await;
+    }
+
+    #[tokio::test]
+    async fn http_1_1_keep_alive_handles_multiple_requests_on_single_connection() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("test listener should bind");
+        let address = listener.local_addr().expect("listener address");
+        let server_task = tokio::spawn(async move {
+            let (mut server, _) = listener.accept().await.unwrap();
+            let mut buffer = Vec::new();
+            let (first, first_keep_alive) =
+                super::read_http_request_buffered(&mut server, &mut buffer)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(first.path, "/mcp");
+            assert!(first_keep_alive);
+            super::write_http_response(
+                &mut server,
+                super::json_response(200, serde_json::json!({ "seq": 1 })),
+                first_keep_alive,
+            )
+            .await
+            .unwrap();
+
+            let (second, second_keep_alive) =
+                super::read_http_request_buffered(&mut server, &mut buffer)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(second.path, "/mcp");
+            assert!(!second_keep_alive);
+            super::write_http_response(
+                &mut server,
+                super::json_response(200, serde_json::json!({ "seq": 2 })),
+                second_keep_alive,
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let req1 = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        let req2 =
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}";
+        client.write_all(req1.as_bytes()).await.unwrap();
+        client.write_all(req2.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("connection: keep-alive"));
+        assert!(text.contains("{\"seq\":1}"));
+        assert!(text.contains("{\"seq\":2}"));
+        server_task.await.unwrap();
     }
 }

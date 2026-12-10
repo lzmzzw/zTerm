@@ -1,9 +1,11 @@
 // Author: Liz
+mod common;
+
 use zterm_lib::{
     error::AppError,
     models::{
         server_info::ServerInfoSnapshot,
-        session::{AuthMode, SavedSession, SessionType, SshOptions},
+        session::{AuthMode, SavedSession, SshOptions},
     },
     services::{
         server_info_service::{collect_local_snapshot, parse_server_info_output},
@@ -380,25 +382,5 @@ fn reusable_ssh_command_metadata_matches_target_jump_and_credentials() {
 }
 
 fn ssh_session(id: &str, name: &str, host: &str, username: &str) -> SavedSession {
-    SavedSession {
-        id: id.to_string(),
-        name: name.to_string(),
-        session_type: SessionType::Ssh,
-        group_id: None,
-        host: host.to_string(),
-        port: 22,
-        username: username.to_string(),
-        auth_mode: AuthMode::Password,
-        credential_ref: None,
-        description: None,
-        tags: Vec::new(),
-        sort_order: 0,
-        created_at_ms: 1,
-        updated_at_ms: 1,
-        last_used_at_ms: None,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: None,
-        ftp_options: None,
-    }
+    common::ssh_saved_session(id, name, host, username)
 }

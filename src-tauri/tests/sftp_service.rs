@@ -1,6 +1,8 @@
 // Author: Liz
+mod common;
+
 use zterm_lib::{
-    models::session::{AuthMode, SavedSession, SessionType, SshOptions},
+    models::session::{AuthMode, SavedSession, SshOptions},
     services::sftp_service::{
         build_sftp_auth_material, build_sftp_cache_key, local_root_directories,
         numbered_conflict_candidate_name, sftp_uses_cached_session_for, SftpAuthMaterial,
@@ -164,25 +166,5 @@ fn local_root_directories_only_returns_accessible_platform_roots() {
 }
 
 fn ssh_session(id: &str, host: &str, username: &str) -> SavedSession {
-    SavedSession {
-        id: id.to_string(),
-        name: "SFTP".to_string(),
-        session_type: SessionType::Ssh,
-        group_id: None,
-        host: host.to_string(),
-        port: 22,
-        username: username.to_string(),
-        auth_mode: AuthMode::Password,
-        credential_ref: None,
-        description: None,
-        tags: Vec::new(),
-        sort_order: 0,
-        created_at_ms: 1,
-        updated_at_ms: 1,
-        last_used_at_ms: None,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: None,
-        ftp_options: None,
-    }
+    common::ssh_saved_session(id, "SFTP", host, username)
 }

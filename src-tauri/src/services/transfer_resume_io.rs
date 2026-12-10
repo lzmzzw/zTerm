@@ -281,7 +281,9 @@ where
         }
     };
     let result = async {
-        preserve_remote_overwrite_metadata(sftp, &manifest.partial_path, &target, policy).await?;
+        let preserved_mode =
+            preserve_remote_overwrite_metadata(sftp, &manifest.partial_path, &target, policy)
+                .await?;
         source
             .seek(SeekFrom::Start(manifest.confirmed_offset))
             .await?;
@@ -326,7 +328,10 @@ where
         validate_local_source(&before, &source.metadata().await?, offset)?;
         validate_local_source(&before, &fs::metadata(&local_path).await?, offset)?;
         finish_remote_partial(&mut partial, offset, control).await?;
-        preserve_remote_overwrite_metadata(sftp, &manifest.partial_path, &target, policy).await?;
+        if preserved_mode.is_some_and(|mode| mode & 0o7000 != 0) {
+            preserve_remote_overwrite_metadata(sftp, &manifest.partial_path, &target, policy)
+                .await?;
+        }
         transfer_checkpoint(control).await?;
         let _publish_guard = control.map(TransferRunControl::begin_publish).transpose()?;
         context.mark_publishing()?;

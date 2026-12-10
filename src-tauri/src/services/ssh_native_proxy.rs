@@ -234,7 +234,7 @@ fn jump_arguments(host: &str, port: u16, jumps: &[&str]) -> AppResult<Vec<String
     Ok(args)
 }
 
-fn expand_proxy_command(template: &str, host: &str, port: u16, username: &str) -> String {
+pub(crate) fn expand_proxy_command(template: &str, host: &str, port: u16, username: &str) -> String {
     let mut expanded = String::with_capacity(template.len());
     let mut chars = template.chars();
     while let Some(ch) = chars.next() {

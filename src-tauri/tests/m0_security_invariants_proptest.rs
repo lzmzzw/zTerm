@@ -1,6 +1,8 @@
 // Author: Liz
 // Proptest & property-based regression suite for M0 security and liveness invariants:
 // INV-09, INV-10, INV-11, INV-12, INV-13, INV-14, INV-07, INV-19, INV-22.
+mod common;
+
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -16,7 +18,7 @@ use zterm_lib::{
         history::{
             CommandHistoryDraft, HistoryScopeKind, HistorySearchOptions, SessionCommandGroupDraft,
         },
-        session::{AuthMode, SavedSessionDraft, SessionType},
+        session::{AuthMode, SavedSessionDraft},
         sftp::{TransferConflictPolicy, TransferDirection, TransferKind},
         terminal::{RuntimeSessionInfo, RuntimeSessionKind},
         terminal_layout::{
@@ -68,24 +70,14 @@ impl AiToolCommandWriter for NoopWriter {
 }
 
 fn ssh_draft(id: Option<&str>, name: &str, host: &str) -> SavedSessionDraft {
-    SavedSessionDraft {
-        id: id.map(str::to_string),
-        name: name.to_string(),
-        session_type: SessionType::Ssh,
-        group_id: None,
-        host: host.to_string(),
-        port: 22,
-        username: "ops".to_string(),
-        auth_mode: AuthMode::Password,
-        credential_ref: Some(format!("credential:{name}")),
-        description: None,
-        tags: Vec::new(),
-        sort_order: 0,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: None,
-        ftp_options: None,
-    }
+    common::ssh_session_draft(
+        id,
+        name,
+        host,
+        "ops",
+        AuthMode::Password,
+        Some(format!("credential:{name}")),
+    )
 }
 
 fn authed_async_request(body: Value) -> McpHttpRequest {

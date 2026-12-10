@@ -212,7 +212,7 @@ fn register_second_instance_args(
 
 #[cfg(all(windows, not(test)))]
 fn forwarded_instance_parent_command_line(args: &[String]) -> Option<String> {
-    use std::{os::windows::process::CommandExt, process::Command};
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
     if !args
         .iter()
@@ -221,36 +221,42 @@ fn forwarded_instance_parent_command_line(args: &[String]) -> Option<String> {
         return None;
     }
     let executable_path = std::env::current_exe().ok()?;
-    let process_name = executable_path.file_name()?.to_str()?.to_string();
-    if !process_name
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-'))
-    {
-        return None;
-    }
+    let current_pid = Pid::from_u32(std::process::id());
+    let mut system = System::new();
+    let refresh_kind = ProcessRefreshKind::nothing()
+        .with_exe(UpdateKind::OnlyIfNotSet)
+        .with_cmd(UpdateKind::OnlyIfNotSet);
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
 
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let script = format!(
-        "$p=Get-CimInstance Win32_Process -Filter \"Name = '{process_name}'\" | \
-         Where-Object {{ $_.ProcessId -ne {} -and $_.ExecutablePath -eq $env:ZTERM_SECOND_INSTANCE_EXE }} | \
-         Sort-Object CreationDate -Descending | Select-Object -First 1; \
-         if ($p) {{ \
-           $pp=Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $p.ParentProcessId); \
-           if ($pp) {{ [Console]::Out.Write($pp.CommandLine) }} \
-         }}",
-        std::process::id()
-    );
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .env("ZTERM_SECOND_INSTANCE_EXE", executable_path)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!value.is_empty()).then_some(value)
+    let sibling = system
+        .processes()
+        .values()
+        .filter(|process| {
+            process.pid() != current_pid
+                && process
+                    .exe()
+                    .is_some_and(|exe| exe.as_os_str().eq_ignore_ascii_case(executable_path.as_os_str()))
+        })
+        .max_by_key(|process| process.start_time())?;
+    let parent_pid = sibling.parent()?;
+    let parent = system.process(parent_pid)?;
+    let command_line = format_windows_command_line(parent.cmd());
+    (!command_line.is_empty()).then_some(command_line)
+}
+
+#[cfg(all(windows, not(test)))]
+fn format_windows_command_line(args: &[std::ffi::OsString]) -> String {
+    args.iter()
+        .map(|arg| {
+            let text = arg.to_string_lossy();
+            if text.is_empty() || text.chars().any(char::is_whitespace) || text.contains('"') {
+                format!("\"{}\"", text.replace('"', "\\\""))
+            } else {
+                text.into_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(any(not(windows), test))]

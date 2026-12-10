@@ -1,4 +1,6 @@
 // Author: Liz
+mod common;
+
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -23,24 +25,7 @@ use zterm_lib::{
 };
 
 fn ssh_draft(name: &str) -> SavedSessionDraft {
-    SavedSessionDraft {
-        id: None,
-        name: name.to_string(),
-        session_type: SessionType::Ssh,
-        group_id: None,
-        host: "example.test".to_string(),
-        port: 22,
-        username: "ops".to_string(),
-        auth_mode: AuthMode::Agent,
-        credential_ref: None,
-        description: None,
-        tags: Vec::new(),
-        sort_order: 0,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: None,
-        ftp_options: None,
-    }
+    common::ssh_session_draft(None, name, "example.test", "ops", AuthMode::Agent, None)
 }
 
 #[test]

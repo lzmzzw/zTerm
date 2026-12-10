@@ -340,39 +340,97 @@ pub async fn file_transfer_check_conflicts(
     state: State<'_, AppState>,
     items: Vec<TransferEndpointConflictCheckItem>,
 ) -> AppResult<Vec<TransferEndpointConflict>> {
-    let mut conflicts = Vec::new();
-    for item in items {
-        let exists = match item.destination.kind {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let has_remote = items
+        .iter()
+        .any(|item| item.destination.kind == TransferEndpointKind::SavedSession);
+    let all_sessions = if has_remote {
+        list_sessions(state.storage().as_ref())?.sessions
+    } else {
+        Vec::new()
+    };
+    let secrets = has_remote.then(|| {
+        state
+            .external_launch_service()
+            .composite_secret_resolver(state.credential_service())
+    });
+
+    let mut resolved_sessions: std::collections::HashMap<
+        String,
+        crate::models::session::SavedSession,
+    > = std::collections::HashMap::new();
+    let mut sftp_groups: std::collections::HashMap<String, Vec<(usize, String)>> =
+        std::collections::HashMap::new();
+    let mut exists_flags = vec![false; items.len()];
+
+    for (index, item) in items.iter().enumerate() {
+        match item.destination.kind {
             TransferEndpointKind::Local => {
                 let path = std::path::PathBuf::from(item.destination.path.trim());
-                path.exists()
+                exists_flags[index] = path.exists();
             }
             TransferEndpointKind::SavedSession => {
-                let session = session_for_endpoint(&state, &item.destination)?;
+                let session_id = item
+                    .destination
+                    .saved_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        crate::error::AppError::validation("远程端点必须选择已保存会话")
+                    })?;
+                let session = if let Some(cached) = resolved_sessions.get(session_id) {
+                    cached.clone()
+                } else {
+                    let loaded = session_for_endpoint(&state, &item.destination)?;
+                    resolved_sessions.insert(session_id.to_string(), loaded.clone());
+                    loaded
+                };
                 if session.session_type == SessionType::Ftp {
                     let secret = state
                         .external_launch_service()
                         .secret_for_external_session(&session.id)?;
-                    ftp_service::exists(
+                    exists_flags[index] = ftp_service::exists(
                         &session,
                         &state.credential_service(),
                         secret.as_deref(),
                         &item.destination.path,
                     )
-                    .await?
+                    .await?;
                 } else {
-                    let storage = state.storage();
-                    let all_sessions = list_sessions(storage.as_ref())?.sessions;
-                    let secrets = state
-                        .external_launch_service()
-                        .composite_secret_resolver(state.credential_service());
-                    state
-                        .sftp_service()
-                        .exists(&session, &all_sessions, &secrets, &item.destination.path)
-                        .await?
+                    sftp_groups
+                        .entry(session_id.to_string())
+                        .or_default()
+                        .push((index, item.destination.path.clone()));
                 }
             }
-        };
+        }
+    }
+
+    if let Some(secrets) = secrets.as_ref() {
+        let sftp_service = state.sftp_service();
+        for (session_id, entries) in sftp_groups {
+            let Some(session) = resolved_sessions.get(&session_id) else {
+                continue;
+            };
+            let paths = entries
+                .iter()
+                .map(|(_, path)| path.clone())
+                .collect::<Vec<_>>();
+            let batch_exists = sftp_service
+                .check_paths_exist(session, &all_sessions, secrets, &paths)
+                .await?;
+            for ((index, _), exists) in entries.into_iter().zip(batch_exists) {
+                exists_flags[index] = exists;
+            }
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    for (item, exists) in items.into_iter().zip(exists_flags) {
         if exists {
             conflicts.push(TransferEndpointConflict {
                 path: item.destination.path,

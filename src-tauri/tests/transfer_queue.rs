@@ -1,10 +1,12 @@
 // Author: Liz
+mod common;
+
 use std::sync::Arc;
 
 use zterm_lib::{
     error::AppError,
     models::{
-        session::{AuthMode, SavedSessionDraft, SessionType},
+        session::{AuthMode, SavedSessionDraft},
         sftp::{
             TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferEndpointKind,
             TransferKind, TransferStatus, TransferTaskOrigin,
@@ -15,24 +17,14 @@ use zterm_lib::{
 };
 
 fn ssh_draft() -> SavedSessionDraft {
-    SavedSessionDraft {
-        id: None,
-        name: "SFTP Test".to_string(),
-        session_type: SessionType::Ssh,
-        group_id: None,
-        host: "example.test".to_string(),
-        port: 22,
-        username: "ops".to_string(),
-        auth_mode: AuthMode::Password,
-        credential_ref: Some("cred-sftp".to_string()),
-        description: None,
-        tags: vec![],
-        sort_order: 0,
-        ssh_options: None,
-        rdp_options: None,
-        local_options: None,
-        ftp_options: None,
-    }
+    common::ssh_session_draft(
+        None,
+        "SFTP Test",
+        "example.test",
+        "ops",
+        AuthMode::Password,
+        Some("cred-sftp".to_string()),
+    )
 }
 
 #[test]

@@ -7,22 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use russh::{
-    client,
-    keys::{
-        self, agent::AgentIdentity, load_secret_key, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
-    },
-    ChannelMsg,
-};
-use std::{
-    pin::Pin,
-    task::{Context, Poll},
-};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex as AsyncMutex,
-};
+use russh::{client, ChannelMsg};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::{
     error::{AppError, AppResult},
@@ -30,11 +16,17 @@ use crate::{
     services::{
         credential_service::{read_system_secret, CredentialService},
         ssh_host_key::VerifiedHostKey,
+        ssh_transport::{
+            authenticate_agent, authenticate_password, authenticate_private_key_path,
+            connect_hop_direct_or_proxy, connect_hop_through, required_credential_ref, russh_error,
+            ssh_client_config, SshClientHandler,
+        },
     },
     validation::required_text,
 };
 
 pub use super::ssh_native_proxy::validate_proxy_substitution_value;
+pub(crate) use super::ssh_transport::matching_jump_session;
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 15;
 const MIN_TIMEOUT_SECONDS: u64 = 1;
@@ -216,15 +208,29 @@ impl SshCommandService {
         execution: &SshCommandExecution,
     ) -> AppResult<SshCommandOutput> {
         entry.touch();
-        let mut connection = entry.connection.lock().await;
-        match execute_on_connection(&connection, execution).await {
+        let chain = {
+            let guard = entry.connection.lock().await;
+            Arc::clone(&*guard)
+        };
+        match execute_on_connection(&chain, execution).await {
             Ok(output) => Ok(output),
             Err(SshCommandRunError::BeforeWrite(_)) => {
-                let replacement = connect_chain(execution).await?;
-                let old_connection = std::mem::replace(&mut *connection, replacement);
-                disconnect_chain(old_connection, "replaced").await;
+                let replacement = {
+                    let mut guard = entry.connection.lock().await;
+                    if !Arc::ptr_eq(&*guard, &chain) {
+                        Arc::clone(&*guard)
+                    } else {
+                        let next = Arc::new(connect_chain(execution).await?);
+                        let old_chain = std::mem::replace(&mut *guard, Arc::clone(&next));
+                        drop(guard);
+                        if let Ok(owned) = Arc::try_unwrap(old_chain) {
+                            disconnect_chain(owned, "replaced").await;
+                        }
+                        next
+                    }
+                };
                 entry.touch();
-                execute_on_connection(&connection, execution)
+                execute_on_connection(&replacement, execution)
                     .await
                     .map_err(SshCommandRunError::into_app_error)
             }
@@ -348,7 +354,7 @@ impl ReusableSshConnectionCache {
 }
 
 struct CachedSshConnection {
-    connection: AsyncMutex<SshConnectionChain>,
+    connection: AsyncMutex<Arc<SshConnectionChain>>,
     last_used: Mutex<Instant>,
     metadata: SshReusableConnectionMetadata,
 }
@@ -356,7 +362,7 @@ struct CachedSshConnection {
 impl CachedSshConnection {
     fn new(metadata: SshReusableConnectionMetadata, connection: SshConnectionChain) -> Self {
         Self {
-            connection: AsyncMutex::new(connection),
+            connection: AsyncMutex::new(Arc::new(connection)),
             last_used: Mutex::new(Instant::now()),
             metadata,
         }
@@ -501,50 +507,9 @@ impl fmt::Debug for SshCommandAuth {
     }
 }
 
-#[derive(Debug)]
-struct SshCommandHandler {
-    host: String,
-    port: u16,
-    verified_keys: Arc<Mutex<Vec<VerifiedHostKey>>>,
-}
-
-impl SshCommandHandler {
-    fn new(hop: &SshCommandHop, verified_keys: Arc<Mutex<Vec<VerifiedHostKey>>>) -> Self {
-        Self {
-            host: hop.host.clone(),
-            port: hop.port,
-            verified_keys,
-        }
-    }
-}
-
-impl client::Handler for SshCommandHandler {
-    type Error = russh::Error;
-
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &PublicKey,
-    ) -> Result<bool, Self::Error> {
-        let verified =
-            VerifiedHostKey::verify(&self.host, self.port, server_public_key).map_err(|error| {
-                russh::Error::IO(std::io::Error::other(format!(
-                    "SSH 主机密钥校验失败: {error}"
-                )))
-            })?;
-        let mut verified_keys = self
-            .verified_keys
-            .lock()
-            .map_err(|_| russh::Error::IO(std::io::Error::other("SSH 主机密钥记录锁不可用")))?;
-        if !verified_keys.contains(&verified) {
-            verified_keys.push(verified);
-        }
-        Ok(true)
-    }
-}
-
 pub(crate) struct SshConnectionChain {
-    jumps: Vec<client::Handle<SshCommandHandler>>,
-    target: client::Handle<SshCommandHandler>,
+    jumps: Vec<client::Handle<SshClientHandler>>,
+    target: client::Handle<SshClientHandler>,
     verified_keys: Arc<Mutex<Vec<VerifiedHostKey>>>,
 }
 
@@ -797,15 +762,6 @@ fn build_hop(
     })
 }
 
-fn required_credential_ref<'a>(session: &'a SavedSession, message: &str) -> AppResult<&'a str> {
-    session
-        .credential_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::validation(message))
-}
-
 fn normalize_script(script: String) -> AppResult<String> {
     if script.contains('\0') {
         return Err(AppError::validation("远程命令不能包含 NUL 字符"));
@@ -819,45 +775,6 @@ fn normalize_script(script: String) -> AppResult<String> {
         return Err(AppError::validation("远程命令长度超过限制"));
     }
     Ok(format!("{trimmed}\n"))
-}
-
-pub(crate) fn matching_jump_session<'a>(
-    jump_host: &str,
-    all_sessions: &'a [SavedSession],
-    current_session_id: &str,
-) -> Option<&'a SavedSession> {
-    let normalized = normalize_auth_target(jump_host);
-    if normalized.is_empty() {
-        return None;
-    }
-    all_sessions.iter().find(|candidate| {
-        candidate.session_type == SessionType::Ssh
-            && candidate.id != current_session_id
-            && (normalized == normalize_auth_target(&ssh_prompt_target(candidate))
-                || normalized == normalize_auth_target(&ssh_jump_target(candidate))
-                || normalized == normalize_auth_target(&candidate.id))
-    })
-}
-
-fn ssh_prompt_target(session: &SavedSession) -> String {
-    if session.username.trim().is_empty() {
-        session.host.trim().to_string()
-    } else {
-        format!("{}@{}", session.username.trim(), session.host.trim())
-    }
-}
-
-fn ssh_jump_target(session: &SavedSession) -> String {
-    let target = ssh_prompt_target(session);
-    if session.port == 22 {
-        target
-    } else {
-        format!("{target}:{}", session.port)
-    }
-}
-
-fn normalize_auth_target(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
 }
 
 async fn execute_ssh_command_execution(
@@ -988,7 +905,7 @@ pub(crate) async fn connect_chain(
     .await?;
     authenticate(&mut upstream, &execution.jumps[0]).await?;
     for jump in execution.jumps.iter().skip(1) {
-        let mut next = connect_hop_through(
+        let mut next = connect_hop_through_upstream(
             &upstream,
             jump,
             execution.timeout_seconds,
@@ -999,7 +916,7 @@ pub(crate) async fn connect_chain(
         jumps.push(upstream);
         upstream = next;
     }
-    let mut target = connect_hop_through(
+    let mut target = connect_hop_through_upstream(
         &upstream,
         &execution.target,
         execution.timeout_seconds,
@@ -1015,75 +932,59 @@ pub(crate) async fn connect_chain(
     })
 }
 
-fn ssh_client_config(
-    timeout_seconds: u64,
-    keepalive_interval_ms: Option<u64>,
-) -> Arc<client::Config> {
-    Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(timeout_seconds)),
-        keepalive_interval: keepalive_interval_ms.map(Duration::from_millis),
-        window_size: 8 * 1024 * 1024,
-        maximum_packet_size: 32_768,
-        ..Default::default()
-    })
-}
-
 async fn connect_hop(
     hop: &SshCommandHop,
     timeout_seconds: u64,
     verified_keys: Arc<Mutex<Vec<VerifiedHostKey>>>,
-) -> AppResult<client::Handle<SshCommandHandler>> {
-    let config = ssh_client_config(timeout_seconds, hop.keepalive_interval_ms);
-    let handler = SshCommandHandler::new(hop, verified_keys);
-    if let Some(proxy_command) = hop.proxy_command.as_ref() {
-        let stream = start_proxy_command(proxy_command, hop)?;
-        client::connect_stream(config, stream, handler)
-            .await
-            .map_err(russh_error)
-    } else {
-        client::connect(config, (hop.host.as_str(), hop.port), handler)
-            .await
-            .map_err(russh_error)
-    }
+) -> AppResult<client::Handle<SshClientHandler>> {
+    let config = ssh_client_config(
+        Some(Duration::from_secs(timeout_seconds)),
+        hop.keepalive_interval_ms.map(Duration::from_millis),
+        None,
+    );
+    let handler = SshClientHandler::for_command(hop.host.clone(), hop.port, verified_keys);
+    connect_hop_direct_or_proxy(
+        &hop.host,
+        hop.port,
+        &hop.username,
+        hop.proxy_command.as_deref(),
+        &[],
+        config,
+        handler,
+    )
+    .await
 }
 
-async fn connect_hop_through(
-    upstream: &client::Handle<SshCommandHandler>,
+async fn connect_hop_through_upstream(
+    upstream: &client::Handle<SshClientHandler>,
     hop: &SshCommandHop,
     timeout_seconds: u64,
     verified_keys: Arc<Mutex<Vec<VerifiedHostKey>>>,
-) -> AppResult<client::Handle<SshCommandHandler>> {
-    let channel = upstream
-        .channel_open_direct_tcpip(hop.host.clone(), u32::from(hop.port), "127.0.0.1", 0)
-        .await
-        .map_err(russh_error)?;
-    let config = ssh_client_config(timeout_seconds, hop.keepalive_interval_ms);
-    client::connect_stream(
-        config,
-        channel.into_stream(),
-        SshCommandHandler::new(hop, verified_keys),
-    )
-    .await
-    .map_err(russh_error)
+) -> AppResult<client::Handle<SshClientHandler>> {
+    let config = ssh_client_config(
+        Some(Duration::from_secs(timeout_seconds)),
+        hop.keepalive_interval_ms.map(Duration::from_millis),
+        None,
+    );
+    let handler = SshClientHandler::for_command(hop.host.clone(), hop.port, verified_keys);
+    connect_hop_through(upstream, &hop.host, hop.port, config, handler).await
 }
 
 async fn authenticate(
-    handle: &mut client::Handle<SshCommandHandler>,
+    handle: &mut client::Handle<SshClientHandler>,
     hop: &SshCommandHop,
 ) -> AppResult<()> {
     let username = hop.username.clone();
     let authenticated = match &hop.auth {
-        SshCommandAuth::Password(password) => handle
-            .authenticate_password(username, password.clone())
-            .await
-            .map_err(russh_error)?
-            .success(),
+        SshCommandAuth::Password(password) => {
+            authenticate_password(handle, username, password.clone()).await?
+        }
         SshCommandAuth::PrivateKey {
             identity_file,
             passphrase,
         } => {
-            let key = load_secret_key(identity_file, passphrase.as_deref()).map_err(key_error)?;
-            authenticate_private_key(handle, username, key).await?
+            authenticate_private_key_path(handle, username, identity_file, passphrase.as_deref())
+                .await?
         }
         SshCommandAuth::Agent => authenticate_agent(handle, username).await?,
         SshCommandAuth::None => handle
@@ -1102,86 +1003,6 @@ async fn authenticate(
     }
 }
 
-async fn authenticate_private_key(
-    handle: &mut client::Handle<SshCommandHandler>,
-    username: String,
-    key: PrivateKey,
-) -> AppResult<bool> {
-    let hash = handle
-        .best_supported_rsa_hash()
-        .await
-        .map_err(russh_error)?
-        .flatten();
-    handle
-        .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-        .await
-        .map_err(russh_error)
-        .map(|result| result.success())
-}
-
-async fn authenticate_agent(
-    handle: &mut client::Handle<SshCommandHandler>,
-    username: String,
-) -> AppResult<bool> {
-    let mut agent = connect_agent().await?;
-    let identities = agent.request_identities().await.map_err(agent_error)?;
-    for identity in identities {
-        let key = match &identity {
-            AgentIdentity::PublicKey { key, .. } => key.clone(),
-            AgentIdentity::Certificate { .. } => identity.public_key().into_owned(),
-        };
-        let hash = handle
-            .best_supported_rsa_hash()
-            .await
-            .map_err(russh_error)?
-            .flatten();
-        let result = handle
-            .authenticate_publickey_with(username.clone(), key, hash, &mut agent)
-            .await
-            .map_err(|error| AppError::credential(format!("SSH agent 认证失败: {error}")))?;
-        if result.success() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(unix)]
-async fn connect_agent() -> AppResult<
-    keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>,
-> {
-    keys::agent::client::AgentClient::connect_env()
-        .await
-        .map(|client| client.dynamic())
-        .map_err(agent_error)
-}
-
-#[cfg(windows)]
-async fn connect_agent() -> AppResult<
-    keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>,
-> {
-    const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
-
-    match keys::agent::client::AgentClient::connect_named_pipe(OPENSSH_AGENT_PIPE).await {
-        Ok(client) => Ok(client.dynamic()),
-        Err(openssh_error) => keys::agent::client::AgentClient::connect_pageant()
-            .await
-            .map(|client| client.dynamic())
-            .map_err(|pageant_error| {
-                AppError::credential(format!(
-                    "SSH agent 连接失败: OpenSSH agent ({OPENSSH_AGENT_PIPE}) {openssh_error}; Pageant {pageant_error}"
-                ))
-            }),
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-async fn connect_agent() -> AppResult<
-    keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>,
-> {
-    Err(AppError::unsupported("当前平台不支持 SSH agent 认证"))
-}
-
 async fn disconnect_chain(connection: SshConnectionChain, message: &str) {
     let _ = connection
         .target
@@ -1194,126 +1015,14 @@ async fn disconnect_chain(connection: SshConnectionChain, message: &str) {
     }
 }
 
-struct ProxyCommandStream {
-    _child: Child,
-    stdin: ChildStdin,
-    stdout: ChildStdout,
-}
-
-impl Unpin for ProxyCommandStream {}
-
-impl AsyncRead for ProxyCommandStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stdout).poll_read(context, buffer)
-    }
-}
-
-impl AsyncWrite for ProxyCommandStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.stdin).poll_write(context, buffer)
-    }
-
-    fn poll_flush(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stdin).poll_flush(context)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stdin).poll_shutdown(context)
-    }
-}
-
-impl Drop for ProxyCommandStream {
-    fn drop(&mut self) {
-        let _ = self._child.start_kill();
-    }
-}
-
-fn start_proxy_command(template: &str, hop: &SshCommandHop) -> AppResult<ProxyCommandStream> {
-    crate::services::ssh_native_proxy::validate_proxy_substitution_value(&hop.host, "SSH 目标主机")?;
-    crate::services::ssh_native_proxy::validate_proxy_substitution_value(
-        &hop.username,
-        "SSH 用户名",
-    )?;
-    let command_line = expand_proxy_command(template, hop);
-    let mut command = shell_command(&command_line);
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|error| AppError::ssh(format!("ProxyCommand 启动失败: {error}")))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| AppError::ssh("ProxyCommand stdin 不可用"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| AppError::ssh("ProxyCommand stdout 不可用"))?;
-    Ok(ProxyCommandStream {
-        _child: child,
-        stdin,
-        stdout,
-    })
-}
-
-fn expand_proxy_command(template: &str, hop: &SshCommandHop) -> String {
-    let mut expanded = String::with_capacity(template.len());
-    let mut chars = template.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            expanded.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('%') => expanded.push('%'),
-            Some('h') => expanded.push_str(&hop.host),
-            Some('p') => expanded.push_str(&hop.port.to_string()),
-            Some('r') => expanded.push_str(&hop.username),
-            Some(other) => {
-                expanded.push('%');
-                expanded.push(other);
-            }
-            None => expanded.push('%'),
-        }
-    }
-    expanded
-}
-
-#[cfg(windows)]
-fn shell_command(command_line: &str) -> Command {
-    let mut command = Command::new("cmd.exe");
-    command.arg("/C").arg(command_line);
-    command
-}
-
-#[cfg(not(windows))]
-fn shell_command(command_line: &str) -> Command {
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(command_line);
-    command
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::session::SshOptions;
-    use russh::client::Handler;
+    use russh::{
+        client::Handler,
+        keys::{self, PrivateKey, PublicKey},
+    };
 
     struct StaticSecrets;
 
@@ -1335,21 +1044,21 @@ mod tests {
             .clone()
         }
         let verified_keys = Arc::new(Mutex::new(Vec::new()));
-        let mut first_hop = SshCommandHandler {
-            host: format!("background-{}.invalid", uuid::Uuid::new_v4()),
-            port: 2222,
-            verified_keys: Arc::clone(&verified_keys),
-        };
+        let mut first_hop = SshClientHandler::for_command(
+            format!("background-{}.invalid", uuid::Uuid::new_v4()),
+            2222,
+            Arc::clone(&verified_keys),
+        );
         assert!(first_hop.check_server_key(&key(81)).await.unwrap());
         // Rekey invokes this callback again without creating another hop.
         assert!(first_hop.check_server_key(&key(81)).await.unwrap());
         assert_eq!(verified_keys.lock().unwrap().len(), 1);
         assert!(first_hop.check_server_key(&key(82)).await.is_err());
-        let mut target = SshCommandHandler {
-            host: format!("target-{}.invalid", uuid::Uuid::new_v4()),
-            port: 22,
-            verified_keys: Arc::clone(&verified_keys),
-        };
+        let mut target = SshClientHandler::for_command(
+            format!("target-{}.invalid", uuid::Uuid::new_v4()),
+            22,
+            Arc::clone(&verified_keys),
+        );
         assert!(target.check_server_key(&key(83)).await.unwrap());
         let recorded = verified_keys.lock().unwrap();
         assert_eq!(recorded.len(), 2);
@@ -1376,9 +1085,154 @@ mod tests {
         };
 
         assert_eq!(
-            expand_proxy_command(hop.proxy_command.as_deref().expect("proxy command"), &hop),
+            crate::services::ssh_native_proxy::expand_proxy_command(
+                hop.proxy_command.as_deref().expect("proxy command"),
+                &hop.host,
+                hop.port,
+                &hop.username,
+            ),
             "ssh -W files.example.test:2222 deploy@jump && printf %"
         );
+    }
+
+    #[tokio::test]
+    async fn cached_connection_multiplexes_concurrent_exec_channels() {
+        use russh::{server, Channel, ChannelId};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{net::TcpListener, sync::Barrier};
+
+        struct MultiplexServer {
+            barrier: Arc<Barrier>,
+            channel_inputs: HashMap<ChannelId, Vec<u8>>,
+        }
+
+        impl server::Handler for MultiplexServer {
+            type Error = russh::Error;
+
+            async fn auth_none(&mut self, _: &str) -> Result<server::Auth, Self::Error> {
+                Ok(server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _: Channel<server::Msg>,
+                _: &mut server::Session,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: ChannelId,
+                _: &[u8],
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                self.channel_inputs.insert(channel, Vec::new());
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                _: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                if let Some(buf) = self.channel_inputs.get_mut(&channel) {
+                    buf.extend_from_slice(data);
+                }
+                Ok(())
+            }
+
+            async fn channel_eof(
+                &mut self,
+                channel: ChannelId,
+                session: &mut server::Session,
+            ) -> Result<(), Self::Error> {
+                let input = self
+                    .channel_inputs
+                    .remove(&channel)
+                    .unwrap_or_default();
+                let script = String::from_utf8_lossy(&input).trim().to_string();
+                let handle = session.handle();
+                let barrier = Arc::clone(&self.barrier);
+                tokio::spawn(async move {
+                    if script == "wait" {
+                        barrier.wait().await;
+                    }
+                    let _ = handle.data(channel, format!("done:{script}\n").into_bytes()).await;
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                Ok(())
+            }
+        }
+
+        let pair = keys::ssh_key::private::Ed25519Keypair::from_seed(&[91; 32]);
+        let key = PrivateKey::new(pair.into(), "multiplex-test").unwrap();
+        let config = Arc::new(server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let server_task = tokio::spawn({
+            let connections = Arc::clone(&connections);
+            let barrier = Arc::clone(&barrier);
+            async move {
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let config = Arc::clone(&config);
+                    let handler = MultiplexServer {
+                        barrier: Arc::clone(&barrier),
+                        channel_inputs: HashMap::new(),
+                    };
+                    tokio::spawn(async move {
+                        if let Ok(session) = server::run_stream(config, socket, handler).await {
+                            let _ = session.await;
+                        }
+                    });
+                }
+            }
+        });
+
+        let mut session = ssh_session("mux-target", "127.0.0.1", "tester");
+        session.port = port;
+        session.auth_mode = AuthMode::None;
+
+        let service = SshCommandService::new();
+        let warmup = service
+            .execute_reusable("mux", &session, &[], "warmup".to_string(), &StaticSecrets)
+            .await
+            .expect("warmup command should succeed");
+        assert!(warmup.success);
+        assert_eq!(warmup.stdout.trim(), "done:warmup");
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                service.execute_reusable("mux", &session, &[], "wait".to_string(), &StaticSecrets),
+                service.execute_reusable("mux", &session, &[], "wait".to_string(), &StaticSecrets),
+            )
+        })
+        .await
+        .expect("two concurrent commands must multiplex without deadlocking on the cache lock");
+
+        assert!(first.expect("first command").success);
+        assert!(second.expect("second command").success);
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "both concurrent commands must reuse the single cached SSH connection"
+        );
+        server_task.abort();
     }
 
     #[test]
@@ -1511,16 +1365,4 @@ impl LimitedOutputBuffer {
             truncated: self.total_bytes > self.captured.len(),
         }
     }
-}
-
-fn russh_error(error: russh::Error) -> AppError {
-    AppError::ssh(error.to_string())
-}
-
-fn key_error(error: keys::Error) -> AppError {
-    AppError::credential(format!("SSH 私钥解析失败: {error}"))
-}
-
-fn agent_error(error: keys::Error) -> AppError {
-    AppError::credential(format!("SSH agent 连接失败: {error}"))
 }

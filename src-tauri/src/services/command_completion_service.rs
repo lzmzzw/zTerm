@@ -102,20 +102,26 @@ pub struct CommandCompletionService {
     inner: Arc<CommandCompletionState>,
 }
 
-#[derive(Default)]
 struct CommandCompletionState {
-    local_commands: Mutex<Option<CachedCommands>>,
-    local_paths: Mutex<HashMap<String, CachedLocalPathEntries>>,
-    remote_commands: Mutex<HashMap<String, CachedCommands>>,
-    remote_paths: Mutex<HashMap<String, CachedPathEntries>>,
+    local_commands: TtlCache<(), Vec<String>>,
+    local_paths: TtlCache<String, Vec<FileEntry>>,
+    remote_commands: TtlCache<String, Vec<String>>,
+    remote_paths: TtlCache<String, Vec<FileEntry>>,
     refresh: Arc<refresh::Scheduler>,
     runtimes: Mutex<HashMap<String, RuntimeCompletionContext>>,
 }
 
-#[derive(Clone)]
-struct CachedLocalPathEntries {
-    entries: Vec<FileEntry>,
-    expires_at: Instant,
+impl Default for CommandCompletionState {
+    fn default() -> Self {
+        Self {
+            local_commands: TtlCache::new(1),
+            local_paths: TtlCache::new(MAX_LOCAL_PATH_CACHE_KEYS),
+            remote_commands: TtlCache::new(MAX_REMOTE_COMMAND_CACHE_KEYS),
+            remote_paths: TtlCache::new(MAX_REMOTE_PATH_CACHE_KEYS),
+            refresh: Arc::new(refresh::Scheduler::default()),
+            runtimes: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -127,19 +133,119 @@ struct RuntimeCompletionContext {
 }
 
 #[derive(Clone)]
-struct CachedCommands {
-    commands: Vec<String>,
+struct TtlCacheEntry<V> {
+    value: V,
     expires_at: Instant,
     stale_until: Instant,
     route: Option<refresh::Route>,
 }
 
-#[derive(Clone)]
-struct CachedPathEntries {
-    entries: Vec<FileEntry>,
-    expires_at: Instant,
-    stale_until: Instant,
-    route: Option<refresh::Route>,
+struct TtlCache<K, V> {
+    entries: Mutex<HashMap<K, TtlCacheEntry<V>>>,
+    max_entries: usize,
+}
+
+impl<K, V> TtlCache<K, V>
+where
+    K: Eq + std::hash::Hash + Clone,
+    V: Clone,
+{
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    #[cfg(test)]
+    fn lock(&self) -> std::sync::LockResult<MutexGuard<'_, HashMap<K, TtlCacheEntry<V>>>> {
+        self.entries.lock()
+    }
+
+    fn get_if<F>(&self, key: &K, lock_error: &'static str, predicate: F) -> AppResult<Option<V>>
+    where
+        F: FnOnce(&TtlCacheEntry<V>) -> bool,
+    {
+        let cache = self
+            .entries
+            .lock()
+            .map_err(|_| AppError::terminal(lock_error))?;
+        Ok(cache
+            .get(key)
+            .filter(|entry| predicate(entry))
+            .map(|entry| entry.value.clone()))
+    }
+
+    fn is_fresh<F>(&self, key: &K, predicate: F) -> bool
+    where
+        F: FnOnce(&TtlCacheEntry<V>) -> bool,
+    {
+        self.entries
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(key).cloned())
+            .is_some_and(|entry| entry.expires_at > Instant::now() && predicate(&entry))
+    }
+
+    fn insert(
+        &self,
+        key: K,
+        value: V,
+        ttl: Duration,
+        stale: Duration,
+        route: Option<refresh::Route>,
+    ) {
+        self.insert_many(std::iter::once(key), value, ttl, stale, route);
+    }
+
+    fn insert_many<I>(
+        &self,
+        keys: I,
+        value: V,
+        ttl: Duration,
+        stale: Duration,
+        route: Option<refresh::Route>,
+    ) where
+        I: IntoIterator<Item = K>,
+    {
+        let mut unique_keys: Vec<K> = Vec::new();
+        for key in keys {
+            if !unique_keys.iter().any(|existing| existing == &key) {
+                unique_keys.push(key);
+            }
+        }
+        if unique_keys.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let entry = TtlCacheEntry {
+            value,
+            expires_at: now + ttl,
+            stale_until: now + ttl + stale,
+            route,
+        };
+        if let Ok(mut cache) = self.entries.lock() {
+            cache.retain(|_, existing| existing.stale_until > now);
+            let incoming = unique_keys
+                .iter()
+                .filter(|key| !cache.contains_key(*key))
+                .count();
+            while cache.len() + incoming > self.max_entries {
+                let Some(oldest_key) = cache
+                    .iter()
+                    .filter(|(key, _)| !unique_keys.iter().any(|incoming| incoming == *key))
+                    .min_by_key(|(_, existing)| existing.expires_at)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                cache.remove(&oldest_key);
+            }
+            for key in unique_keys {
+                cache.insert(key, entry.clone());
+            }
+        }
+    }
 }
 
 fn route_fingerprint(session: &SavedSession, all_sessions: &[SavedSession]) -> AppResult<String> {
@@ -205,7 +311,7 @@ impl CommandCompletionService {
         let context = self.runtime_context(&normalized.runtime_session_id)?;
         if context.kind == RuntimeSessionKind::Ssh {
             if let Some(saved_session_id) = context.saved_session_id.as_deref() {
-                match self.prepare_remote_route_with_external(
+                match self.prepare_remote_route(
                     store.as_ref(),
                     external_launch.as_ref(),
                     saved_session_id,
@@ -260,7 +366,7 @@ impl CommandCompletionService {
         let context = self.runtime_context(&request.runtime_session_id)?;
         if context.kind == RuntimeSessionKind::Ssh {
             if let Some(session_id) = context.saved_session_id.as_deref() {
-                if self.prepare_remote_route(store, session_id).is_err() {
+                if self.prepare_remote_route(store, None, session_id).is_err() {
                     self.inner.refresh.invalidate(session_id);
                 }
             }
@@ -373,7 +479,7 @@ impl CommandCompletionService {
         app: Option<AppHandle>,
         saved_session_id: String,
     ) {
-        let Ok((session, all_sessions, route)) = self.prepare_remote_route_with_external(
+        let Ok((session, all_sessions, route)) = self.prepare_remote_route(
             store.as_ref(),
             external_launch.as_ref(),
             &saved_session_id,
@@ -446,7 +552,7 @@ impl CommandCompletionService {
             .await;
 
             if let Ok(commands) = result {
-                if service.route_still_current_with_external(
+                if service.route_still_current(
                     store.as_ref(),
                     external_launch.as_ref(),
                     &saved_session_id,
@@ -531,7 +637,7 @@ impl CommandCompletionService {
             .await;
 
             if let Ok((canonical, entries)) = result {
-                if service.route_still_current_with_external(
+                if service.route_still_current(
                     store.as_ref(),
                     external_launch.as_ref(),
                     &saved_session_id,
@@ -604,7 +710,7 @@ impl CommandCompletionService {
             return;
         };
         let Ok((session, all_sessions, route)) =
-            self.prepare_remote_route(store.as_ref(), &saved_session_id)
+            self.prepare_remote_route(store.as_ref(), None, &saved_session_id)
         else {
             self.inner.refresh.invalidate(&saved_session_id);
             return;
@@ -653,7 +759,7 @@ impl CommandCompletionService {
                 let Some(saved_session_id) = context.saved_session_id else {
                     return Ok(None);
                 };
-                let (session, all_sessions, route) = self.prepare_remote_route_with_external(
+                let (session, all_sessions, route) = self.prepare_remote_route(
                     store.as_ref(),
                     external_launch.as_ref(),
                     &saved_session_id,
@@ -695,7 +801,7 @@ impl CommandCompletionService {
                 )
                 .await
                 .map_err(|_| AppError::sftp("远端工作目录验证超时"))??;
-                if self.route_still_current_with_external(
+                if self.route_still_current(
                     store.as_ref(),
                     external_launch.as_ref(),
                     &saved_session_id,
@@ -717,24 +823,14 @@ impl CommandCompletionService {
         }
     }
 
-    #[cfg(test)]
     fn route_still_current(
-        &self,
-        store: &SqliteStore,
-        saved_session_id: &str,
-        route: &refresh::Route,
-    ) -> bool {
-        self.route_still_current_with_external(store, None, saved_session_id, route)
-    }
-
-    fn route_still_current_with_external(
         &self,
         store: &SqliteStore,
         external_launch: Option<&ExternalLaunchService>,
         saved_session_id: &str,
         route: &refresh::Route,
     ) -> bool {
-        match self.prepare_remote_route_with_external(store, external_launch, saved_session_id) {
+        match self.prepare_remote_route(store, external_launch, saved_session_id) {
             Ok((_, _, current)) => current == *route,
             Err(_) => {
                 self.inner.refresh.invalidate(saved_session_id);
@@ -744,14 +840,6 @@ impl CommandCompletionService {
     }
 
     fn prepare_remote_route(
-        &self,
-        store: &SqliteStore,
-        saved_session_id: &str,
-    ) -> AppResult<(SavedSession, Vec<SavedSession>, refresh::Route)> {
-        self.prepare_remote_route_with_external(store, None, saved_session_id)
-    }
-
-    fn prepare_remote_route_with_external(
         &self,
         store: &SqliteStore,
         external_launch: Option<&ExternalLaunchService>,
@@ -1049,38 +1137,31 @@ impl CommandCompletionService {
         lookup_directory: &str,
     ) -> AppResult<Vec<FileEntry>> {
         let key = remote_path_cache_key(saved_session_id, lookup_directory);
-        let cached = self
+        let now = Instant::now();
+        Ok(self
             .inner
             .remote_paths
-            .lock()
-            .map_err(|_| AppError::terminal("command completion path cache lock was poisoned"))?
-            .get(&key)
-            .cloned();
-        if let Some(entry) = cached.filter(|entry| {
-            entry.stale_until > Instant::now()
-                && entry
-                    .route
-                    .as_ref()
-                    .is_none_or(|route| self.inner.refresh.current(route))
-        }) {
-            return Ok(entry.entries.clone());
-        }
-        Ok(Vec::new())
+            .get_if(
+                &key,
+                "command completion path cache lock was poisoned",
+                |entry| {
+                    entry.stale_until > now
+                        && entry
+                            .route
+                            .as_ref()
+                            .is_none_or(|route| self.inner.refresh.current(route))
+                },
+            )?
+            .unwrap_or_default())
     }
 
     fn remote_path_cache_is_fresh(&self, key: &str) -> bool {
-        self.inner
-            .remote_paths
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(key).cloned())
-            .is_some_and(|entry| {
-                entry.expires_at > Instant::now()
-                    && entry
-                        .route
-                        .as_ref()
-                        .is_none_or(|route| self.inner.refresh.current(route))
-            })
+        self.inner.remote_paths.is_fresh(&key.to_string(), |entry| {
+            entry
+                .route
+                .as_ref()
+                .is_none_or(|route| self.inner.refresh.current(route))
+        })
     }
 
     #[cfg(test)]
@@ -1102,32 +1183,21 @@ impl CommandCompletionService {
 
     fn local_path_entries(&self, directory: &str) -> Vec<FileEntry> {
         let now = Instant::now();
-        if let Ok(cache) = self.inner.local_paths.lock() {
-            if let Some(cached) = cache.get(directory).filter(|entry| entry.expires_at > now) {
-                return cached.entries.clone();
-            }
+        if let Ok(Some(cached)) = self.inner.local_paths.get_if(
+            &directory.to_string(),
+            "command completion local path cache lock was poisoned",
+            |entry| entry.expires_at > now,
+        ) {
+            return cached;
         }
         let entries = list_local_path_entries(directory);
-        if let Ok(mut cache) = self.inner.local_paths.lock() {
-            cache.retain(|_, entry| entry.expires_at > now);
-            while cache.len() >= MAX_LOCAL_PATH_CACHE_KEYS {
-                let Some(oldest_key) = cache
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.expires_at)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                cache.remove(&oldest_key);
-            }
-            cache.insert(
-                directory.to_string(),
-                CachedLocalPathEntries {
-                    entries: entries.clone(),
-                    expires_at: now + LOCAL_PATH_TTL,
-                },
-            );
-        }
+        self.inner.local_paths.insert(
+            directory.to_string(),
+            entries.clone(),
+            LOCAL_PATH_TTL,
+            Duration::ZERO,
+            None,
+        );
         entries
     }
 
@@ -1140,87 +1210,65 @@ impl CommandCompletionService {
         route: Option<refresh::Route>,
     ) {
         sort_path_entries(&mut entries);
-        let now = Instant::now();
-        let cached = CachedPathEntries {
+        let requested_key = remote_path_cache_key(saved_session_id, requested_directory);
+        let canonical_key = remote_path_cache_key(saved_session_id, canonical_directory);
+        self.inner.remote_paths.insert_many(
+            [requested_key, canonical_key],
             entries,
-            expires_at: now + REMOTE_PATH_TTL,
-            stale_until: now + REMOTE_PATH_TTL + REMOTE_PATH_STALE,
+            REMOTE_PATH_TTL,
+            REMOTE_PATH_STALE,
             route,
-        };
-        if let Ok(mut cache) = self.inner.remote_paths.lock() {
-            cache.retain(|_, entry| entry.stale_until > now);
-            let requested_key = remote_path_cache_key(saved_session_id, requested_directory);
-            let canonical_key = remote_path_cache_key(saved_session_id, canonical_directory);
-            let incoming_keys = if requested_key == canonical_key { 1 } else { 2 };
-            while cache.len() + incoming_keys > MAX_REMOTE_PATH_CACHE_KEYS {
-                let Some(oldest_key) = cache
-                    .iter()
-                    .filter(|(key, _)| *key != &requested_key && *key != &canonical_key)
-                    .min_by_key(|(_, entry)| entry.expires_at)
-                    .map(|(key, _)| key.clone())
-                else {
-                    break;
-                };
-                cache.remove(&oldest_key);
-            }
-            cache.insert(requested_key, cached.clone());
-            cache.insert(canonical_key, cached);
-        }
+        );
     }
 
     fn local_commands(&self) -> AppResult<Vec<String>> {
         let now = Instant::now();
-        {
-            let cache = self.local_command_cache()?;
-            if let Some(entry) = cache.as_ref().filter(|entry| entry.expires_at > now) {
-                return Ok(entry.commands.clone());
-            }
+        if let Some(cached) = self.inner.local_commands.get_if(
+            &(),
+            "command completion local cache lock was poisoned",
+            |entry| entry.expires_at > now,
+        )? {
+            return Ok(cached);
         }
 
         let commands = scan_local_commands();
-        let mut cache = self.local_command_cache()?;
-        *cache = Some(CachedCommands {
-            commands: commands.clone(),
-            expires_at: now + LOCAL_COMMAND_TTL,
-            stale_until: now + LOCAL_COMMAND_TTL,
-            route: None,
-        });
+        self.inner.local_commands.insert(
+            (),
+            commands.clone(),
+            LOCAL_COMMAND_TTL,
+            Duration::ZERO,
+            None,
+        );
         Ok(commands)
     }
 
-    fn local_command_cache(&self) -> AppResult<MutexGuard<'_, Option<CachedCommands>>> {
-        self.inner
-            .local_commands
-            .lock()
-            .map_err(|_| AppError::terminal("command completion local cache lock was poisoned"))
-    }
-
     fn remote_commands(&self, saved_session_id: &str) -> AppResult<Vec<String>> {
-        let cached = self.remote_command_cache()?.get(saved_session_id).cloned();
-        if let Some(entry) = cached.filter(|entry| {
-            entry.stale_until > Instant::now()
-                && entry
-                    .route
-                    .as_ref()
-                    .is_none_or(|route| self.inner.refresh.current(route))
-        }) {
-            return Ok(entry.commands.clone());
-        }
-        Ok(Vec::new())
+        let now = Instant::now();
+        Ok(self
+            .inner
+            .remote_commands
+            .get_if(
+                &saved_session_id.to_string(),
+                "command completion remote cache lock was poisoned",
+                |entry| {
+                    entry.stale_until > now
+                        && entry
+                            .route
+                            .as_ref()
+                            .is_none_or(|route| self.inner.refresh.current(route))
+                },
+            )?
+            .unwrap_or_default())
     }
 
     fn remote_cache_is_fresh(&self, saved_session_id: &str) -> bool {
         self.inner
             .remote_commands
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(saved_session_id).cloned())
-            .is_some_and(|entry| {
-                entry.expires_at > Instant::now()
-                    && entry
-                        .route
-                        .as_ref()
-                        .is_none_or(|route| self.inner.refresh.current(route))
+            .is_fresh(&saved_session_id.to_string(), |entry| {
+                entry
+                    .route
+                    .as_ref()
+                    .is_none_or(|route| self.inner.refresh.current(route))
             })
     }
 
@@ -1236,35 +1284,13 @@ impl CommandCompletionService {
         route: Option<refresh::Route>,
     ) {
         let commands = normalize_command_names(commands, MAX_SYSTEM_COMMANDS);
-        if let Ok(mut cache) = self.inner.remote_commands.lock() {
-            cache.retain(|_, entry| entry.stale_until > Instant::now());
-            if !cache.contains_key(saved_session_id) && cache.len() >= MAX_REMOTE_COMMAND_CACHE_KEYS
-            {
-                if let Some(oldest) = cache
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.expires_at)
-                    .map(|(key, _)| key.clone())
-                {
-                    cache.remove(&oldest);
-                }
-            }
-            cache.insert(
-                saved_session_id.to_string(),
-                CachedCommands {
-                    commands,
-                    expires_at: Instant::now() + REMOTE_COMMAND_TTL,
-                    stale_until: Instant::now() + REMOTE_COMMAND_TTL + REMOTE_COMMAND_STALE,
-                    route,
-                },
-            );
-        }
-    }
-
-    fn remote_command_cache(&self) -> AppResult<MutexGuard<'_, HashMap<String, CachedCommands>>> {
-        self.inner
-            .remote_commands
-            .lock()
-            .map_err(|_| AppError::terminal("command completion remote cache lock was poisoned"))
+        self.inner.remote_commands.insert(
+            saved_session_id.to_string(),
+            commands,
+            REMOTE_COMMAND_TTL,
+            REMOTE_COMMAND_STALE,
+            route,
+        );
     }
 }
 
@@ -2545,23 +2571,23 @@ mod tests {
         });
         let target = save_session(&store, target_draft).unwrap();
         let service = CommandCompletionService::new();
-        let (_, _, old_route) = service.prepare_remote_route(&store, &target.id).unwrap();
+        let (_, _, old_route) = service.prepare_remote_route(&store, None, &target.id).unwrap();
         let mut changed_jump = ssh_draft("jump");
         changed_jump.id = Some(jump.id);
         changed_jump.host = "changed.invalid".into();
         save_session(&store, changed_jump).unwrap();
-        assert!(!service.route_still_current(&store, &target.id, &old_route));
+        assert!(!service.route_still_current(&store, None, &target.id, &old_route));
         assert!(!service
             .inner
             .refresh
             .publish(&old_route, || panic!("old jump route")));
-        let (_, _, new_route) = service.prepare_remote_route(&store, &target.id).unwrap();
-        assert!(service.route_still_current(&store, &target.id, &new_route));
+        let (_, _, new_route) = service.prepare_remote_route(&store, None, &target.id).unwrap();
+        assert!(service.route_still_current(&store, None, &target.id, &new_route));
         let mut changed_target = ssh_draft("target");
         changed_target.id = Some(target.id.clone());
         changed_target.port = 2222;
         save_session(&store, changed_target).unwrap();
-        assert!(!service.route_still_current(&store, &target.id, &new_route));
+        assert!(!service.route_still_current(&store, None, &target.id, &new_route));
     }
 
     #[test]

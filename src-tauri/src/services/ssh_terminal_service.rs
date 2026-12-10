@@ -13,9 +13,7 @@ use std::{
 
 use russh::{
     client,
-    keys::{
-        self, agent::AgentIdentity, load_secret_key, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
-    },
+    keys::{self, load_secret_key, PrivateKey},
     ChannelMsg, Pty,
 };
 use tokio::sync::{mpsc as tokio_mpsc, Notify};
@@ -28,6 +26,13 @@ use crate::{
         ssh_command_service::{SshCommandSecretResolver, SystemSshSecretResolver},
         ssh_container_service::{build_container_exec_command, enabled_container_options},
         ssh_native_tunnels::{ForwardedTcpip, NativeTunnels},
+        ssh_transport::{
+            authenticate_agent, authenticate_agent_matching, authenticate_keyboard_password,
+            authenticate_password, authenticate_private_key, authenticate_private_key_path,
+            connect_hop_direct_or_proxy, connect_hop_through, key_error, matching_jump_session,
+            required_credential_ref, russh_error, ssh_client_config, NativeAuthInteraction,
+            SshClientHandler,
+        },
     },
     validation::required_text,
 };
@@ -279,11 +284,9 @@ fn spawn_native_ssh_runtime(
             .iter()
             .filter(|hop| !hop.trim().is_empty())
             .map(|hop| {
-                if let Some(saved) = super::ssh_command_service::matching_jump_session(
-                    hop,
-                    secrets.saved_ssh_sessions(),
-                    &session.id,
-                ) {
+                if let Some(saved) =
+                    matching_jump_session(hop, secrets.saved_ssh_sessions(), &session.id)
+                {
                     NativeSshTarget::from_session(saved, secrets)
                         .map(|target| NativeSshHop::Saved(Box::new(target)))
                 } else {
@@ -800,97 +803,25 @@ impl NativeSshTarget {
     }
 }
 
-#[derive(Debug)]
-struct NativeSshHandler {
-    forwarded: tokio_mpsc::Sender<ForwardedTcpip>,
-    host: String,
-    port: u16,
-    windows_server: Option<Arc<AtomicBool>>,
-}
-
-impl client::Handler for NativeSshHandler {
-    type Error = russh::Error;
-
-    async fn channel_open_confirmation(
-        &mut self,
-        _: russh::ChannelId,
-        _: u32,
-        _: u32,
-        session: &mut client::Session,
-    ) -> Result<(), Self::Error> {
-        if let Some(windows) = &self.windows_server {
-            windows.store(
-                String::from_utf8_lossy(session.remote_sshid())
-                    .to_ascii_lowercase()
-                    .contains("windows"),
-                Ordering::SeqCst,
-            );
-        }
-        Ok(())
-    }
-
-    async fn check_server_key(
-        &mut self,
-        server_public_key: &PublicKey,
-    ) -> Result<bool, Self::Error> {
-        verify_native_server_key(&self.host, self.port, server_public_key).map_err(|error| {
-            russh::Error::IO(std::io::Error::other(format!(
-                "SSH 主机密钥校验失败: {error}"
-            )))
-        })?;
-        Ok(true)
-    }
-
-    async fn server_channel_open_forwarded_tcpip(
-        &mut self,
-        channel: russh::Channel<client::Msg>,
-        connected_address: &str,
-        connected_port: u32,
-        _originator_address: &str,
-        _originator_port: u32,
-        session: &mut client::Session,
-    ) -> Result<(), Self::Error> {
-        // Never wait for channel IO inside the SSH driver callback.
-        if let Err(rejected) = self.forwarded.try_send(ForwardedTcpip {
-            channel,
-            connected_address: connected_address.to_owned(),
-            connected_port,
-        }) {
-            let incoming = rejected.into_inner();
-            session.close(incoming.channel.id())?;
-        }
-        Ok(())
-    }
-}
-
-fn verify_native_server_key(host: &str, port: u16, key: &PublicKey) -> Result<(), keys::Error> {
-    super::ssh_host_key::verify_server_key(host, port, key)
-}
 async fn connect_native_ssh(
     target: &NativeSshTarget,
     forwarded: tokio_mpsc::Sender<ForwardedTcpip>,
     interaction: &mut NativeAuthInteraction,
     windows_server: Arc<AtomicBool>,
 ) -> AppResult<(
-    client::Handle<NativeSshHandler>,
-    Vec<client::Handle<NativeSshHandler>>,
+    client::Handle<SshClientHandler>,
+    Vec<client::Handle<SshClientHandler>>,
 )> {
-    let config = client::Config {
-        inactivity_timeout: None,
-        keepalive_interval: target.keepalive_interval,
-        keepalive_max: DEFAULT_KEEPALIVE_MAX,
-        ..Default::default()
-    };
+    let config = ssh_client_config(None, target.keepalive_interval, Some(DEFAULT_KEEPALIVE_MAX));
     let connect = async {
-        let handler = NativeSshHandler {
+        let handler = SshClientHandler::for_terminal(
+            target.host.clone(),
+            target.port,
             forwarded,
-            host: target.host.clone(),
-            port: target.port,
-            windows_server: Some(windows_server),
-        };
-        let config = Arc::new(config);
+            Some(windows_server),
+        );
         if !target.resolved_jumps.is_empty() {
-            let mut jumps: Vec<client::Handle<NativeSshHandler>> = Vec::new();
+            let mut jumps: Vec<client::Handle<SshClientHandler>> = Vec::new();
             for hop in &target.resolved_jumps {
                 let hop = match hop {
                     NativeSshHop::Saved(hop) => *hop.clone(),
@@ -915,66 +846,48 @@ async fn connect_native_ssh(
                     }
                 };
                 let (forwarded, _unused) = tokio_mpsc::channel(1);
-                let handler = NativeSshHandler {
-                    forwarded,
-                    host: hop.host.clone(),
-                    port: hop.port,
-                    windows_server: None,
-                };
+                let handler =
+                    SshClientHandler::for_terminal(hop.host.clone(), hop.port, forwarded, None);
                 let mut handle = if let Some(upstream) = jumps.last() {
-                    let channel = upstream
-                        .channel_open_direct_tcpip(&hop.host, u32::from(hop.port), "127.0.0.1", 0)
-                        .await
-                        .map_err(russh_error)?;
-                    client::connect_stream(Arc::clone(&config), channel.into_stream(), handler)
-                        .await
-                        .map_err(russh_error)?
-                } else if let Some(stream) = super::ssh_native_proxy::spawn_target_stream(
-                    &hop.host,
-                    hop.port,
-                    &hop.username,
-                    hop.proxy_command.as_deref(),
-                    &[],
-                )? {
-                    client::connect_stream(Arc::clone(&config), stream, handler)
-                        .await
-                        .map_err(russh_error)?
+                    connect_hop_through(
+                        upstream,
+                        &hop.host,
+                        hop.port,
+                        Arc::clone(&config),
+                        handler,
+                    )
+                    .await?
                 } else {
-                    client::connect(Arc::clone(&config), (hop.host.as_str(), hop.port), handler)
-                        .await
-                        .map_err(russh_error)?
+                    connect_hop_direct_or_proxy(
+                        &hop.host,
+                        hop.port,
+                        &hop.username,
+                        hop.proxy_command.as_deref(),
+                        &[],
+                        Arc::clone(&config),
+                        handler,
+                    )
+                    .await?
                 };
                 authenticate_native_ssh(&mut handle, &hop, interaction).await?;
                 jumps.push(handle);
             }
             let upstream = jumps.last().expect("resolved jump chain is nonempty");
-            let channel = upstream
-                .channel_open_direct_tcpip(&target.host, u32::from(target.port), "127.0.0.1", 0)
-                .await
-                .map_err(russh_error)?;
-            let handle = client::connect_stream(config, channel.into_stream(), handler)
-                .await
-                .map_err(russh_error)?;
+            let handle =
+                connect_hop_through(upstream, &target.host, target.port, config, handler).await?;
             return Ok((handle, jumps));
         }
-        let stream = super::ssh_native_proxy::spawn_target_stream(
+        connect_hop_direct_or_proxy(
             &target.host,
             target.port,
             &target.username,
             target.proxy_command.as_deref(),
             &target.jump_hosts,
-        )?;
-        if let Some(stream) = stream {
-            client::connect_stream(config, stream, handler)
-                .await
-                .map_err(russh_error)
-                .map(|handle| (handle, Vec::new()))
-        } else {
-            client::connect(config, (target.host.as_str(), target.port), handler)
-                .await
-                .map_err(russh_error)
-                .map(|handle| (handle, Vec::new()))
-        }
+            config,
+            handler,
+        )
+        .await
+        .map(|handle| (handle, Vec::new()))
     };
     if let Some(timeout) = target.connect_timeout {
         tokio::time::timeout(timeout, connect)
@@ -986,19 +899,14 @@ async fn connect_native_ssh(
 }
 
 async fn authenticate_native_ssh(
-    handle: &mut client::Handle<NativeSshHandler>,
+    handle: &mut client::Handle<SshClientHandler>,
     target: &NativeSshTarget,
     interaction: &mut NativeAuthInteraction,
 ) -> AppResult<()> {
     let username = target.username.clone();
     let authenticated = match &target.auth {
         NativeSshAuth::Password(password) => {
-            if handle
-                .authenticate_password(username.clone(), password.clone())
-                .await
-                .map_err(russh_error)?
-                .success()
-            {
+            if authenticate_password(handle, username.clone(), password.clone()).await? {
                 true
             } else {
                 authenticate_keyboard_password(handle, username, Some(password), interaction)
@@ -1009,8 +917,8 @@ async fn authenticate_native_ssh(
             identity_file,
             passphrase,
         } => {
-            let key = load_secret_key(identity_file, passphrase.as_deref()).map_err(key_error)?;
-            authenticate_private_key(handle, username, key).await?
+            authenticate_private_key_path(handle, username, identity_file, passphrase.as_deref())
+                .await?
         }
         NativeSshAuth::Agent => authenticate_agent(handle, username).await.unwrap_or(false),
         NativeSshAuth::OpenSsh {
@@ -1068,11 +976,8 @@ async fn authenticate_native_ssh(
                 let password = interaction
                     .answer("跳板登录", "", "Password:", false)
                     .await?;
-                authenticated = handle
-                    .authenticate_password(username.clone(), password.clone())
-                    .await
-                    .map_err(russh_error)?
-                    .success();
+                authenticated =
+                    authenticate_password(handle, username.clone(), password.clone()).await?;
                 if !authenticated {
                     authenticated = authenticate_keyboard_password(
                         handle,
@@ -1112,250 +1017,6 @@ async fn authenticate_native_ssh(
             target.username, target.host, target.port
         )))
     }
-}
-
-struct NativeAuthInteraction {
-    input: tokio_mpsc::UnboundedReceiver<Vec<u8>>,
-    output: tokio_mpsc::Sender<Vec<u8>>,
-    pending: Arc<AtomicBool>,
-}
-
-impl NativeAuthInteraction {
-    async fn answer(
-        &mut self,
-        name: &str,
-        instructions: &str,
-        prompt: &str,
-        echo: bool,
-    ) -> AppResult<String> {
-        fn clean(value: &str) -> String {
-            value
-                .chars()
-                .filter(|ch| !ch.is_control() || *ch == '\n')
-                .take(2048)
-                .collect()
-        }
-        while self.input.try_recv().is_ok() {}
-        self.pending.store(true, Ordering::SeqCst);
-        struct Reset(Arc<AtomicBool>);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let _reset = Reset(Arc::clone(&self.pending));
-        self.output
-            .send(
-                format!(
-                    "\r\n[SSH 认证] {} {}\r\n{}",
-                    clean(name),
-                    clean(instructions),
-                    clean(prompt)
-                )
-                .into_bytes(),
-            )
-            .await
-            .map_err(|_| AppError::ssh("SSH 终端已关闭"))?;
-        let mut answer = Vec::new();
-        while let Some(input) = self.input.recv().await {
-            for byte in input {
-                match byte {
-                    b'\r' | b'\n' => {
-                        self.output
-                            .send(b"\r\n".to_vec())
-                            .await
-                            .map_err(|_| AppError::ssh("SSH 终端已关闭"))?;
-                        return String::from_utf8(answer)
-                            .map_err(|_| AppError::credential("SSH 认证响应必须是 UTF-8 文本"));
-                    }
-                    3 => return Err(AppError::credential("SSH 认证已取消")),
-                    8 | 127 => {
-                        answer.pop();
-                    }
-                    byte if !byte.is_ascii_control() => {
-                        if answer.len() >= 4096 {
-                            return Err(AppError::credential("SSH 认证响应过长"));
-                        }
-                        answer.push(byte);
-                        if echo {
-                            let _ = self.output.send(vec![byte]).await;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Err(AppError::ssh("SSH 终端已关闭"))
-    }
-}
-
-async fn authenticate_keyboard_password(
-    handle: &mut client::Handle<NativeSshHandler>,
-    username: String,
-    password: Option<&str>,
-    interaction: &mut NativeAuthInteraction,
-) -> AppResult<bool> {
-    use client::KeyboardInteractiveAuthResponse as Response;
-    let mut response = handle
-        .authenticate_keyboard_interactive_start(username, None)
-        .await
-        .map_err(russh_error)?;
-    for _ in 0..8 {
-        match response {
-            Response::Success => return Ok(true),
-            Response::Failure { .. } => return Ok(false),
-            Response::InfoRequest {
-                name,
-                instructions,
-                prompts,
-            } => {
-                let mut answers = Vec::with_capacity(prompts.len());
-                for prompt in prompts {
-                    if let Some(password) =
-                        password.filter(|_| is_password_prompt(&prompt.prompt, prompt.echo))
-                    {
-                        answers.push(password.to_owned());
-                    } else {
-                        answers.push(
-                            interaction
-                                .answer(&name, &instructions, &prompt.prompt, prompt.echo)
-                                .await?,
-                        );
-                    }
-                }
-                response = handle
-                    .authenticate_keyboard_interactive_respond(answers)
-                    .await
-                    .map_err(russh_error)?;
-            }
-        }
-    }
-    Err(AppError::credential("SSH 交互认证轮次过多"))
-}
-
-fn is_password_prompt(prompt: &str, echo: bool) -> bool {
-    let prompt = prompt.trim().to_lowercase();
-    !echo
-        && matches!(
-            prompt.as_str(),
-            "password:" | "password" | "密码:" | "密码："
-        )
-}
-
-async fn authenticate_private_key(
-    handle: &mut client::Handle<NativeSshHandler>,
-    username: String,
-    key: PrivateKey,
-) -> AppResult<bool> {
-    let hash = handle
-        .best_supported_rsa_hash()
-        .await
-        .map_err(russh_error)?
-        .flatten();
-    handle
-        .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-        .await
-        .map_err(russh_error)
-        .map(|result| result.success())
-}
-
-async fn authenticate_agent(
-    handle: &mut client::Handle<NativeSshHandler>,
-    username: String,
-) -> AppResult<bool> {
-    authenticate_agent_matching(handle, username, None).await
-}
-
-async fn authenticate_agent_matching(
-    handle: &mut client::Handle<NativeSshHandler>,
-    username: String,
-    allowed: Option<&[PublicKey]>,
-) -> AppResult<bool> {
-    let mut agent = connect_agent().await?;
-    let identities = agent.request_identities().await.map_err(agent_error)?;
-    for identity in identities {
-        let key = match &identity {
-            AgentIdentity::PublicKey { key, .. } => key.clone(),
-            AgentIdentity::Certificate { .. } => identity.public_key().into_owned(),
-        };
-        if allowed.is_some_and(|allowed| {
-            !allowed
-                .iter()
-                .any(|selected| selected.key_data() == key.key_data())
-        }) {
-            continue;
-        }
-        let hash = handle
-            .best_supported_rsa_hash()
-            .await
-            .map_err(russh_error)?
-            .flatten();
-        let result = handle
-            .authenticate_publickey_with(username.clone(), key, hash, &mut agent)
-            .await
-            .map_err(|error| AppError::credential(format!("SSH agent 认证失败: {error}")))?;
-        if result.success() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-#[cfg(unix)]
-async fn connect_agent() -> AppResult<
-    keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>,
-> {
-    keys::agent::client::AgentClient::connect_env()
-        .await
-        .map(|client| client.dynamic())
-        .map_err(agent_error)
-}
-
-#[cfg(windows)]
-async fn connect_agent() -> AppResult<
-    keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>,
-> {
-    const OPENSSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
-
-    match keys::agent::client::AgentClient::connect_named_pipe(OPENSSH_AGENT_PIPE).await {
-        Ok(client) => Ok(client.dynamic()),
-        Err(openssh_error) => keys::agent::client::AgentClient::connect_pageant()
-            .await
-            .map(|client| client.dynamic())
-            .map_err(|pageant_error| {
-                AppError::credential(format!(
-                    "SSH agent 连接失败: OpenSSH agent ({OPENSSH_AGENT_PIPE}) {openssh_error}; Pageant {pageant_error}"
-                ))
-            }),
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-async fn connect_agent() -> AppResult<
-    keys::agent::client::AgentClient<Box<dyn keys::agent::client::AgentStream + Send + Unpin>>,
-> {
-    Err(AppError::unsupported("当前平台不支持 SSH agent 认证"))
-}
-
-fn required_credential_ref<'a>(session: &'a SavedSession, message: &str) -> AppResult<&'a str> {
-    session
-        .credential_ref
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::validation(message))
-}
-
-fn russh_error(error: russh::Error) -> AppError {
-    AppError::ssh(error.to_string())
-}
-
-fn key_error(error: keys::Error) -> AppError {
-    AppError::credential(format!("SSH 私钥解析失败: {error}"))
-}
-
-fn agent_error(error: keys::Error) -> AppError {
-    AppError::credential(format!("SSH agent 连接失败: {error}"))
 }
 
 struct NativeSshReader {
