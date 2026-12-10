@@ -2,6 +2,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { makeTransferTask } from "../../test/fixtures";
 import type { TransferEndpoint, TransferStatus, TransferTask } from "./fileTypes";
 import { resolveFileDragDropEvent } from "./fileDragDropModel";
 import { endpointTargetPath, parentEndpointPath } from "./fileTransferPaths";
@@ -25,25 +26,19 @@ const transferStatusArb: fc.Arbitrary<TransferStatus> = fc.constantFrom(
 const terminalStatuses = new Set<TransferStatus>(["done", "failed", "cancelled"]);
 
 function makeTask(id: string, overrides: Partial<TransferTask> = {}): TransferTask {
-  return {
+  return makeTransferTask({
     id,
     saved_session_id: "sess-1",
-    direction: "upload",
     local_path: "C:\\tmp\\file.bin",
     remote_path: "/tmp/file.bin",
-    kind: "file",
-    conflict_policy: "overwrite",
     status: "running",
-    transferred_bytes: 0,
-    total_bytes: 100,
-    error_message: null,
     created_at_ms: 1000,
     updated_at_ms: 1000,
     task_origin: "file_transfer",
     group_id: null,
     group_name: null,
     ...overrides,
-  };
+  });
 }
 
 describe("Wave 4 PBT: file transfer snapshots, grouping, paths & drag-drop", () => {

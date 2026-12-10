@@ -1,27 +1,8 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
+import { renderTestUi as render } from "../../test/harness";
 import { TerminalToolbar } from "./TerminalToolbar";
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  return {
-    container,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-}
 
 describe("TerminalToolbar", () => {
   it("uses an x icon for closing the active split pane", () => {

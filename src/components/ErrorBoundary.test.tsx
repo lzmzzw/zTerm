@@ -1,8 +1,8 @@
 // Author: Liz
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { renderTestUi } from "../test/harness";
 import { ErrorBoundary } from "./ErrorBoundary";
 
 function Boom({ shouldThrow }: { shouldThrow: boolean }) {
@@ -20,40 +20,29 @@ describe("ErrorBoundary", () => {
 
   it("isolates render errors and recovers when reset is clicked", () => {
     const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
-    const container = document.createElement("div");
-    document.body.appendChild(container);
-    const root = createRoot(container);
     let shouldThrow = true;
+    const renderTree = () => (
+      <ErrorBoundary fallbackTitle="测试边界">
+        <Boom shouldThrow={shouldThrow} />
+      </ErrorBoundary>
+    );
+    const view = renderTestUi(renderTree());
 
-    act(() => {
-      root.render(
-        <ErrorBoundary fallbackTitle="测试边界">
-          <Boom shouldThrow={shouldThrow} />
-        </ErrorBoundary>,
-      );
-    });
-
-    const alert = container.querySelector('[role="alert"]');
+    const alert = view.container.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain("测试边界");
     expect(alert?.textContent).toContain("模拟组件崩溃");
 
     shouldThrow = false;
-    act(() => {
-      root.render(
-        <ErrorBoundary fallbackTitle="测试边界">
-          <Boom shouldThrow={shouldThrow} />
-        </ErrorBoundary>,
-      );
-    });
+    view.rerender(renderTree());
 
-    const button = container.querySelector("button");
+    const button = view.container.querySelector("button");
     expect(button?.textContent).toBe("重试渲染");
     act(() => {
       button?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
 
-    expect(container.textContent).toContain("正常内容");
-    act(() => root.unmount());
+    expect(view.container.textContent).toContain("正常内容");
+    view.unmount();
     consoleSpy.mockRestore();
   });
 });

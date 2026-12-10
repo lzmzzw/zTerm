@@ -96,6 +96,7 @@ import { isReusableConnectionTab } from "../features/terminal-layout/terminalLay
 import { useTerminalLayoutStore } from "../features/terminal-layout/terminalLayoutStore";
 import type { PaneNode, TerminalLayoutTab } from "../features/terminal-layout/types";
 import { listenTauri } from "../lib/tauriClient";
+import { pickStoreKeys } from "../lib/pickStoreKeys";
 import { fallbackOnlyErrorMessage, unknownErrorMessage } from "../lib/unknownErrorMessage";
 
 async function stopAgentCodexSession(session: AgentCodexSession) {
@@ -140,64 +141,26 @@ function useLatestRef<T>(value: T) {
 
 export function AppShell() {
   const {
-    groups,
-    sessions,
-    sessionError,
-    loadSessions,
-    saveGroup,
-    saveSession,
-    exportCsv,
-    testSession,
-    deleteGroup,
-    deleteSession,
+    groups, sessions, error: sessionError, loadSessions, saveGroup, saveSession,
+    exportCsv, testSession, deleteGroup, deleteSession,
   } = useSessionStore(
-    useShallow((state) => ({
-      groups: state.groups,
-      sessions: state.sessions,
-      sessionError: state.error,
-      loadSessions: state.loadSessions,
-      saveGroup: state.saveGroup,
-      saveSession: state.saveSession,
-      exportCsv: state.exportCsv,
-      testSession: state.testSession,
-      deleteGroup: state.deleteGroup,
-      deleteSession: state.deleteSession,
-    })),
+    useShallow((state) => pickStoreKeys(state, [
+      "groups", "sessions", "error", "loadSessions", "saveGroup", "saveSession",
+      "exportCsv", "testSession", "deleteGroup", "deleteSession",
+    ])),
   );
   const {
-    appSettings,
-    terminalProfiles,
-    shortcutDefinitions,
-    mcpStatus,
-    settingsLoading,
-    settingsError,
-    loadSettings,
-    saveAppSettings,
-    resetAppSettingsSection,
-    saveCredential,
-    readCredentialSecret,
-    detectTerminalProfiles,
-    setDefaultTerminalProfile,
-    setMcpEnabled,
-    rotateMcpToken,
+    appSettings, terminalProfiles, shortcutDefinitions, mcpStatus,
+    loading: settingsLoading, error: settingsError, loadSettings, saveAppSettings,
+    resetAppSettingsSection, saveCredential, readCredentialSecret, detectTerminalProfiles,
+    setDefaultTerminalProfile, setMcpEnabled, rotateMcpToken,
   } = useSettingsStore(
-    useShallow((state) => ({
-      appSettings: state.appSettings,
-      terminalProfiles: state.terminalProfiles,
-      shortcutDefinitions: state.shortcutDefinitions,
-      mcpStatus: state.mcpStatus,
-      settingsLoading: state.loading,
-      settingsError: state.error,
-      loadSettings: state.loadSettings,
-      saveAppSettings: state.saveAppSettings,
-      resetAppSettingsSection: state.resetAppSettingsSection,
-      saveCredential: state.saveCredential,
-      readCredentialSecret: state.readCredentialSecret,
-      detectTerminalProfiles: state.detectTerminalProfiles,
-      setDefaultTerminalProfile: state.setDefaultTerminalProfile,
-      setMcpEnabled: state.setMcpEnabled,
-      rotateMcpToken: state.rotateMcpToken,
-    })),
+    useShallow((state) => pickStoreKeys(state, [
+      "appSettings", "terminalProfiles", "shortcutDefinitions", "mcpStatus",
+      "loading", "error", "loadSettings", "saveAppSettings",
+      "resetAppSettingsSection", "saveCredential", "readCredentialSecret", "detectTerminalProfiles",
+      "setDefaultTerminalProfile", "setMcpEnabled", "rotateMcpToken",
+    ])),
   );
   const [terminalError, setTerminalError] = useState<string | null>(null);
   const [sessionActionError, setSessionActionError] = useState<string | null>(null);
@@ -235,176 +198,64 @@ export function AppShell() {
   const [historyView, setHistoryView] = useState<CommandHistoryView>("history");
   const [deduplicateHistory, setDeduplicateHistory] = useState(true);
   const [historyQuery, setHistoryQuery] = useState("");
-  const {
-    loadPendingInvocations,
-    bindApprovalModeToSession,
-    setApprovalMode,
-    confirmTool,
-  } = useMcpStore(
-    useShallow((state) => ({
-      loadPendingInvocations: state.loadPendingInvocations,
-      bindApprovalModeToSession: state.bindApprovalModeToSession,
-      setApprovalMode: state.setApprovalMode,
-      confirmTool: state.confirmTool,
-    })),
+  const { loadPendingInvocations, bindApprovalModeToSession, setApprovalMode, confirmTool } = useMcpStore(
+    useShallow((state) => pickStoreKeys(state, ["loadPendingInvocations", "bindApprovalModeToSession", "setApprovalMode", "confirmTool"])),
   );
-  const {
-    mcpApprovalMode,
-    mcpPendingInvocations,
-    agentError,
-  } = useMcpStore(
+  const { mcpApprovalMode, mcpPendingInvocations, agentError } = useMcpStore(
     useShallow((state) =>
       activeTool === "agent"
-        ? {
-            mcpApprovalMode: state.approvalMode,
-            mcpPendingInvocations: state.pendingInvocations,
-            agentError: state.error,
-          }
+        ? { mcpApprovalMode: state.approvalMode, mcpPendingInvocations: state.pendingInvocations, agentError: state.error }
         : EMPTY_MCP_PANEL_STATE,
     ),
   );
   const {
-    setPath: setFilePath,
-    selectPath,
-    selectPaths,
-    clearFiles,
-    listFiles,
-    mkdir,
-    upload,
-    download,
-    deletePath,
-    renamePath,
-    classifyLocalPaths,
-    checkTransferConflicts,
-    bindTransferEvents,
-    loadTransfers,
-    retryTransfer,
-    pauseTransfer,
-    resumeTransfer,
-    cancelTransfer,
-    deleteTransfer,
+    setPath: setFilePath, selectPath, selectPaths, clearFiles, listFiles, mkdir, upload, download,
+    deletePath, renamePath, classifyLocalPaths, checkTransferConflicts, bindTransferEvents,
+    loadTransfers, retryTransfer, pauseTransfer, resumeTransfer, cancelTransfer, deleteTransfer,
   } = useFileStore(
-    useShallow((state) => ({
-      setPath: state.setPath,
-      selectPath: state.selectPath,
-      selectPaths: state.selectPaths,
-      clearFiles: state.clearFiles,
-      listFiles: state.listFiles,
-      mkdir: state.mkdir,
-      upload: state.upload,
-      download: state.download,
-      deletePath: state.deletePath,
-      renamePath: state.renamePath,
-      classifyLocalPaths: state.classifyLocalPaths,
-      checkTransferConflicts: state.checkTransferConflicts,
-      bindTransferEvents: state.bindTransferEvents,
-      loadTransfers: state.loadTransfers,
-      retryTransfer: state.retryTransfer,
-      pauseTransfer: state.pauseTransfer,
-      resumeTransfer: state.resumeTransfer,
-      cancelTransfer: state.cancelTransfer,
-      deleteTransfer: state.deleteTransfer,
-    })),
+    useShallow((state) => pickStoreKeys(state, [
+      "setPath", "selectPath", "selectPaths", "clearFiles", "listFiles", "mkdir", "upload", "download",
+      "deletePath", "renamePath", "classifyLocalPaths", "checkTransferConflicts", "bindTransferEvents",
+      "loadTransfers", "retryTransfer", "pauseTransfer", "resumeTransfer", "cancelTransfer", "deleteTransfer",
+    ])),
   );
-  const {
-    fileEntries,
-    filePath,
-    selectedPaths,
-    filesLoading,
-    fileError,
-  } = useFileStore(
+  const { fileEntries, filePath, selectedPaths, filesLoading, fileError } = useFileStore(
     useShallow((state) =>
       activeTool === "files"
-        ? {
-            fileEntries: state.entries,
-            filePath: state.path,
-            selectedPaths: state.selectedPaths,
-            filesLoading: state.loading,
-            fileError: state.error,
-          }
+        ? { fileEntries: state.entries, filePath: state.path, selectedPaths: state.selectedPaths, filesLoading: state.loading, fileError: state.error }
         : EMPTY_FILE_PANEL_STATE,
     ),
   );
   const { transfers } = useFileStore(
     useShallow((state) => (activeTool === "files" ? { transfers: state.transfers } : EMPTY_TRANSFER_PANEL_STATE)),
   );
-  const {
-    searchHistory,
-    clearHistory,
-    deleteHistoryEntries,
-    loadCommandGroups,
-    saveCommandGroup,
-    deleteCommandGroup,
-  } = useHistoryStore(
-    useShallow((state) => ({
-      searchHistory: state.searchHistory,
-      clearHistory: state.clearHistory,
-      deleteHistoryEntries: state.deleteHistoryEntries,
-      loadCommandGroups: state.loadCommandGroups,
-      saveCommandGroup: state.saveCommandGroup,
-      deleteCommandGroup: state.deleteCommandGroup,
-    })),
+  const { searchHistory, clearHistory, deleteHistoryEntries, loadCommandGroups, saveCommandGroup, deleteCommandGroup } = useHistoryStore(
+    useShallow((state) => pickStoreKeys(state, [
+      "searchHistory", "clearHistory", "deleteHistoryEntries", "loadCommandGroups", "saveCommandGroup", "deleteCommandGroup",
+    ])),
   );
-  const {
-    historyEntries,
-    commandGroups,
-    historyLoading,
-    historyError,
-    historyGroupLoading,
-    historyGroupError,
-  } = useHistoryStore(
+  const { historyEntries, commandGroups, historyLoading, historyError, historyGroupLoading, historyGroupError } = useHistoryStore(
     useShallow((state) =>
       activeTool === "history"
         ? {
-            historyEntries: state.entries,
-            commandGroups: state.commandGroups,
-            historyLoading: state.loading,
-            historyError: state.error,
-            historyGroupLoading: state.groupLoading,
-            historyGroupError: state.groupError,
+            historyEntries: state.entries, commandGroups: state.commandGroups,
+            historyLoading: state.loading, historyError: state.error,
+            historyGroupLoading: state.groupLoading, historyGroupError: state.groupError,
           }
         : EMPTY_HISTORY_PANEL_STATE,
     ),
   );
-  const {
-    activeTerminalLayoutId,
-    tabs,
-    activeTabId,
-  } = useTerminalLayoutStore(
-    useShallow((state) => ({
-      activeTerminalLayoutId: state.activeTerminalLayoutId,
-      tabs: state.tabs,
-      activeTabId: state.activeTabId,
-    })),
+  const { activeTerminalLayoutId, tabs, activeTabId } = useTerminalLayoutStore(
+    useShallow((state) => pickStoreKeys(state, ["activeTerminalLayoutId", "tabs", "activeTabId"])),
   );
   const {
-    clearRuntimeSession,
-    updatePaneTerminalTab,
-    addPaneTab,
-    addPaneTabAfter,
-    closePaneTab,
-    selectPaneTab,
-    movePaneTab,
-    setActivePane,
-    bindRuntimeToPaneTab,
-    splitActivePane,
-    resizeSplitPane,
-    closePane,
+    clearRuntimeSession, updatePaneTerminalTab, addPaneTab, addPaneTabAfter, closePaneTab,
+    selectPaneTab, movePaneTab, setActivePane, bindRuntimeToPaneTab, splitActivePane, resizeSplitPane, closePane,
   } = useTerminalLayoutStore(
-    useShallow((state) => ({
-      clearRuntimeSession: state.clearRuntimeSession,
-      updatePaneTerminalTab: state.updatePaneTerminalTab,
-      addPaneTab: state.addPaneTab,
-      addPaneTabAfter: state.addPaneTabAfter,
-      closePaneTab: state.closePaneTab,
-      selectPaneTab: state.selectPaneTab,
-      movePaneTab: state.movePaneTab,
-      setActivePane: state.setActivePane,
-      bindRuntimeToPaneTab: state.bindRuntimeToPaneTab,
-      splitActivePane: state.splitActivePane,
-      resizeSplitPane: state.resizeSplitPane,
-      closePane: state.closePane,
-    })),
+    useShallow((state) => pickStoreKeys(state, [
+      "clearRuntimeSession", "updatePaneTerminalTab", "addPaneTab", "addPaneTabAfter", "closePaneTab",
+      "selectPaneTab", "movePaneTab", "setActivePane", "bindRuntimeToPaneTab", "splitActivePane", "resizeSplitPane", "closePane",
+    ])),
   );
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
   const activePane = activeTab ? findPane(activeTab.root, activeTab.active_pane_id) : null;
@@ -1710,39 +1561,44 @@ export function AppShell() {
     />
   );
 
-  const overlayPage =
+  const overlayContent =
     viewMode === "settings" ? (
-      <ZtCenteredPageLayout
-        className="zt-workbench zt-workbench-settings"
-        onContextMenu={(event) => event.preventDefault()}
-      >
-        <TitleBar navigation={headerNavigation} actions={headerActions} />
-        <SettingsPage
-          settings={appSettings}
-          terminalProfiles={terminalProfiles}
-          shortcutDefinitions={shortcutDefinitions}
-          loading={settingsLoading}
-          error={settingsError}
-          onClose={() => setViewMode("workbench")}
-          onSaveSettings={saveAppSettings}
-          onResetSettings={resetAppSettingsSection}
-          onDetectTerminalProfiles={detectTerminalProfiles}
-          onSetDefaultTerminalProfile={setDefaultTerminalProfile}
-          mcpStatus={mcpStatus}
-          onSetMcpEnabled={setMcpEnabled}
-          onRotateMcpToken={rotateMcpToken}
-        />
-      </ZtCenteredPageLayout>
+      <SettingsPage
+        settings={appSettings}
+        terminalProfiles={terminalProfiles}
+        shortcutDefinitions={shortcutDefinitions}
+        loading={settingsLoading}
+        error={settingsError}
+        onClose={() => setViewMode("workbench")}
+        onSaveSettings={saveAppSettings}
+        onResetSettings={resetAppSettingsSection}
+        onDetectTerminalProfiles={detectTerminalProfiles}
+        onSetDefaultTerminalProfile={setDefaultTerminalProfile}
+        mcpStatus={mcpStatus}
+        onSetMcpEnabled={setMcpEnabled}
+        onRotateMcpToken={rotateMcpToken}
+      />
     ) : fileTransferDialogOpen ? (
-      <ZtCenteredPageLayout
-        className="zt-workbench zt-workbench-settings"
-        onContextMenu={(event) => event.preventDefault()}
-      >
-        <TitleBar navigation={headerNavigation} actions={headerActions} />
-        <FileTransferDialog language={language} onClose={() => setFileTransferDialogOpen(false)} />
-      </ZtCenteredPageLayout>
+      <FileTransferDialog language={language} onClose={() => setFileTransferDialogOpen(false)} />
     ) : null;
+  const overlayPage = overlayContent ? (
+    <ZtCenteredPageLayout
+      className="zt-workbench zt-workbench-settings"
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <TitleBar navigation={headerNavigation} actions={headerActions} />
+      {overlayContent}
+    </ZtCenteredPageLayout>
+  ) : null;
   const isOverlayOpen = overlayPage !== null;
+  const activeSshDisplayName = activeSavedSession?.type === "ssh"
+    ? activeSavedSession.name
+    : activeExternalSshSession?.name ?? null;
+  const activeSshDisplayTarget = activeSavedSession?.type === "ssh"
+    ? `${activeSavedSession.username}@${activeSavedSession.host}:${activeSavedSession.port}`
+    : activeExternalSshSession
+      ? `${activeExternalSshSession.username}@${activeExternalSshSession.host}:${activeExternalSshSession.port}`
+      : null;
 
   const workbenchClassName = [
     "zt-workbench",
@@ -2041,12 +1897,8 @@ export function AppShell() {
           enabled: activeSshContainersEnabled,
           editableRuntime: Boolean(activeExternalSshSession),
           runtime: activeExternalSshOptions?.container?.runtime ?? activeSavedSession?.ssh_options?.container?.runtime ?? null,
-          sessionName: activeSavedSession?.type === "ssh" ? activeSavedSession.name : activeExternalSshSession?.name ?? null,
-          target: activeSavedSession?.type === "ssh"
-            ? `${activeSavedSession.username}@${activeSavedSession.host}:${activeSavedSession.port}`
-            : activeExternalSshSession
-              ? `${activeExternalSshSession.username}@${activeExternalSshSession.host}:${activeExternalSshSession.port}`
-              : null,
+          sessionName: activeSshDisplayName,
+          target: activeSshDisplayTarget,
           items: containerPanelState.items,
           loading: containerPanelState.loading,
           error: containerPanelState.error,
@@ -2060,12 +1912,8 @@ export function AppShell() {
           canCreate: true,
           editable: Boolean(activeExternalSshSession),
           needsReconnect: activeSshSessionId ? Boolean(sshTunnelNeedsReconnectBySessionId[activeSshSessionId]) : false,
-          sessionName: activeSavedSession?.type === "ssh" ? activeSavedSession.name : activeExternalSshSession?.name ?? null,
-          target: activeSavedSession?.type === "ssh"
-            ? `${activeSavedSession.username}@${activeSavedSession.host}:${activeSavedSession.port}`
-            : activeExternalSshSession
-              ? `${activeExternalSshSession.username}@${activeExternalSshSession.host}:${activeExternalSshSession.port}`
-              : null,
+          sessionName: activeSshDisplayName,
+          target: activeSshDisplayTarget,
           items: activeSshTunnels,
           onEdit: () => {
             if (activeExternalSshSession) setExternalSshTunnelEditor(activeExternalSshSession.id);

@@ -8,6 +8,11 @@ import {
   renderTestUi as render,
 } from "../../test/harness";
 
+import {
+  makeFileEntry,
+  makeSavedSession,
+  makeTransferTask,
+} from "../../test/fixtures";
 import type { FileEntry, TransferTask } from "./fileTypes";
 import { useFileTransferStore } from "./fileTransferStore";
 import { useSessionStore } from "../sessions/sessionStore";
@@ -53,60 +58,23 @@ async function pointerDragBetween(source: HTMLElement, destination: HTMLElement)
 }
 
 function fileEntry(path: string, overrides: Partial<FileEntry> = {}): FileEntry {
-  return {
-    name: path.split(/[\\/]/).pop() ?? path,
-    path,
-    kind: "file",
-    size: 10,
-    modified_at_ms: null,
-    permissions: null,
-    ...overrides,
-  };
+  return makeFileEntry(path, { size: 10, ...overrides });
 }
 
 function transferTask(): TransferTask {
-  return {
-    id: "task-1",
+  return makeTransferTask({
     saved_session_id: "ssh-1",
-    direction: "upload",
     local_path: "C:/Users/Ops/bundle.zip",
     remote_path: "/bundle.zip",
-    kind: "file",
-    conflict_policy: "overwrite",
     total_bytes: 10,
-    transferred_bytes: 0,
-    status: "queued",
-    error_message: null,
-    created_at_ms: 1,
-    updated_at_ms: 2,
     task_origin: "file_transfer",
     source_endpoint: { kind: "local", saved_session_id: null, path: "C:/Users/Ops/bundle.zip" },
     destination_endpoint: { kind: "saved_session", saved_session_id: "ssh-1", path: "/bundle.zip" },
-  };
+  });
 }
 
 function sshSession(overrides: Partial<SavedSession> = {}): SavedSession {
-  return {
-    id: "ssh-1",
-    name: "Prod SSH",
-    type: "ssh",
-    group_id: null,
-    host: "prod.example.test",
-    port: 22,
-    username: "ops",
-    auth_mode: "password",
-    credential_ref: "cred-1",
-    description: null,
-    tags: [],
-    sort_order: 0,
-    created_at_ms: 1,
-    updated_at_ms: 2,
-    last_used_at_ms: null,
-    ssh_options: null,
-    rdp_options: null,
-    local_options: null,
-    ...overrides,
-  };
+  return makeSavedSession({ updated_at_ms: 2, ...overrides });
 }
 
 function sessionGroup(overrides: Partial<SessionGroup>): SessionGroup {

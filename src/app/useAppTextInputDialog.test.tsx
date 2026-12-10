@@ -1,8 +1,8 @@
 // Author: Liz
 import { act, type ReactElement } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 
+import { renderTestUi } from "../test/harness";
 import { useAppTextInputDialog } from "./useAppTextInputDialog";
 
 const cleanupFns: Array<() => void> = [];
@@ -66,24 +66,11 @@ function renderHookHarness() {
   const api: { current: ReturnType<typeof useAppTextInputDialog> } = {
     current: null as unknown as ReturnType<typeof useAppTextInputDialog>,
   };
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-
-  act(() => {
-    root.render(<HookHarness api={api} />);
-  });
-
-  cleanupFns.push(() => {
-    act(() => {
-      root.unmount();
-    });
-    container.remove();
-  });
-
+  const view = renderTestUi(<HookHarness api={api} />);
+  cleanupFns.push(view.unmount);
   return {
     api,
-    rootElement: container.firstElementChild as HTMLElement,
+    rootElement: view.container.firstElementChild as HTMLElement,
   };
 }
 

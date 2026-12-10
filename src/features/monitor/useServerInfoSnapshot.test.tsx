@@ -1,8 +1,8 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { renderTestUi as render } from "../../test/harness";
 import type { ServerInfoSnapshot } from "./serverInfoApi";
 import { clearServerInfoSnapshotCacheForTest, useServerInfoSnapshot } from "./useServerInfoSnapshot";
 
@@ -17,27 +17,6 @@ vi.mock("./serverInfoApi", async () => {
     getServerInfoSnapshot: apiMocks.getServerInfoSnapshot,
   };
 });
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-  act(() => {
-    root.render(ui);
-  });
-  return {
-    container,
-    rerender(next: ReactElement) {
-      act(() => {
-        root.render(next);
-      });
-    },
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-}
 
 function Probe({ active, savedSessionId }: { active: boolean; savedSessionId: string | null }) {
   const state = useServerInfoSnapshot(savedSessionId, active);

@@ -14,48 +14,17 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: listenMock,
 }));
 
+import { createDeferred as deferred, makeFileEntry as entry, makeTransferTask } from "../../test/fixtures";
 import type { FileEntry, TransferTask } from "./fileTypes";
 import { useFileTransferStore } from "./fileTransferStore";
 
-function entry(path: string): FileEntry {
-  return {
-    name: path.split(/[\\/]/).pop() ?? path,
-    path,
-    kind: "file",
-    size: 1,
-    modified_at_ms: null,
-    permissions: null,
-  };
-}
-
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  const promise = new Promise<T>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
-}
-
 function transferTask(overrides: Partial<TransferTask> = {}): TransferTask {
-  return {
-    id: "task-1",
-    saved_session_id: "session-1",
-    direction: "upload",
-    local_path: "C:/tmp/a.txt",
-    remote_path: "/tmp/a.txt",
-    kind: "file",
-    conflict_policy: "overwrite",
-    total_bytes: 100,
-    transferred_bytes: 0,
-    status: "queued",
-    error_message: null,
-    created_at_ms: 1,
-    updated_at_ms: 2,
+  return makeTransferTask({
     task_origin: "file_transfer",
     source_endpoint: { kind: "local", saved_session_id: null, path: "C:/tmp/a.txt" },
     destination_endpoint: { kind: "saved_session", saved_session_id: "session-1", path: "/tmp/a.txt" },
     ...overrides,
-  };
+  });
 }
 
 describe("fileTransferStore", () => {

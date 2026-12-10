@@ -1,22 +1,13 @@
 // Author: Liz
 import { LogIn, Play, Plus, RefreshCw } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type ComponentProps, useEffect, useRef, useState } from "react";
 
 import { AgentCodexPanel } from "../features/ai/AgentCodexPanel";
 import { agentCliLabels, type AgentCli, type AgentCodexSession } from "../features/ai/agentCodexApi";
 import type { McpApprovalMode, McpToolPendingInvocation, McpToolSecretInputs } from "../features/ai/mcpStore";
 import { FileExplorerPanel } from "../features/files/FileExplorerPanel";
 import { TransferPanel } from "../features/files/TransferPanel";
-import type { FileEntry, TransferTask } from "../features/files/fileTypes";
-import type { FileSelectionEvent } from "../features/files/fileSelectionModel";
 import { CommandHistoryPanel } from "../features/history/CommandHistoryPanel";
-import type {
-  CommandHistoryEntry,
-  HistoryScopeKind,
-  SessionCommandGroup,
-  SessionCommandGroupDraft,
-} from "../features/history/types";
-import type { CommandHistoryView } from "../features/history/CommandHistoryPanel";
 import { ServerMonitorPanel, type ServerMonitorTarget } from "../features/monitor/ServerMonitorPanel";
 import { useServerInfoSnapshot } from "../features/monitor/useServerInfoSnapshot";
 import { sshTunnelMode } from "../features/sessions/sshSessionModel";
@@ -49,50 +40,8 @@ interface RightToolsPanelProps {
     onConfirmTool: (invocationId: string, approved: boolean, secretInputs?: McpToolSecretInputs) => Promise<unknown> | unknown;
     onRestart: () => Promise<unknown> | unknown;
   };
-  files: {
-    entries: FileEntry[];
-    error: string | null;
-    loading: boolean;
-    path: string;
-    savedSessionId: string | null;
-    selectedPaths: string[];
-    onDelete: (paths: string[], recursive: boolean) => Promise<void> | void;
-    onDownload: (entries: FileEntry[]) => Promise<void> | void;
-    onMkdir: () => Promise<void> | void;
-    onOpenDirectory: (path: string) => Promise<void> | void;
-    onParent: () => Promise<void> | void;
-    onPathChange: (path: string) => void;
-    onRefresh: () => Promise<void> | void;
-    onRename: (path: string) => Promise<void> | void;
-    onSelect: (path: string | null, event?: FileSelectionEvent, orderedEntries?: FileEntry[]) => void;
-    onSelectAll: (paths: string[]) => void;
-    onUpload: () => Promise<void> | void;
-    onUploadDropped: (paths: string[]) => Promise<void> | void;
-  };
-  history: {
-    activeView: CommandHistoryView;
-    commandGroups: SessionCommandGroup[];
-    deduplicateHistory: boolean;
-    entries: CommandHistoryEntry[];
-    error: string | null;
-    groupError: string | null;
-    groupLoading: boolean;
-    language?: AppLanguage;
-    loading: boolean;
-    query: string;
-    historyScopeKind: HistoryScopeKind | null;
-    historyScopeId: string | null;
-    onClear: () => void;
-    onDeleteEntries: (entryIds: string[]) => Promise<void> | void;
-    onCopy: (command: string) => void;
-    onDeleteCommandGroup: (groupId: string) => Promise<unknown> | unknown;
-    onDeduplicateHistoryChange: (enabled: boolean) => void;
-    onQueryChange: (query: string) => void;
-    onSaveCommandGroup: (draft: SessionCommandGroupDraft) => Promise<unknown> | unknown;
-    onSearch: (options?: { deduplicate?: boolean }) => void;
-    onSend: (command: string) => void;
-    onViewChange: (view: CommandHistoryView) => void;
-  };
+  files: ComponentProps<typeof FileExplorerPanel>;
+  history: ComponentProps<typeof CommandHistoryPanel>;
   monitor: {
     target: ServerMonitorTarget | null;
   };
@@ -124,14 +73,10 @@ interface RightToolsPanelProps {
     onEditTunnel: (index: number) => void;
     onReconnect: () => void;
   };
-  transfers: {
-    tasks: TransferTask[];
-    onCancel: (taskId: string) => Promise<void> | void;
-    onDelete: (taskId: string) => Promise<void> | void;
-    onPause: (taskId: string) => Promise<void> | void;
-    onRetry: (taskId: string) => Promise<void> | void;
-    onResume: (taskId: string) => Promise<void> | void;
-  };
+  transfers: Pick<
+    ComponentProps<typeof TransferPanel>,
+    "tasks" | "onCancel" | "onDelete" | "onPause" | "onRetry" | "onResume"
+  >;
   language?: AppLanguage;
 }
 
@@ -164,36 +109,8 @@ export function RightToolsPanel({
             <>
               <PanelHeader onClose={onClose} title="SFTP" />
               <div className="zt-file-transfer-shell">
-                <FileExplorerPanel
-                  savedSessionId={files.savedSessionId}
-                  path={files.path}
-                  entries={files.entries}
-                  selectedPaths={files.selectedPaths}
-                  loading={files.loading}
-                  error={files.error}
-                  onPathChange={files.onPathChange}
-                  onSelect={files.onSelect}
-                  onSelectAll={files.onSelectAll}
-                  onRefresh={files.onRefresh}
-                  onParent={files.onParent}
-                  onMkdir={files.onMkdir}
-                  onUpload={files.onUpload}
-                  onDownload={files.onDownload}
-                  onRename={files.onRename}
-                  onDelete={files.onDelete}
-                  onOpenDirectory={files.onOpenDirectory}
-                  onUploadDropped={files.onUploadDropped}
-                />
-                <TransferPanel
-                  collapsible
-                  defaultCollapsed
-                  tasks={transfers.tasks}
-                  onCancel={transfers.onCancel}
-                  onDelete={transfers.onDelete}
-                  onPause={transfers.onPause}
-                  onRetry={transfers.onRetry}
-                  onResume={transfers.onResume}
-                />
+                <FileExplorerPanel {...files} />
+                <TransferPanel collapsible defaultCollapsed {...transfers} />
               </div>
             </>
           ) : null}
@@ -201,30 +118,7 @@ export function RightToolsPanel({
           {activeTool === "history" ? (
             <>
               <PanelHeader onClose={onClose} title={t(language, "history")} />
-              <CommandHistoryPanel
-                activeView={history.activeView}
-                commandGroups={history.commandGroups}
-                deduplicateHistory={history.deduplicateHistory}
-                entries={history.entries}
-                query={history.query}
-                loading={history.loading}
-                error={history.error}
-                groupLoading={history.groupLoading}
-                groupError={history.groupError}
-                language={history.language}
-                historyScopeKind={history.historyScopeKind}
-                historyScopeId={history.historyScopeId}
-                onViewChange={history.onViewChange}
-                onDeduplicateHistoryChange={history.onDeduplicateHistoryChange}
-                onQueryChange={history.onQueryChange}
-                onSearch={history.onSearch}
-                onCopy={history.onCopy}
-                onSend={history.onSend}
-                onClear={history.onClear}
-                onDeleteEntries={history.onDeleteEntries}
-                onSaveCommandGroup={history.onSaveCommandGroup}
-                onDeleteCommandGroup={history.onDeleteCommandGroup}
-              />
+              <CommandHistoryPanel {...history} />
             </>
           ) : null}
 

@@ -22,6 +22,7 @@ import { useShallow } from "zustand/react/shallow";
 import { ZtSelect } from "../../components/ZtSelect";
 import { ZtConfirmDialog, ZtContextMenu, ZtInlineError, ZtPromptDialog } from "../../components/ZtUi";
 import { formatBytes } from "../../lib/byteFormatters";
+import { pickStoreKeys } from "../../lib/pickStoreKeys";
 import { unknownErrorMessage } from "../../lib/unknownErrorMessage";
 import type { AppLanguage } from "../settings/settingsStore";
 import { useSessionStore } from "../sessions/sessionStore";
@@ -116,11 +117,7 @@ function availableFileTransferEndpoint(
 
 export function FileTransferPanel({ language: _language = "zhCN" }: FileTransferPanelProps) {
   const { groups, sessions, loadSessions } = useSessionStore(
-    useShallow((state) => ({
-      groups: state.groups,
-      sessions: state.sessions,
-      loadSessions: state.loadSessions,
-    })),
+    useShallow((state) => pickStoreKeys(state, ["groups", "sessions", "loadSessions"])),
   );
   const remoteSessionTreeItems = useMemo(
     () =>
@@ -132,71 +129,19 @@ export function FileTransferPanel({ language: _language = "zhCN" }: FileTransfer
     [groups, sessions],
   );
   const {
-    left,
-    right,
-    transfers,
-    transferLoading,
-    transferError,
-    conflictPolicy,
-    defaultLocalPath,
-    loadDefaultLocalPath,
-    localRoots,
-    loadLocalRoots,
-    restoreViewState,
-    saveViewState,
-    setEndpoint,
-    setPath,
-    selectPath,
-    selectPaths,
-    loadEndpoint,
-    renameEndpoint,
-    deleteEndpoint,
-    checkConflicts,
-    enqueueTransfer,
-    loadTransfers,
-    bindTransferEvents,
-    retryTransfer,
-    pauseTransfer,
-    resumeTransfer,
-    cancelTransfer,
-    deleteTransfer,
-    pauseTransfers,
-    resumeTransfers,
-    clearTransfers,
+    left, right, transfers, transferLoading, transferError, conflictPolicy, defaultLocalPath,
+    loadDefaultLocalPath, localRoots, loadLocalRoots, restoreViewState, saveViewState,
+    setEndpoint, setPath, selectPath, selectPaths, loadEndpoint, renameEndpoint, deleteEndpoint,
+    checkConflicts, enqueueTransfer, loadTransfers, bindTransferEvents, retryTransfer,
+    pauseTransfer, resumeTransfer, cancelTransfer, deleteTransfer, pauseTransfers, resumeTransfers, clearTransfers,
   } = useFileTransferStore(
-    useShallow((state) => ({
-      left: state.left,
-      right: state.right,
-      transfers: state.transfers,
-      transferLoading: state.transferLoading,
-      transferError: state.transferError,
-      conflictPolicy: state.conflictPolicy,
-      defaultLocalPath: state.defaultLocalPath,
-      loadDefaultLocalPath: state.loadDefaultLocalPath,
-      localRoots: state.localRoots,
-      loadLocalRoots: state.loadLocalRoots,
-      restoreViewState: state.restoreViewState,
-      saveViewState: state.saveViewState,
-      setEndpoint: state.setEndpoint,
-      setPath: state.setPath,
-      selectPath: state.selectPath,
-      selectPaths: state.selectPaths,
-      loadEndpoint: state.loadEndpoint,
-      renameEndpoint: state.renameEndpoint,
-      deleteEndpoint: state.deleteEndpoint,
-      checkConflicts: state.checkConflicts,
-      enqueueTransfer: state.enqueueTransfer,
-      loadTransfers: state.loadTransfers,
-      bindTransferEvents: state.bindTransferEvents,
-      retryTransfer: state.retryTransfer,
-      pauseTransfer: state.pauseTransfer,
-      resumeTransfer: state.resumeTransfer,
-      cancelTransfer: state.cancelTransfer,
-      deleteTransfer: state.deleteTransfer,
-      pauseTransfers: state.pauseTransfers,
-      resumeTransfers: state.resumeTransfers,
-      clearTransfers: state.clearTransfers,
-    })),
+    useShallow((state) => pickStoreKeys(state, [
+      "left", "right", "transfers", "transferLoading", "transferError", "conflictPolicy", "defaultLocalPath",
+      "loadDefaultLocalPath", "localRoots", "loadLocalRoots", "restoreViewState", "saveViewState",
+      "setEndpoint", "setPath", "selectPath", "selectPaths", "loadEndpoint", "renameEndpoint", "deleteEndpoint",
+      "checkConflicts", "enqueueTransfer", "loadTransfers", "bindTransferEvents", "retryTransfer",
+      "pauseTransfer", "resumeTransfer", "cancelTransfer", "deleteTransfer", "pauseTransfers", "resumeTransfers", "clearTransfers",
+    ])),
   );
   const [showHidden, setShowHidden] = useState<Record<FileTransferSide, boolean>>({ left: false, right: false });
   const [dragState, setDragState] = useState<DragState | null>(null);
@@ -471,43 +416,49 @@ export function FileTransferPanel({ language: _language = "zhCN" }: FileTransfer
     ? undefined
     : ({ "--zt-transfer-dock-height": `${transferDockHeight}px` } as CSSProperties);
 
+  function renderEndpointPane(side: FileTransferSide, title: string, pane: typeof left) {
+    return (
+      <EndpointPane
+        side={side}
+        title={title}
+        pane={pane}
+        sessionTreeItems={remoteSessionTreeItems}
+        collapsedGroupKeys={collapsedEndpointGroupKeys}
+        onToggleGroup={toggleEndpointGroup}
+        defaultLocalPath={defaultLocalPath}
+        localRoots={localRoots}
+        showHidden={showHidden[side]}
+        onShowHiddenChange={(value) => setShowHidden((current) => ({ ...current, [side]: value }))}
+        onEndpointChange={(endpoint) => {
+          setEndpoint(side, endpoint);
+          void Promise.resolve().then(() => loadEndpoint(side));
+        }}
+        onPathChange={(path) => setPath(side, path)}
+        onRefresh={() => loadEndpoint(side)}
+        onParent={() => {
+          setPath(side, parentEndpointPath(pane.endpoint));
+          void Promise.resolve().then(() => loadEndpoint(side));
+        }}
+        onSelect={(path, event) => selectPath(side, path, event)}
+        onSelectAll={(paths) => selectPaths(side, paths)}
+        onOpenDirectory={(path) => {
+          setPath(side, path);
+          void Promise.resolve().then(() => loadEndpoint(side));
+        }}
+        onPointerDragStart={(entry, clientX, clientY) => preparePointerDrag(side, entry, clientX, clientY)}
+        onPointerDragMove={movePointerDrag}
+        onPointerDragEnd={finishPointerDrag}
+        onPointerDragCancel={cancelPointerDrag}
+        onContextMenu={openEntryContextMenu}
+        dropActive={Boolean(dragState) && canDropOn(side)}
+      />
+    );
+  }
+
   return (
     <div className={panelClassName} style={panelStyle} aria-label="文件传输面板">
       <div className="zt-file-transfer-panes">
-        <EndpointPane
-          side="left"
-          title="左侧"
-          pane={left}
-          sessionTreeItems={remoteSessionTreeItems}
-          collapsedGroupKeys={collapsedEndpointGroupKeys}
-          onToggleGroup={toggleEndpointGroup}
-          defaultLocalPath={defaultLocalPath}
-          localRoots={localRoots}
-          showHidden={showHidden.left}
-          onShowHiddenChange={(value) => setShowHidden((current) => ({ ...current, left: value }))}
-          onEndpointChange={(endpoint) => {
-            setEndpoint("left", endpoint);
-            void Promise.resolve().then(() => loadEndpoint("left"));
-          }}
-          onPathChange={(path) => setPath("left", path)}
-          onRefresh={() => loadEndpoint("left")}
-          onParent={() => {
-            setPath("left", parentEndpointPath(left.endpoint));
-            void Promise.resolve().then(() => loadEndpoint("left"));
-          }}
-          onSelect={(path, event) => selectPath("left", path, event)}
-          onSelectAll={(paths) => selectPaths("left", paths)}
-          onOpenDirectory={(path) => {
-            setPath("left", path);
-            void Promise.resolve().then(() => loadEndpoint("left"));
-          }}
-          onPointerDragStart={(entry, clientX, clientY) => preparePointerDrag("left", entry, clientX, clientY)}
-          onPointerDragMove={movePointerDrag}
-          onPointerDragEnd={finishPointerDrag}
-          onPointerDragCancel={cancelPointerDrag}
-          onContextMenu={openEntryContextMenu}
-          dropActive={Boolean(dragState) && canDropOn("left")}
-        />
+        {renderEndpointPane("left", "左侧", left)}
         <div className="zt-file-transfer-arrows" aria-label="文件传输方向">
           <button
             type="button"
@@ -528,40 +479,7 @@ export function FileTransferPanel({ language: _language = "zhCN" }: FileTransfer
             <ArrowLeft size={16} aria-hidden="true" />
           </button>
         </div>
-        <EndpointPane
-          side="right"
-          title="右侧"
-          pane={right}
-          sessionTreeItems={remoteSessionTreeItems}
-          collapsedGroupKeys={collapsedEndpointGroupKeys}
-          onToggleGroup={toggleEndpointGroup}
-          defaultLocalPath={defaultLocalPath}
-          localRoots={localRoots}
-          showHidden={showHidden.right}
-          onShowHiddenChange={(value) => setShowHidden((current) => ({ ...current, right: value }))}
-          onEndpointChange={(endpoint) => {
-            setEndpoint("right", endpoint);
-            void Promise.resolve().then(() => loadEndpoint("right"));
-          }}
-          onPathChange={(path) => setPath("right", path)}
-          onRefresh={() => loadEndpoint("right")}
-          onParent={() => {
-            setPath("right", parentEndpointPath(right.endpoint));
-            void Promise.resolve().then(() => loadEndpoint("right"));
-          }}
-          onSelect={(path, event) => selectPath("right", path, event)}
-          onSelectAll={(paths) => selectPaths("right", paths)}
-          onOpenDirectory={(path) => {
-            setPath("right", path);
-            void Promise.resolve().then(() => loadEndpoint("right"));
-          }}
-          onPointerDragStart={(entry, clientX, clientY) => preparePointerDrag("right", entry, clientX, clientY)}
-          onPointerDragMove={movePointerDrag}
-          onPointerDragEnd={finishPointerDrag}
-          onPointerDragCancel={cancelPointerDrag}
-          onContextMenu={openEntryContextMenu}
-          dropActive={Boolean(dragState) && canDropOn("right")}
-        />
+        {renderEndpointPane("right", "右侧", right)}
       </div>
       <div className="zt-file-transfer-operation-status">
         {transferPreparationError || transferError ? (

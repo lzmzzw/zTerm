@@ -1,8 +1,8 @@
 // Author: Liz
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { renderTestUi } from "../../test/harness";
 import { useActiveAgentTerminalSync } from "./useActiveAgentTerminalSync";
 
 const cleanupFns: Array<() => void> = [];
@@ -59,23 +59,13 @@ describe("useActiveAgentTerminalSync", () => {
 });
 
 function renderHarness(runtimeSessionId: string | null, setActiveTerminal: (runtimeSessionId: string | null) => Promise<void>) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  function render(nextRuntimeSessionId: string | null) {
-    act(() => {
-      root.render(<Harness runtimeSessionId={nextRuntimeSessionId} setActiveTerminal={setActiveTerminal} />);
-    });
-  }
-
-  render(runtimeSessionId);
-  const unmount = () => {
-    act(() => root.unmount());
-    container.remove();
+  const view = renderTestUi(<Harness runtimeSessionId={runtimeSessionId} setActiveTerminal={setActiveTerminal} />);
+  cleanupFns.push(view.unmount);
+  return {
+    rerender: (nextRuntimeSessionId: string | null) =>
+      view.rerender(<Harness runtimeSessionId={nextRuntimeSessionId} setActiveTerminal={setActiveTerminal} />),
+    unmount: view.unmount,
   };
-  cleanupFns.push(unmount);
-  return { rerender: render, unmount };
 }
 
 function Harness({

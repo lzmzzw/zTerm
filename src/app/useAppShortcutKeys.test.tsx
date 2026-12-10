@@ -1,8 +1,8 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot } from "react-dom/client";
+import { type ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { renderTestUi } from "../test/harness";
 import type { ShortcutBinding } from "../features/settings/settingsStore";
 import { useAppShortcutKeys } from "./useAppShortcutKeys";
 
@@ -177,20 +177,8 @@ function renderShortcutHarness({
   context?: Parameters<typeof useAppShortcutKeys>[1];
   handlers: Parameters<typeof useAppShortcutKeys>[2];
 }) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-
-  act(() => {
-    root.render(<ShortcutHarness bindings={bindings} context={context} handlers={handlers} />);
-  });
-
-  cleanupFns.push(() => {
-    act(() => {
-      root.unmount();
-    });
-    container.remove();
-  });
+  const view = renderTestUi(<ShortcutHarness bindings={bindings} context={context} handlers={handlers} />);
+  cleanupFns.push(view.unmount);
 
   return {
     rerender(nextProps: {
@@ -198,15 +186,13 @@ function renderShortcutHarness({
       context?: Parameters<typeof useAppShortcutKeys>[1];
       handlers: Parameters<typeof useAppShortcutKeys>[2];
     }) {
-      act(() => {
-        root.render(
-          <ShortcutHarness
-            bindings={nextProps.bindings}
-            context={nextProps.context ?? context}
-            handlers={nextProps.handlers}
-          />,
-        );
-      });
+      view.rerender(
+        <ShortcutHarness
+          bindings={nextProps.bindings}
+          context={nextProps.context ?? context}
+          handlers={nextProps.handlers}
+        />,
+      );
     },
   };
 }

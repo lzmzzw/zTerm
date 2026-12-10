@@ -1,19 +1,17 @@
 // Author: Liz
 import { act, type ComponentProps } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { clickElement as click, findButton as button, renderTestUi as render } from "../../test/harness";
+import {
+  changeInput as change,
+  clickElement as click,
+  findButton as button,
+  findInput as input,
+  renderTestUi as render,
+} from "../../test/harness";
 
 import { SessionTree } from "./SessionTree";
 import type { SavedSession, SessionGroup } from "./types";
 import type { CredentialRecord } from "../settings/settingsStore";
-
-function input(container: HTMLElement, label: string) {
-  const match = container.querySelector(`[aria-label="${label}"]`);
-  if (!match) {
-    throw new Error(`Input not found: ${label}`);
-  }
-  return match as HTMLInputElement;
-}
 
 function inputs(container: HTMLElement, label: string) {
   const matches = Array.from(container.querySelectorAll(`[aria-label="${label}"]`));
@@ -82,15 +80,6 @@ async function sessionMenuAction(container: HTMLElement, sessionName: string, ac
   }
   await contextMenu(sessionButton as HTMLElement);
   await click(button(container, action));
-}
-
-function change(element: HTMLInputElement, value: string) {
-  act(() => {
-    const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
-    descriptor?.set?.call(element, value);
-    element.dispatchEvent(new Event("input", { bubbles: true }));
-    element.dispatchEvent(new Event("change", { bubbles: true }));
-  });
 }
 
 function keyDown(element: HTMLElement, key: string) {

@@ -1,27 +1,8 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { describe, expect, it } from "vitest";
 
+import { renderTestUi as render } from "../../test/harness";
 import { TerminalPlaceholder } from "./TerminalPlaceholder";
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  return {
-    container,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-}
 
 describe("TerminalPlaceholder", () => {
   it("describes RDP as an external window without a future-phase promise", () => {

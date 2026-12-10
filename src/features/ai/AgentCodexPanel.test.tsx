@@ -1,40 +1,26 @@
 // Author: Liz
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 
+import { changeInput, renderTestUi } from "../../test/harness";
 import type { AgentPendingInvocation } from "./agentCodexApi";
 
 import { AgentCodexPanel } from "./AgentCodexPanel";
 
 function render(pendingInvocations: AgentPendingInvocation[] = [], onConfirmTool = vi.fn()) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(
-      <AgentCodexPanel
-        session={null}
-        activeTargetLabel="生产 SSH"
-        approvalMode="safe"
-        error={null}
-        pendingInvocations={pendingInvocations}
-        onApprovalModeChange={vi.fn()}
-        onClose={vi.fn()}
-        onConfirmTool={onConfirmTool}
-        onRestart={vi.fn()}
-      />,
-    );
-  });
-
-  return {
-    container,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
+  return renderTestUi(
+    <AgentCodexPanel
+      session={null}
+      activeTargetLabel="生产 SSH"
+      approvalMode="safe"
+      error={null}
+      pendingInvocations={pendingInvocations}
+      onApprovalModeChange={vi.fn()}
+      onClose={vi.fn()}
+      onConfirmTool={onConfirmTool}
+      onRestart={vi.fn()}
+    />,
+  );
 }
 
 it("shows one stable associated connection label before the Agent session is available", () => {
@@ -98,10 +84,7 @@ it("keeps local secret input beside the fixed actions and clears it on submit", 
   const approve = view.container.querySelector<HTMLButtonElement>(".zt-ai-tool-actions button")!;
   expect(approve.disabled).toBe(true);
   expect(input.closest("footer")).not.toBeNull();
-  act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "test-only-input");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
+  changeInput(input, "test-only-input");
   expect(approve.disabled).toBe(false);
   await act(async () => approve.click());
   expect(onConfirmTool).toHaveBeenCalledWith("secret", true, { password: "test-only-input" });

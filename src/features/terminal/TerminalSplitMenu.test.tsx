@@ -1,25 +1,18 @@
 // Author: Liz
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
+import { renderTestUi } from "../../test/harness";
 import { TerminalSplitMenu } from "./TerminalSplitMenu";
 
 function renderMenu(horizontal = true, vertical = true) {
-  const container = document.createElement("div");
-  document.body.append(container);
-  const root = createRoot(container);
   const onSplit = vi.fn();
   const onClose = vi.fn();
-  act(() => root.render(<TerminalSplitMenu x={100} y={20} availability={{ horizontal, vertical }} onSplit={onSplit} onClose={onClose} />));
+  const view = renderTestUi(
+    <TerminalSplitMenu x={100} y={20} availability={{ horizontal, vertical }} onSplit={onSplit} onClose={onClose} />,
+  );
   const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="终端分屏"] button'));
-  return {
-    buttons, onSplit, onClose,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
+  return { buttons, onSplit, onClose, unmount: view.unmount };
 }
 
 describe("TerminalSplitMenu", () => {
