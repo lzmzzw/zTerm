@@ -1,157 +1,79 @@
 /* Author: Liz */
 @media (max-width: 760px) {
-  body {
-    min-width: 0;
-  }
-
-  .zt-sync-channel-dialog {
-    width: calc(100vw - 32px);
-    height: min(640px, calc(100vh - 48px));
-  }
-
-  .zt-sync-channel-columns {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(180px, 1fr) minmax(180px, 1fr);
-  }
-
-  .zt-workbench {
-    grid-template-columns:
-      minmax(260px, var(--zt-left-sidebar-width)) minmax(0, 1fr)
-      minmax(260px, 32vw);
-    min-width: 0;
-  }
-
-  .zt-workbench-right-collapsed {
-    grid-template-columns:
-      minmax(260px, var(--zt-left-sidebar-width)) minmax(0, 1fr) 0;
-  }
-
-  .zt-workbench-left-collapsed {
-    grid-template-columns:
-      0 minmax(0, 1fr) minmax(260px, 32vw);
-  }
-
-  .zt-workbench-left-collapsed.zt-workbench-right-collapsed {
-    grid-template-columns: 0 minmax(0, 1fr) 0;
-  }
-
-  .zt-workbench-settings {
-    grid-template-columns: minmax(0, 1fr);
-    padding: 0 16px 24px;
-  }
-
-  .zt-settings-page {
-    width: calc(100vw - 32px);
-    height: min(var(--zt-dialog-height-large), calc(100vh - 48px));
-  }
-
-  .zt-settings-page-body {
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .zt-settings-page-tabs {
-    flex-direction: row;
-    overflow-x: auto;
-    padding: 10px 12px;
-    border-right: 0;
-    border-bottom: 1px solid var(--zt-border-subtle);
-  }
-
-  .zt-settings-page-tabs button {
-    min-width: 88px;
-    text-align: center;
-  }
-
-  .zt-session-modal-backdrop {
-    padding: 24px 16px;
-  }
-
-  .zt-session-dialog {
-    width: min(var(--zt-dialog-width-large), calc(100vw - 32px));
-    height: min(var(--zt-dialog-height-large), calc(100vh - 48px));
-  }
-
-  .zt-transient-tunnel-dialog {
-    width: min(920px, calc(100vw - 32px));
-    height: min(720px, calc(100vh - 48px));
-    grid-template-rows: 52px minmax(0, 1fr) auto auto;
-  }
-
-  .zt-session-editor-dialog form {
-    grid-template-rows: 52px auto minmax(0, 1fr) auto auto;
-  }
-
-  .zt-session-type-tabs {
-    grid-template-columns: 1fr;
-    padding: 12px;
-  }
-
-  .zt-session-editor-body {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .zt-session-editor-nav {
-    grid-auto-flow: column;
-    grid-auto-columns: max-content;
-    overflow-x: auto;
-    padding: 10px 12px;
-    border-right: none;
-    border-bottom: 1px solid var(--zt-border-subtle);
-  }
-
-  .zt-session-editor-nav button {
-    justify-content: center;
-    min-width: 88px;
-  }
-
-  .zt-session-editor-fields {
-    padding: 12px;
-  }
-
-  .zt-transient-tunnel-dialog .zt-transient-tunnel-fields {
-    padding: 12px;
-  }
-
-  .zt-settings-form {
-    grid-template-columns: 1fr;
-  }
-
-  .zt-session-form-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .zt-settings-row {
-    grid-template-columns: 20px minmax(0, 1fr);
-  }
-
-  .zt-mcp-row {
-    grid-template-columns: 20px minmax(0, 1fr) auto;
-  }
-
-  .zt-mcp-tool-item {
-    grid-template-columns: minmax(0, 1fr);
-    align-items: start;
-    gap: 4px;
-  }
-
-  .zt-mcp-tool-item > div {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 3px;
-  }
-
-  .zt-settings-page-body,
-  .zt-shortcut-row,
-  .zt-ssh-tunnel-mode-grid,
-  .zt-ssh-tunnel-card-grid,
-  .zt-env-row {
-    grid-template-columns: 1fr;
-  }
-
-  .zt-ssh-tunnel-card-header {
-    align-items: stretch;
-    flex-direction: column;
-  }
+  body { min-width: 0; }
+  .zt-sync-channel-dialog { width: calc(100vw - 32px); height: min(640px, calc(100vh - 48px)); }
+  .zt-sync-channel-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(180px, 1fr) minmax(180px, 1fr); }
+  .zt-workbench { grid-template-columns: minmax(260px, var(--zt-left-sidebar-width)) minmax(0, 1fr)
+      minmax(260px, 32vw); min-width: 0; }
+  .zt-workbench-right-collapsed { grid-template-columns: minmax(260px, var(--zt-left-sidebar-width)) minmax(0, 1fr) 0; }
+  .zt-workbench-left-collapsed { grid-template-columns: 0 minmax(0, 1fr) minmax(260px, 32vw); }
+  .zt-workbench-left-collapsed.zt-workbench-right-collapsed { grid-template-columns: 0 minmax(0, 1fr) 0; }
+  .zt-workbench-settings { grid-template-columns: minmax(0, 1fr); padding: 0 16px 24px; }
+  .zt-settings-page { width: calc(100vw - 32px); height: min(var(--zt-dialog-height-large), calc(100vh - 48px)); }
+  .zt-settings-page-body { grid-template-rows: auto minmax(0, 1fr); }
+  .zt-settings-page-tabs { flex-direction: row; overflow-x: auto; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--zt-border-subtle); }
+  .zt-settings-page-tabs button { min-width: 88px; text-align: center; }
+  .zt-session-modal-backdrop { padding: 24px 16px; }
+  .zt-session-dialog { width: min(var(--zt-dialog-width-large), calc(100vw - 32px)); height: min(var(--zt-dialog-height-large), calc(100vh - 48px)); }
+  .zt-transient-tunnel-dialog { width: min(920px, calc(100vw - 32px)); height: min(720px, calc(100vh - 48px)); grid-template-rows: 52px minmax(0, 1fr) auto auto; }
+  .zt-session-editor-dialog form { grid-template-rows: 52px auto minmax(0, 1fr) auto auto; }
+  .zt-session-type-tabs { grid-template-columns: 1fr; padding: 12px; }
+  .zt-session-editor-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  .zt-session-editor-nav { grid-auto-flow: column; grid-auto-columns: max-content; overflow-x: auto; padding: 10px 12px; border-right: none; border-bottom: 1px solid var(--zt-border-subtle); }
+  .zt-session-editor-nav button { justify-content: center; min-width: 88px; }
+  .zt-session-editor-fields { padding: 12px; }
+  .zt-transient-tunnel-dialog .zt-transient-tunnel-fields { padding: 12px; }
+  .zt-settings-form { grid-template-columns: 1fr; }
+  .zt-session-form-grid { grid-template-columns: 1fr; }
+  .zt-settings-row { grid-template-columns: 20px minmax(0, 1fr); }
+  .zt-mcp-row { grid-template-columns: 20px minmax(0, 1fr) auto; }
+  .zt-mcp-tool-item { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 4px; }
+  .zt-mcp-tool-item > div { align-items: flex-start; flex-direction: column; gap: 3px; }
+  .zt-settings-page-body, .zt-shortcut-row, .zt-ssh-tunnel-mode-grid, .zt-ssh-tunnel-card-grid, .zt-env-row { grid-template-columns: 1fr; }
+  .zt-ssh-tunnel-card-header { align-items: stretch; flex-direction: column; }
 }
-
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+@media(max-width:700px) {
+  .zt-settings-about-facts .zt-settings-row { grid-template-columns: minmax(0,1fr) auto; gap: 6px 12px; }
+  .zt-settings-about-facts .zt-settings-row > strong { grid-column: 1; }
+  .zt-settings-about-facts .zt-settings-row > span { grid-column: 1; grid-row: 2; }
+  .zt-settings-about-facts .zt-settings-row > button { grid-column: 2; grid-row: 1 / 3; }
+}
+@media(max-width:760px) {
+  .zt-session-editor-dialog { width: calc(100vw - 24px); height: calc(100dvh - 36px); }
+  .zt-session-editor-dialog > form { grid-template-rows: 46px 66px minmax(0,1fr) auto 54px; }
+  .zt-session-editor-dialog .zt-session-type-tabs { padding: 12px; gap: 5px; }
+  .zt-session-type-tabs button { gap: 5px; padding: 0 6px; }
+  .zt-session-editor-body { grid-template-columns: 116px minmax(0,1fr); }
+  .zt-session-editor-nav { display: grid; padding: 12px 8px; border-right: 1px solid var(--zt-border); }
+  .zt-session-editor-fields { padding: 16px; }
+  .zt-session-editor-fields .zt-session-form-grid { gap: 14px 12px; }
+  .zt-session-editor-messages:not(:empty) { padding: 0 16px 10px 132px; }
+}
+@media(max-width:560px) {
+  .zt-session-editor-fields .zt-session-form-grid { grid-template-columns: 1fr; }
+  .zt-session-type-tabs button svg { width: 14px; height: 14px; }
+  .zt-session-editor-fields .zt-ssh-tunnel-mode-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 800px) {
+  .zt-file-transfer-dialog { width: calc(100vw - 16px); height: calc(100vh - 16px); }
+  .zt-file-transfer-dialog-body { padding: 5px; }
+  .zt-file-transfer-path-with-root { grid-template-columns: 48px minmax(35px, 1fr) repeat(3, 24px); }
+  .zt-file-transfer-path { padding-inline: 4px; gap: 2px; }
+  .zt-file-transfer-dialog .zt-file-transfer-path button { width: 24px; }
+  .zt-file-transfer-dialog .zt-file-transfer-path .zt-file-transfer-root-select.zt-select-trigger { width: 48px; }
+  .zt-transfer-row { grid-template-columns: minmax(80px, 1fr) 60px 30px 54px auto; gap: 4px; }
+}
+@media(max-width:900px) {
+  .zt-mcp-tools-heading { flex-wrap: wrap; }
+  .zt-mcp-tool-search { width: 100%; }
+  .zt-mcp-tool-item { grid-template-columns: minmax(120px,35%) minmax(0,1fr); }
+}
+@media (max-width: 700px) {
+  .zt-mcp-service-header { align-items: flex-start; flex-wrap: wrap; gap: 12px; }
+  .zt-mcp-service-facts .zt-mcp-row > div { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .zt-mcp-service-facts .zt-mcp-row > div span { text-align: left; }
+  .zt-mcp-tools-panel .zt-mcp-tool-item { grid-template-columns: minmax(0, 1fr); gap: 8px; padding-inline: 4px; }
+}

@@ -1,7 +1,12 @@
 // Author: Liz
-import { act, StrictMode, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { act, StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  clickElement as click,
+  findButton as button,
+  flushTestEffects as flushEffects,
+  renderTestUi as render,
+} from "../../test/harness";
 
 import type { FileEntry, TransferTask } from "./fileTypes";
 import { useFileTransferStore } from "./fileTransferStore";
@@ -20,38 +25,6 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 
 import { FileTransferPanel } from "./FileTransferPanel";
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  return {
-    container,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-}
-
-async function flushEffects() {
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-}
-
-async function click(element: HTMLElement) {
-  await act(async () => {
-    element.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-}
 
 async function pointerDragBetween(source: HTMLElement, destination: HTMLElement) {
   const originalElementFromPoint = document.elementFromPoint;
@@ -77,14 +50,6 @@ async function pointerDragBetween(source: HTMLElement, destination: HTMLElement)
       value: originalElementFromPoint,
     });
   }
-}
-
-function button(container: HTMLElement, label: string) {
-  const match = Array.from(container.querySelectorAll("button")).find(
-    (item) => item.textContent?.trim() === label || item.getAttribute("aria-label") === label,
-  );
-  if (!match) throw new Error(`Button not found: ${label}`);
-  return match as HTMLButtonElement;
 }
 
 function fileEntry(path: string, overrides: Partial<FileEntry> = {}): FileEntry {
