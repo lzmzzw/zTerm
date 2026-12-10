@@ -84,8 +84,11 @@ describe("Wave 4 PBT: binary channel codec, terminal CWD/cursor, history scope &
         fc.array(tokenArb, { minLength: 1, maxLength: 30 }),
         fc.integer({ min: 1, max: 7 }),
         (tokens, chunkSize) => {
-          // Join without creating a split across an adjacent \r\n pair.
-          const stream = tokens.join("").replace(/\r\n/g, "\r");
+          // Join without leaving any adjacent \r\n pair (including \r\n\n -> \r\n).
+          let stream = tokens.join("");
+          while (stream.includes("\r\n")) {
+            stream = stream.replace(/\r\n/g, "\r");
+          }
           const unsplit = trackTerminalInput("", stream);
 
           let buffer = "";
