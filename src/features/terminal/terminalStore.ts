@@ -361,8 +361,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
     ) {
       return candidates;
     }
+    const savedSessionId = get().runtimes[runtimeSessionId]?.saved_session_id ?? null;
     for (const retryDelay of [300, 500]) {
-      await delay(retryDelay);
+      await waitForCompletionReadyOrDelay(savedSessionId, retryDelay);
       if (
         !terminalRuntimeResources.isCurrent(runtimeSessionId, resources) ||
         resources.completionRequestGeneration !== generation
@@ -634,8 +635,22 @@ function isPathCompletionLookupInput(input: string) {
   );
 }
 
-function delay(milliseconds: number) {
-  return new Promise<void>((resolve) => window.setTimeout(resolve, milliseconds));
+function waitForCompletionReadyOrDelay(savedSessionId: string | null, milliseconds: number) {
+  if (!savedSessionId) {
+    return new Promise<void>((resolve) => window.setTimeout(resolve, milliseconds));
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const unsubscribe = subscribeCompletionReady(savedSessionId, finish);
+    const timer = window.setTimeout(finish, milliseconds);
+  });
 }
 
 function isSubmittedTerminalInput(data: string) {

@@ -1,53 +1,20 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { act } from "react";
 import { describe, expect, it, vi } from "vitest";
+import {
+  clickElement as click,
+  findButton as button,
+  findInput as input,
+  renderTestUi as render,
+} from "../../test/harness";
 
 import { CommandHistoryPanel } from "./CommandHistoryPanel";
 import type { CommandHistoryEntry, SessionCommandGroup } from "./types";
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  return {
-    container,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-}
-
-function button(container: HTMLElement, label: string) {
-  const match = Array.from(container.querySelectorAll("button")).find(
-    (item) => item.textContent?.trim() === label || item.getAttribute("aria-label") === label,
-  );
-  if (!match) throw new Error(`Button not found: ${label}`);
-  return match as HTMLButtonElement;
-}
-
-function input(container: HTMLElement, label: string) {
-  const match = container.querySelector(`[aria-label="${label}"]`);
-  if (!match) throw new Error(`Input not found: ${label}`);
-  return match as HTMLInputElement;
-}
 
 function buttonExists(container: HTMLElement, label: string) {
   return Array.from(container.querySelectorAll("button")).some(
     (item) => item.textContent?.trim() === label || item.getAttribute("aria-label") === label,
   );
-}
-
-async function click(element: HTMLElement) {
-  await act(async () => {
-    element.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
 }
 
 async function clickWithModifiers(element: HTMLElement, options: { ctrlKey?: boolean; shiftKey?: boolean }) {

@@ -1,7 +1,7 @@
 // Author: Liz
 import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { renderTestUi } from "../test/harness";
 
 import {
   ZtAlert,
@@ -26,21 +26,7 @@ import {
 const cleanupFns: Array<() => void> = [];
 
 function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  const view = {
-    container,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
+  const view = renderTestUi(ui);
   cleanupFns.push(view.unmount);
   return view;
 }

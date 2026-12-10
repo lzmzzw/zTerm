@@ -111,71 +111,34 @@ export function SessionEditorDialog({
     setError(null);
     try {
       let sessionCredentialRef = normalizedCredentialRef || null;
+      const saveSecret = async (
+        secretValue: string,
+        dirty: boolean,
+        required: boolean,
+        label: string,
+        kind: CredentialDraft["kind"],
+      ): Promise<boolean> => {
+        if (secretValue && dirty) {
+          if (!onSaveCredential) {
+            setError(`当前无法保存 ${label}凭据`);
+            return false;
+          }
+          const credential = await onSaveCredential({ name: `${normalizedName} ${label}`, kind, secret: secretValue });
+          sessionCredentialRef = credential.credential_ref;
+        } else if (required && !sessionCredentialRef) {
+          setError(`请填写 ${label}`);
+          return false;
+        }
+        return true;
+      };
       if (type === "ssh" || type === "sftp") {
-        if (authMode === "password") {
-          if (password && passwordDirty) {
-            if (!onSaveCredential) {
-              setError(`当前无法保存 ${type.toUpperCase()} 密码凭据`);
-              return;
-            }
-            const credential = await onSaveCredential({
-              name: `${normalizedName} ${type.toUpperCase()} 密码`,
-              kind: "ssh_password",
-              secret: password,
-            });
-            sessionCredentialRef = credential.credential_ref;
-          } else if (!sessionCredentialRef) {
-            setError(`请填写 ${type.toUpperCase()} 密码`);
-            return;
-          }
-        } else if (authMode === "key") {
-          if (keyPassphrase && keyPassphraseDirty) {
-            if (!onSaveCredential) {
-              setError(`当前无法保存 ${type.toUpperCase()} 密钥密码凭据`);
-              return;
-            }
-            const credential = await onSaveCredential({
-              name: `${normalizedName} ${type.toUpperCase()} 密钥密码`,
-              kind: "ssh_key_passphrase",
-              secret: keyPassphrase,
-            });
-            sessionCredentialRef = credential.credential_ref;
-          }
-        }
-      }
-      if (type === "ftp" && !ftpOptions.anonymous) {
-        if (password && passwordDirty) {
-          if (!onSaveCredential) {
-            setError("当前无法保存 FTP 密码凭据");
-            return;
-          }
-          const credential = await onSaveCredential({
-            name: `${normalizedName} FTP 密码`,
-            kind: "ssh_password",
-            secret: password,
-          });
-          sessionCredentialRef = credential.credential_ref;
-        } else if (!sessionCredentialRef) {
-          setError("请填写 FTP 密码");
-          return;
-        }
-      }
-      if (type === "rdp" && authMode === "password") {
-        if (password && passwordDirty) {
-          if (!onSaveCredential) {
-            setError("当前无法保存 RDP 密码凭据");
-            return;
-          }
-          const credential = await onSaveCredential({
-            name: `${normalizedName} RDP 密码`,
-            kind: "rdp_password",
-            secret: password,
-          });
-          sessionCredentialRef = credential.credential_ref;
-        } else if (!sessionCredentialRef) {
-          setError("请填写 RDP 密码");
-          return;
-        }
+        const protocol = type.toUpperCase();
+        if (authMode === "password" && !(await saveSecret(password, passwordDirty, true, `${protocol} 密码`, "ssh_password"))) return;
+        if (authMode === "key" && !(await saveSecret(keyPassphrase, keyPassphraseDirty, false, `${protocol} 密钥密码`, "ssh_key_passphrase"))) return;
+      } else if (type === "ftp" && !ftpOptions.anonymous) {
+        if (!(await saveSecret(password, passwordDirty, true, "FTP 密码", "ssh_password"))) return;
+      } else if (type === "rdp" && authMode === "password") {
+        if (!(await saveSecret(password, passwordDirty, true, "RDP 密码", "rdp_password"))) return;
       }
 
       await onSave(buildDraft(sessionCredentialRef));

@@ -1,7 +1,12 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { act } from "react";
 import { describe, expect, it, vi } from "vitest";
+import {
+  changeInput as change,
+  findButton as button,
+  findInput as input,
+  renderTestUi as render,
+} from "../test/harness";
 
 import {
   AppTextInputDialog,
@@ -10,49 +15,6 @@ import {
   type ConnectionChoice,
 } from "./AppShellDialogs";
 import type { SavedSession, SessionGroup } from "../features/sessions/types";
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  return {
-    container,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-}
-
-function button(container: ParentNode, label: string) {
-  const match = container.querySelector(`button[aria-label="${label}"]`);
-  if (!match) {
-    throw new Error(`Button not found: ${label}`);
-  }
-  return match as HTMLButtonElement;
-}
-
-function input(container: ParentNode, label: string) {
-  const match = container.querySelector(`input[aria-label="${label}"]`);
-  if (!match) {
-    throw new Error(`Input not found: ${label}`);
-  }
-  return match as HTMLInputElement;
-}
-
-function change(element: HTMLInputElement, value: string) {
-  act(() => {
-    const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value");
-    descriptor?.set?.call(element, value);
-    element.dispatchEvent(new Event("input", { bubbles: true }));
-    element.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-}
 
 function click(element: HTMLElement) {
   act(() => {

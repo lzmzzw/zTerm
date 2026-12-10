@@ -19,6 +19,7 @@ export function renderTestUi(ui: ReactElement) {
     unmount() {
       act(() => root.unmount());
       container.remove();
+      document.querySelectorAll(".zt-select-popover").forEach((element) => element.remove());
     },
   };
 }
@@ -31,6 +32,23 @@ export function findButton(container: ParentNode, label: string): HTMLButtonElem
     throw new Error(`Button not found: ${label}`);
   }
   return match as HTMLButtonElement;
+}
+
+export function findInput(container: ParentNode, label: string): HTMLInputElement {
+  const match = container.querySelector(`[aria-label="${label}"]`);
+  if (!match) {
+    throw new Error(`Input not found: ${label}`);
+  }
+  return match as HTMLInputElement;
+}
+
+export function changeInput(element: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  act(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value");
+    descriptor?.set?.call(element, value);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+    element.dispatchEvent(new Event("change", { bubbles: true }));
+  });
 }
 
 export async function clickElement(element: HTMLElement) {

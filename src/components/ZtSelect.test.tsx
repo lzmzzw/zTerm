@@ -1,7 +1,7 @@
 // Author: Liz
 import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { clickElement as click, renderTestUi } from "../test/harness";
 
 import { ZtSelect } from "./ZtSelect";
 
@@ -14,21 +14,7 @@ interface TestZtSelectOption {
 const cleanupFns: Array<() => void> = [];
 
 function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  const view = {
-    container,
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
+  const view = renderTestUi(ui);
   cleanupFns.push(view.unmount);
   return view;
 }
@@ -37,12 +23,6 @@ function trigger(label = "选择主机") {
   const match = document.querySelector(`[aria-label="${label}"]`);
   if (!match) throw new Error(`Trigger not found: ${label}`);
   return match as HTMLButtonElement;
-}
-
-async function click(element: HTMLElement) {
-  await act(async () => {
-    element.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
 }
 
 async function keyDown(element: HTMLElement, key: string) {

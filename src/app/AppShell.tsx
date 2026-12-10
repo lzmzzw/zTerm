@@ -444,17 +444,19 @@ export function AppShell() {
     ? (agentSessionsByConnectionKey[activeAgentConnectionKey] ?? null)
     : null;
   const activeAgentConnectionKeyRef = useLatestRef(activeAgentConnectionKey);
-  const syncChannelCandidates = collectSyncChannelCandidates(
-    tabs,
-    useTerminalStore.getState().runtimes,
-    (savedSessionId, runtime) => {
-      const savedSession = savedSessionId ? sessions.find((session) => session.id === savedSessionId) : null;
-      if (savedSession?.type === "ssh") return savedSession.host.trim();
-      if (savedSessionId && isExternalSessionId(savedSessionId)) {
-        return externalSshSessions[savedSessionId]?.host.trim() ?? runtime.title;
-      }
-      return runtime.title;
-    },
+  const terminalRuntimes = useTerminalStore((state) => state.runtimes);
+  const sessionById = useMemo(() => new Map(sessions.map((session) => [session.id, session])), [sessions]);
+  const syncChannelCandidates = useMemo(
+    () =>
+      collectSyncChannelCandidates(tabs, terminalRuntimes, (savedSessionId, runtime) => {
+        const savedSession = savedSessionId ? sessionById.get(savedSessionId) ?? null : null;
+        if (savedSession?.type === "ssh") return savedSession.host.trim();
+        if (savedSessionId && isExternalSessionId(savedSessionId)) {
+          return externalSshSessions[savedSessionId]?.host.trim() ?? runtime.title;
+        }
+        return runtime.title;
+      }),
+    [tabs, terminalRuntimes, sessionById, externalSshSessions],
   );
   const bindTerminalEvents = useTerminalStore((state) => state.bindTerminalEvents);
   const openTerminal = useTerminalStore((state) => state.openTerminal);
@@ -464,7 +466,6 @@ export function AppShell() {
   const closeTerminal = useTerminalStore((state) => state.closeTerminal);
   const forgetTerminalRuntime = useTerminalStore((state) => state.forgetTerminalRuntime);
   const writeTerminal = useTerminalStore((state) => state.writeTerminal);
-  const terminalRuntimes = useTerminalStore((state) => state.runtimes);
   const activeRuntimeInfo = useTerminalStore((state) =>
     activeRuntimeSessionId ? (state.runtimes[activeRuntimeSessionId] ?? null) : null,
   );

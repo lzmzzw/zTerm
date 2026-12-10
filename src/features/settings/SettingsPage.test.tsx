@@ -1,7 +1,7 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderTestUi as render } from "../../test/harness";
 
 import { SettingsPage } from "./SettingsPage";
 import type { AppSettings, ShortcutDefinition, TerminalProfile } from "./settingsStore";
@@ -47,24 +47,6 @@ const shortcuts: ShortcutDefinition[] = [
     scope: "app",
   },
 ];
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-  act(() => root.render(ui));
-  return {
-    container,
-    rerender(nextUi: ReactElement) {
-      act(() => root.render(nextUi));
-    },
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-      document.querySelectorAll(".zt-select-popover").forEach((element) => element.remove());
-    },
-  };
-}
 
 function button(container: ParentNode, label: string) {
   const match = Array.from(container.querySelectorAll("button")).find(

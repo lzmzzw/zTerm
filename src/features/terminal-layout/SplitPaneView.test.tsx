@@ -1,7 +1,7 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderTestUi as render } from "../../test/harness";
 
 import { SplitPaneView } from "./SplitPaneView";
 import { resetTerminalOutputCachesForTest, useTerminalStore } from "../terminal/terminalStore";
@@ -43,29 +43,6 @@ function leaf(id: string, title: string): PaneNode {
         saved_session_id: null,
       },
     ],
-  };
-}
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  return {
-    container,
-    rerender(nextUi: ReactElement) {
-      act(() => {
-        root.render(nextUi);
-      });
-    },
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
   };
 }
 
