@@ -1,7 +1,7 @@
 // Author: Liz
-import { act, type ReactElement, type ReactNode } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { act, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { findInput as input, renderTestUi as render } from "../test/harness";
 
 import { loadTerminalLayout, saveTerminalLayout } from "../features/terminal-layout/terminalLayoutPersistence";
 import type { PaneNode, TerminalLayoutDefinition } from "../features/terminal-layout/types";
@@ -660,29 +660,6 @@ vi.mock("../features/terminal-layout/terminalLayoutStore", () => {
   return { useTerminalLayoutStore };
 });
 
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  return {
-    container,
-    rerender(nextUi: ReactElement) {
-      act(() => {
-        root.render(nextUi);
-      });
-    },
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-}
-
 function button(container: HTMLElement, label: string) {
   const match = container.querySelector(`button[aria-label="${label}"]`);
   if (!match) {
@@ -697,14 +674,6 @@ async function startAgent(container: HTMLElement, cli: AgentCli = "codex") {
     await act(async () => toggle.click());
   }
   await act(async () => button(container, cli === "claude" ? "Claude Code CLI" : "Codex CLI").click());
-}
-
-function input(container: ParentNode, label: string) {
-  const match = container.querySelector(`input[aria-label="${label}"]`);
-  if (!match) {
-    throw new Error(`Input not found: ${label}`);
-  }
-  return match as HTMLInputElement;
 }
 
 

@@ -1,7 +1,7 @@
 // Author: Liz
-import { StrictMode, act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { StrictMode, act } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderTestUi as render } from "../../test/harness";
 import type { CommandCompletionCandidate } from "./terminalStore";
 
 const terminalMock = vi.hoisted(() => {
@@ -261,29 +261,6 @@ function domRect(left: number, top: number, width: number, height: number): DOMR
     x: left,
     y: top,
     toJSON: () => ({}),
-  };
-}
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-
-  act(() => {
-    root.render(ui);
-  });
-
-  return {
-    container,
-    rerender(nextUi: ReactElement) {
-      act(() => {
-        root.render(nextUi);
-      });
-    },
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
   };
 }
 

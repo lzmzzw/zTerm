@@ -424,12 +424,13 @@ function isCurrentPaneRequest(side: FileTransferSide, requestId: number) {
 function upsertTransfer(set: FileTransferSet, task: TransferTask) {
   if (deletedTransferIds.has(task.id)) return;
   set((state) => {
-    const exists = state.transfers.some((item) => item.id === task.id);
-    return {
-      transfers: exists
-        ? state.transfers.map((item) => (item.id === task.id ? newerTransferTask(item, task) : item))
-        : [task, ...state.transfers],
-    };
+    const idx = state.transfers.findIndex((item) => item.id === task.id);
+    if (idx < 0) return { transfers: [task, ...state.transfers] };
+    const next = newerTransferTask(state.transfers[idx], task);
+    if (next === state.transfers[idx]) return state;
+    const transfers = state.transfers.slice();
+    transfers[idx] = next;
+    return { transfers };
   });
 }
 
