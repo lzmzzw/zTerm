@@ -2,7 +2,9 @@
 pub mod agent_codex_registry;
 pub mod ai_risk;
 mod ai_tool_catalog;
+mod ai_tool_helpers;
 pub mod ai_tool_service;
+mod command_completion_parser;
 pub mod command_completion_service;
 pub mod command_history_service;
 pub mod credential_service;
@@ -13,7 +15,7 @@ pub mod mcp_service;
 pub(crate) mod pty_process_guard;
 pub mod rdp_service;
 pub mod server_info_service;
-mod sftp_local;
+mod sftp_local_and_paths;
 pub mod sftp_service;
 pub mod ssh_command_service;
 pub mod ssh_container_service;

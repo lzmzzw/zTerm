@@ -109,7 +109,9 @@ pub struct CompositeSshSecretResolver {
 }
 
 impl ExternalLaunchService {
-    fn lock_sessions(&self) -> AppResult<std::sync::MutexGuard<'_, HashMap<String, TransientSshSession>>> {
+    fn lock_sessions(
+        &self,
+    ) -> AppResult<std::sync::MutexGuard<'_, HashMap<String, TransientSshSession>>> {
         self.inner
             .sessions
             .lock()
@@ -354,11 +356,10 @@ impl ExternalLaunchService {
     }
 
     pub fn remove_session(&self, id: &str) {
-        if !is_external_session_id(id) {
-            return;
-        }
-        if let Ok(mut sessions) = self.inner.sessions.lock() {
-            sessions.remove(id);
+        if is_external_session_id(id) {
+            if let Ok(mut sessions) = self.inner.sessions.lock() {
+                sessions.remove(id);
+            }
         }
     }
 
@@ -389,14 +390,13 @@ impl ExternalLaunchService {
             return Ok(None);
         }
         let sessions = self.lock_sessions()?;
-        let Some(entry) = sessions.get(id) else {
-            return Ok(None);
-        };
-        Ok(entry
-            .session
-            .credential_ref
-            .as_deref()
-            .and_then(|reference| entry.secrets.get(reference).cloned()))
+        Ok(sessions.get(id).and_then(|entry| {
+            entry
+                .session
+                .credential_ref
+                .as_deref()
+                .and_then(|reference| entry.secrets.get(reference).cloned())
+        }))
     }
 
     pub fn launch_metadata(&self, id: &str) -> AppResult<Option<ExternalSshLaunchEvent>> {
@@ -683,10 +683,10 @@ where
                 }
                 saw_external_client_option = true;
             }
-            _ if lower_arg == "/n" || lower_arg == "/titlebar" => {
+            _ if matches!(lower_arg.as_str(), "/n" | "/titlebar") => {
                 skip_option_value(&args, &mut index);
             }
-            _ if lower_arg == "/t" || lower_arg == "/accepthostkeys" => index += 1,
+            _ if matches!(lower_arg.as_str(), "/t" | "/accepthostkeys") => index += 1,
             _ if lower_arg == "-url" => {
                 let value = take_value(&args, &mut index, &arg)?;
                 apply_target(&value, &mut target)?;
@@ -704,7 +704,7 @@ where
                     index += 1;
                 }
             }
-            _ if lower_arg == "-newtab" || lower_arg == "-exec" => {
+            _ if matches!(lower_arg.as_str(), "-newtab" | "-exec") => {
                 let value_index = index + 1;
                 let Some(first_value) = args.get(value_index) else {
                     return Err(AppError::validation(format!("{arg} 缺少参数值")));
@@ -720,7 +720,7 @@ where
                 index = next_index;
             }
             value if value.starts_with('-') || value.starts_with('/') => index += 1,
-            value if value.to_ascii_lowercase().ends_with(".moba") => {
+            value if lower_arg.ends_with(".moba") => {
                 apply_moba_file_target(value, &mut target)?;
                 saw_external_client_option = true;
                 saw_moba_file = true;
@@ -734,8 +734,9 @@ where
     }
 
     if saw_moba_file && target.password.is_none() {
-        let parent_command_line = parent_command_line.or_else(discover_parent_command_line);
-        if let Some(parent_command_line) = parent_command_line {
+        if let Some(parent_command_line) =
+            parent_command_line.or_else(discover_parent_command_line)
+        {
             apply_bhost_multauth_command_line(&parent_command_line, &mut target)?;
         }
     }
@@ -758,10 +759,9 @@ where
 }
 
 fn take_value(args: &[String], index: &mut usize, label: &str) -> AppResult<String> {
-    let value_index = *index + 1;
-    let Some(value) = args.get(value_index) else {
-        return Err(AppError::validation(format!("{label} 缺少参数值")));
-    };
+    let value = args
+        .get(*index + 1)
+        .ok_or_else(|| AppError::validation(format!("{label} 缺少参数值")))?;
     *index += 2;
     Ok(value.clone())
 }
@@ -802,6 +802,13 @@ fn apply_moba_file_target(value: &str, target: &mut ParsedSshTarget) -> AppResul
     apply_moba_session_text(&text, target)
 }
 
+fn moba_field<'a>(fields: &[&'a str], index: usize) -> Option<&'a str> {
+    fields
+        .get(index)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty() && *value != "<none>")
+}
+
 fn apply_moba_session_text(text: &str, target: &mut ParsedSshTarget) -> AppResult<()> {
     for line in text.lines() {
         let Some((session_name, definition)) = line.split_once('=') else {
@@ -810,33 +817,25 @@ fn apply_moba_session_text(text: &str, target: &mut ParsedSshTarget) -> AppResul
         let Some((_, after_marker)) = definition.split_once("#109#") else {
             continue;
         };
-        let fields_text = after_marker.split('#').next().unwrap_or_default();
-        let fields = fields_text.split('%').collect::<Vec<_>>();
-        let Some(parsed_host) = fields
-            .get(1)
-            .copied()
-            .filter(|value| !value.trim().is_empty())
-        else {
+        let fields = after_marker
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .split('%')
+            .collect::<Vec<_>>();
+        let Some(parsed_host) = fields.get(1).copied().filter(|v| !v.trim().is_empty()) else {
             continue;
         };
         target.host = Some(required_text("主机", parsed_host)?);
-        if let Some(parsed_port) = fields.get(2).filter(|value| !value.trim().is_empty()) {
+        if let Some(parsed_port) = fields.get(2).filter(|v| !v.trim().is_empty()) {
             target.port = Some(parse_port(parsed_port)?);
         }
-        if let Some(parsed_username) = fields
-            .get(3)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty() && *value != "<none>")
-        {
+        if let Some(parsed_username) = moba_field(&fields, 3) {
             target.username = Some(parsed_username.to_string());
         } else if let Some(derived_username) = derive_moba_username(session_name) {
             target.username = Some(derived_username);
         }
-        if let Some(parsed_identity) = fields
-            .get(15)
-            .map(|value| value.trim())
-            .filter(|value| !value.is_empty() && *value != "<none>")
-        {
+        if let Some(parsed_identity) = moba_field(&fields, 15) {
             target.identity_file = Some(parsed_identity.to_string());
         }
         return Ok(());
@@ -848,8 +847,8 @@ fn derive_moba_username(session_name: &str) -> Option<String> {
     let name = session_name.trim();
     let candidate = name
         .split_once('@')
+        .or_else(|| name.split_once('_'))
         .map(|(left, _)| left)
-        .or_else(|| name.split_once('_').map(|(left, _)| left))
         .unwrap_or(name)
         .trim();
     (!candidate.is_empty()).then(|| candidate.to_string())
@@ -863,10 +862,7 @@ fn apply_bhost_multauth_command_line(value: &str, target: &mut ParsedSshTarget) 
     {
         return Ok(false);
     }
-    let Some(zterm_index) = tokens
-        .iter()
-        .position(|token| is_zterm_program_token(token))
-    else {
+    let Some(zterm_index) = tokens.iter().position(|token| is_zterm_program_token(token)) else {
         return Ok(false);
     };
     if tokens.len() <= zterm_index + 4 {
@@ -882,22 +878,17 @@ fn apply_bhost_multauth_command_line(value: &str, target: &mut ParsedSshTarget) 
 
 fn is_zterm_program_token(value: &str) -> bool {
     let program = value
-        .trim_matches('"')
-        .trim_matches('\'')
+        .trim_matches(['"', '\''])
         .replace('/', "\\")
         .to_ascii_lowercase();
     program == "zterm.exe" || program.ends_with("\\zterm.exe")
 }
 
 fn skip_option_value(args: &[String], index: &mut usize) {
-    *index += if args
-        .get(*index + 1)
-        .is_some_and(|value| !looks_like_option(value))
-    {
-        2
-    } else {
-        1
-    };
+    *index += usize::from(
+        args.get(*index + 1)
+            .is_some_and(|value| !looks_like_option(value)),
+    ) + 1;
 }
 
 fn looks_like_option(value: &str) -> bool {
@@ -921,28 +912,25 @@ fn apply_nested_ssh_command(value: &str, target: &mut ParsedSshTarget) -> AppRes
             "-p" => target.port = Some(parse_port(&take_value(&tokens, &mut index, "-p")?)?),
             "-l" => target.username = Some(take_value(&tokens, &mut index, "-l")?),
             "-i" => target.identity_file = Some(take_value(&tokens, &mut index, "-i")?),
-            value if value.starts_with("-p") && value.len() > 2 => {
+            value if value.len() > 2 && value.starts_with("-p") => {
                 target.port = Some(parse_port(value[2..].trim_start_matches('='))?);
                 index += 1;
             }
-            value if value.starts_with("-l") && value.len() > 2 => {
+            value if value.len() > 2 && value.starts_with("-l") => {
                 target.username = Some(value[2..].trim_start_matches('=').to_string());
                 index += 1;
             }
-            value if value.starts_with("-i") && value.len() > 2 => {
+            value if value.len() > 2 && value.starts_with("-i") => {
                 target.identity_file = Some(value[2..].trim_start_matches('=').to_string());
                 index += 1;
             }
             "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-J" | "-L" | "-m" | "-O" | "-o"
             | "-Q" | "-R" | "-S" | "-W" | "-w" => {
-                index += if tokens
-                    .get(index + 1)
-                    .is_some_and(|value| !value.trim().starts_with('-'))
-                {
-                    2
-                } else {
-                    1
-                };
+                index += usize::from(
+                    tokens
+                        .get(index + 1)
+                        .is_some_and(|value| !value.trim().starts_with('-')),
+                ) + 1;
             }
             value if value.starts_with('-') => index += 1,
             value => {
@@ -962,12 +950,8 @@ fn split_command_line(value: &str) -> Vec<String> {
 
     for character in value.chars() {
         match (quote, character) {
-            (Some(active), next) if next == active => {
-                quote = None;
-            }
-            (None, '"' | '\'') => {
-                quote = Some(character);
-            }
+            (Some(active), next) if next == active => quote = None,
+            (None, '"' | '\'') => quote = Some(character),
             (None, next) if next.is_whitespace() => {
                 if !current.is_empty() {
                     tokens.push(std::mem::take(&mut current));
@@ -976,27 +960,19 @@ fn split_command_line(value: &str) -> Vec<String> {
             _ => current.push(character),
         }
     }
-
     if !current.is_empty() {
         tokens.push(current);
     }
-
     tokens
 }
 
 fn is_single_ssh_program_token(value: &str) -> bool {
     let tokens = split_command_line(value);
-    tokens.len() == 1
-        && tokens
-            .first()
-            .is_some_and(|item| is_ssh_program_token(item))
+    tokens.len() == 1 && is_ssh_program_token(&tokens[0])
 }
 
 fn is_ssh_program_token(value: &str) -> bool {
-    let program = value
-        .trim_matches('"')
-        .trim_matches('\'')
-        .to_ascii_lowercase();
+    let program = value.trim_matches(['"', '\'']).to_ascii_lowercase();
     matches!(program.as_str(), "ssh" | "ssh.exe")
         || program.ends_with("\\ssh.exe")
         || program.ends_with("/ssh")
@@ -1123,13 +1099,9 @@ fn parse_port(value: &str) -> AppResult<u16> {
 
 fn default_external_ssh_options() -> SshOptions {
     SshOptions {
-        connect_timeout_ms: None,
         keepalive_interval_ms: Some(30_000),
-        proxy_command: None,
-        identity_file: None,
-        jump_hosts: Vec::new(),
-        tunnels: Vec::new(),
         container: Some(default_external_container_options()),
+        ..SshOptions::default()
     }
 }
 
@@ -1146,13 +1118,95 @@ fn default_external_container_options() -> SshContainerOptions {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::{
         is_external_session_id, parse_external_file_transfer_launch_args,
-        parse_external_ssh_launch_args, ExternalFileTransferProtocol, ExternalLaunchService,
-        ExternalSshChannelPolicy,
+        parse_external_local_launch_args, parse_external_ssh_launch_args,
+        ExternalFileTransferProtocol, ExternalLaunchService, ExternalSshChannelPolicy,
+        ExternalSshLaunchEvent, ExternalSshLaunchRequest,
     };
-    use crate::models::session::{SshContainerOptions, SshOptions, SshTunnel, SshTunnelKind};
-    use std::path::Path;
+    use crate::models::session::{
+        SessionType, SshContainerOptions, SshOptions, SshTunnel, SshTunnelKind,
+    };
+
+    const BHOST_GATEWAY_URL: &str = "ssh://\"b64>>d2VuOjQ2ODI3MTc4NTE2MDJAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI=\":\"en::6d49b3b3fb5721e430d82ae005431d2a\"@172.21.195.223:222";
+    const SAMPLE_MOBA_LINE: &str = "root_10.11.0.75 =  #109#0%172.21.195.223%222%%%-1%-1%%%%%0%-1%0%%%0%0%0%0%%1080%%0%0%1#MobaFont%10%0%0%-1%15%236,236,236%30,30,30%180,180,192%0%-1%0%%xterm%-1%-1%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%0%-1#0# #-1";
+
+    fn parse_ssh<I, S>(args: I) -> ExternalSshLaunchRequest
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        parse_external_ssh_launch_args(args)
+            .expect("args should parse")
+            .expect("request should exist")
+    }
+
+    fn assert_ssh_target(
+        request: &ExternalSshLaunchRequest,
+        host: &str,
+        port: u16,
+        username: &str,
+        password: Option<&str>,
+    ) {
+        assert_eq!(request.host, host);
+        assert_eq!(request.port, port);
+        assert_eq!(request.username, username);
+        assert_eq!(request.password.as_deref(), password);
+    }
+
+    fn register_sample_ssh(service: &ExternalLaunchService, extra: &[&str]) -> ExternalSshLaunchEvent {
+        let mut args = vec![
+            "zTerm.exe",
+            "--external-ssh",
+            "--host",
+            "cloud.example.test",
+            "--user",
+            "ops",
+            "--password",
+            "secret-value",
+        ];
+        args.extend_from_slice(extra);
+        service
+            .register_request(parse_ssh(args))
+            .expect("transient launch should register")
+    }
+
+    fn sample_tunnel() -> SshTunnel {
+        SshTunnel {
+            mode: Some("host_service".to_string()),
+            name: Some("管理后台".to_string()),
+            kind: SshTunnelKind::Local,
+            auto_open: true,
+            bind_address: Some("127.0.0.1".to_string()),
+            local_port: Some(18080),
+            remote_host: Some("127.0.0.1".to_string()),
+            remote_port: Some(8080),
+        }
+    }
+
+    fn sample_container(runtime: &str) -> SshContainerOptions {
+        SshContainerOptions {
+            enabled: true,
+            runtime: runtime.to_string(),
+            container: String::new(),
+            shell: Some("/bin/sh".to_string()),
+            user: None,
+            workdir: None,
+        }
+    }
+
+    fn with_temp_moba_file(tag: &str, f: impl FnOnce(&Path)) {
+        let path: PathBuf = std::env::temp_dir().join(format!(
+            "zterm-{tag}-{}-{}.moba",
+            std::process::id(),
+            super::now_ms()
+        ));
+        std::fs::write(&path, SAMPLE_MOBA_LINE).expect("temp moba file should be written");
+        f(&path);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn local_launches_preserve_directory_arguments_and_drain_once() {
@@ -1199,9 +1253,7 @@ mod tests {
         );
         assert_ne!(launches[0].id, launches[1].id);
         assert!(service.take_pending_local_launches().unwrap().is_empty());
-        assert!(!service
-            .register_local_from_args(["zterm.exe"], None)
-            .unwrap());
+        assert!(!service.register_local_from_args(["zterm.exe"], None).unwrap());
         assert!(!service
             .register_local_from_args(["zterm.exe"], Some(Path::new(".")))
             .unwrap());
@@ -1247,11 +1299,7 @@ mod tests {
 
     #[test]
     fn local_launches_reject_missing_relative_and_file_paths() {
-        use super::parse_external_local_launch_args;
-        assert_eq!(
-            parse_external_local_launch_args(["zterm.exe"]).unwrap(),
-            None
-        );
+        assert_eq!(parse_external_local_launch_args(["zterm.exe"]).unwrap(), None);
         assert!(parse_external_local_launch_args(["zterm.exe", "--open-local"]).is_err());
         assert!(parse_external_local_launch_args(["zterm.exe", "--open-local", "."]).is_err());
         let file = std::env::current_exe()
@@ -1263,12 +1311,10 @@ mod tests {
 
     #[test]
     fn parses_filezilla_sftp_url_for_the_remote_file_transfer_endpoint() {
-        let request = parse_external_file_transfer_launch_args([
-            "zTerm.exe",
-            "sftp://release%20user:p%40ss@example.test:2222/srv/releases%20today",
-        ])
-        .expect("FileZilla URL should parse")
-        .expect("file transfer request should exist");
+        let url = "sftp://release%20user:p%40ss@example.test:2222/srv/releases%20today";
+        let request = parse_external_file_transfer_launch_args(["zTerm.exe", url])
+            .expect("FileZilla URL should parse")
+            .expect("file transfer request should exist");
 
         assert_eq!(request.protocol, ExternalFileTransferProtocol::Sftp);
         assert_eq!(request.host, "example.test");
@@ -1288,24 +1334,21 @@ mod tests {
 
         let service = ExternalLaunchService::default();
         let registered = service
-            .register_from_args([
-                "zTerm.exe",
-                "sftp://release%20user:p%40ss@example.test:2222/srv/releases%20today",
-            ])
+            .register_from_args(["zTerm.exe", url])
             .expect("application argv should register")
             .expect("launch should be queued");
         assert_eq!(
             service
                 .get_session(&registered.id)
-                .expect("session lookup should succeed")
-                .expect("transient session should exist")
+                .unwrap()
+                .unwrap()
                 .session_type,
-            crate::models::session::SessionType::Sftp
+            SessionType::Sftp
         );
         assert_eq!(
             service
                 .secret_for_external_session(&registered.id)
-                .expect("secret lookup should succeed")
+                .unwrap()
                 .as_deref(),
             Some("p@ss")
         );
@@ -1334,7 +1377,7 @@ mod tests {
 
     #[test]
     fn parses_recommended_external_ssh_cli_without_leaking_password_to_event() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "zTerm.exe",
             "--external-ssh",
             "--host",
@@ -1349,14 +1392,8 @@ mod tests {
             "auto",
             "--remote-path",
             "/srv/app",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "cloud.example.test");
-        assert_eq!(request.port, 2200);
-        assert_eq!(request.username, "ops");
-        assert_eq!(request.password.as_deref(), Some("secret-value"));
+        ]);
+        assert_ssh_target(&request, "cloud.example.test", 2200, "ops", Some("secret-value"));
         assert!(request.auto_open_sftp);
         assert_eq!(request.remote_path, "/srv/app");
 
@@ -1370,7 +1407,7 @@ mod tests {
 
     #[test]
     fn parses_putty_compatible_password_args() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "putty.exe",
             "-ssh",
             "ops@cloud.example.test",
@@ -1378,19 +1415,13 @@ mod tests {
             "2222",
             "-pw",
             "secret-value",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "cloud.example.test");
-        assert_eq!(request.port, 2222);
-        assert_eq!(request.username, "ops");
-        assert_eq!(request.password.as_deref(), Some("secret-value"));
+        ]);
+        assert_ssh_target(&request, "cloud.example.test", 2222, "ops", Some("secret-value"));
     }
 
     #[test]
     fn parses_securecrt_compatible_password_args() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "SecureCRT.exe",
             "/SSH2",
             "/L",
@@ -1400,134 +1431,83 @@ mod tests {
             "/PASSWORD",
             "secret-value",
             "cloud.example.test",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "cloud.example.test");
-        assert_eq!(request.port, 2200);
-        assert_eq!(request.username, "ops");
-        assert_eq!(request.password.as_deref(), Some("secret-value"));
+        ]);
+        assert_ssh_target(&request, "cloud.example.test", 2200, "ops", Some("secret-value"));
     }
 
     #[test]
     fn parses_xshell_url_args() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "Xshell.exe",
             "-url",
             "ssh://ops:secret-value@cloud.example.test:2200",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "cloud.example.test");
-        assert_eq!(request.port, 2200);
-        assert_eq!(request.username, "ops");
-        assert_eq!(request.password.as_deref(), Some("secret-value"));
+        ]);
+        assert_ssh_target(&request, "cloud.example.test", 2200, "ops", Some("secret-value"));
     }
 
     #[test]
     fn parses_xshell_b64_wrapped_url_args() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "Xshell.exe",
             "-url",
             "ssh://b64%3E%3Eb3BzOnNlY3JldC12YWx1ZUByb290QDEwLjExLjAuNzU6MjI6U1NIMg%3D%3D@172.21.195.223:222",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "10.11.0.75");
-        assert_eq!(request.port, 22);
-        assert_eq!(request.username, "root");
-        assert_eq!(request.password.as_deref(), Some("secret-value"));
+        ]);
+        assert_ssh_target(&request, "10.11.0.75", 22, "root", Some("secret-value"));
     }
 
     #[test]
     fn parses_xshell_bhost_gateway_url_with_quoted_credentials() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "Xshell.exe",
             "-url",
-            "ssh://\"b64>>d2VuOjQ2ODI3MTc4NTE2MDJAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI=\":\"en::6d49b3b3fb5721e430d82ae005431d2a\"@172.21.195.223:222",
+            BHOST_GATEWAY_URL,
             "-newtab",
             "root@10.11.0.75",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "172.21.195.223");
-        assert_eq!(request.port, 222);
-        assert_eq!(
-            request.username,
-            "b64>>d2VuOjQ2ODI3MTc4NTE2MDJAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI="
-        );
-        assert_eq!(
-            request.password.as_deref(),
-            Some("en::6d49b3b3fb5721e430d82ae005431d2a")
+        ]);
+        assert_ssh_target(
+            &request,
+            "172.21.195.223",
+            222,
+            "b64>>d2VuOjQ2ODI3MTc4NTE2MDJAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI=",
+            Some("en::6d49b3b3fb5721e430d82ae005431d2a"),
         );
     }
 
     #[test]
     fn bhost_gateway_launch_is_marked_single_channel() {
-        let service = ExternalLaunchService::default();
-        let request = parse_external_ssh_launch_args([
-            "Xshell.exe",
-            "-url",
-            "ssh://\"b64>>d2VuOjQ2ODI3MTc4NTE2MDJAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI=\":\"en::6d49b3b3fb5721e430d82ae005431d2a\"@172.21.195.223:222",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        let launch = service
-            .register_request(request)
+        let launch = ExternalLaunchService::default()
+            .register_request(parse_ssh(["Xshell.exe", "-url", BHOST_GATEWAY_URL]))
             .expect("transient launch should register");
-
-        assert_eq!(
-            launch.channel_policy,
-            ExternalSshChannelPolicy::SingleChannel
-        );
+        assert_eq!(launch.channel_policy, ExternalSshChannelPolicy::SingleChannel);
     }
 
     #[test]
     fn regular_transient_ssh_launch_is_marked_multi_channel() {
-        let service = ExternalLaunchService::default();
-        let request = parse_external_ssh_launch_args([
-            "zterm.exe",
-            "--external-ssh",
-            "--host",
-            "cloud.example.test",
-            "--port",
-            "2200",
-            "--user",
-            "ops",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        let launch = service
-            .register_request(request)
+        let launch = ExternalLaunchService::default()
+            .register_request(parse_ssh([
+                "zterm.exe",
+                "--external-ssh",
+                "--host",
+                "cloud.example.test",
+                "--port",
+                "2200",
+                "--user",
+                "ops",
+            ]))
             .expect("transient launch should register");
-
-        assert_eq!(
-            launch.channel_policy,
-            ExternalSshChannelPolicy::MultiChannel
-        );
+        assert_eq!(launch.channel_policy, ExternalSshChannelPolicy::MultiChannel);
     }
 
     #[test]
     fn parses_xshell_newwin_url_and_identity_file_args() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "Xshell.exe",
             "-newwin",
             "ssh://ops@cloud.example.test:2200",
             "-i",
             "C:\\Users\\ops\\.ssh\\id_ed25519",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "cloud.example.test");
-        assert_eq!(request.port, 2200);
-        assert_eq!(request.username, "ops");
+        ]);
+        assert_ssh_target(&request, "cloud.example.test", 2200, "ops", None);
         assert_eq!(
             request.identity_file.as_deref(),
             Some("C:\\Users\\ops\\.ssh\\id_ed25519")
@@ -1536,122 +1516,73 @@ mod tests {
 
     #[test]
     fn parses_mobaxterm_nested_ssh_command_args() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "MobaXterm.exe",
             "-newtab",
             "ssh -p 2200 ops@cloud.example.test",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "cloud.example.test");
-        assert_eq!(request.port, 2200);
-        assert_eq!(request.username, "ops");
+        ]);
+        assert_ssh_target(&request, "cloud.example.test", 2200, "ops", None);
     }
 
     #[test]
     fn parses_mobaxterm_split_ssh_command_args() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "MobaXterm.exe",
             "-newtab",
             "ssh",
             "-p",
             "2200",
             "ops@cloud.example.test",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "cloud.example.test");
-        assert_eq!(request.port, 2200);
-        assert_eq!(request.username, "ops");
+        ]);
+        assert_ssh_target(&request, "cloud.example.test", 2200, "ops", None);
     }
 
     #[test]
     fn parses_mobaxterm_moba_session_file_arg() {
-        let path = std::env::temp_dir().join(format!(
-            "zterm-mobaxterm-{}-{}.moba",
-            std::process::id(),
-            super::now_ms()
-        ));
-        std::fs::write(
-            &path,
-            "root_10.11.0.75 =  #109#0%172.21.195.223%222%%%-1%-1%%%%%0%-1%0%%%0%0%0%0%%1080%%0%0%1#MobaFont%10%0%0%-1%15%236,236,236%30,30,30%180,180,192%0%-1%0%%xterm%-1%-1%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%0%-1#0# #-1",
-        )
-        .expect("temp moba file should be written");
-
-        let request = parse_external_ssh_launch_args([
-            "zterm.exe".to_string(),
-            path.to_string_lossy().into_owned(),
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        let _ = std::fs::remove_file(path);
-        assert_eq!(request.host, "172.21.195.223");
-        assert_eq!(request.port, 222);
-        assert_eq!(request.username, "root");
-        assert_eq!(request.password, None);
+        with_temp_moba_file("mobaxterm", |path| {
+            let request = parse_ssh(["zterm.exe", &path.to_string_lossy()]);
+            assert_ssh_target(&request, "172.21.195.223", 222, "root", None);
+        });
     }
 
     #[test]
     fn parses_mobaxterm_bhost_parent_credentials_for_moba_file_arg() {
-        let path = std::env::temp_dir().join(format!(
-            "zterm-bhost-mobaxterm-{}-{}.moba",
-            std::process::id(),
-            super::now_ms()
-        ));
-        std::fs::write(
-            &path,
-            "root_10.11.0.75 =  #109#0%172.21.195.223%222%%%-1%-1%%%%%0%-1%0%%%0%0%0%0%%1080%%0%0%1#MobaFont%10%0%0%-1%15%236,236,236%30,30,30%180,180,192%0%-1%0%%xterm%-1%-1%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%0%-1#0# #-1",
-        )
-        .expect("temp moba file should be written");
-
-        let parent_command_line = "\"C:\\Users\\Public\\Documents\\BHost\\bhmultauth.exe\" 33 \"C:/Users/PKUWHAI/AppData/Local/zTerm/zterm.exe\" \"172.21.195.223\" \"222\" \"b64>>d2VuOjMwMTI1OTY5NDQ4OTVAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI=\" \"en::6d49b3b3fb5721e430d82ae005431d2a\" \"root_10.11.0.75\"";
-        let service = ExternalLaunchService::default();
-        let launch = service
-            .register_from_forwarded_args(
-                ["zterm.exe".to_string(), path.to_string_lossy().into_owned()],
-                Some(parent_command_line.to_string()),
-            )
-            .expect("args should parse")
-            .expect("request should exist");
-        let session = service
-            .get_session(&launch.id)
-            .expect("session lookup should succeed")
-            .expect("transient session should exist");
-
-        let _ = std::fs::remove_file(path);
-        assert_eq!(launch.host, "172.21.195.223");
-        assert_eq!(launch.port, 222);
-        assert_eq!(
-            launch.username,
-            "b64>>d2VuOjMwMTI1OTY5NDQ4OTVAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI="
-        );
-        assert_eq!(
-            session
-                .credential_ref
-                .as_deref()
-                .and_then(|credential_ref| service.secret_for_external_ref(credential_ref))
-                .as_deref(),
-            Some("en::6d49b3b3fb5721e430d82ae005431d2a")
-        );
+        with_temp_moba_file("bhost-mobaxterm", |path| {
+            let parent_command_line = "\"C:\\Users\\Public\\Documents\\BHost\\bhmultauth.exe\" 33 \"C:/Users/PKUWHAI/AppData/Local/zTerm/zterm.exe\" \"172.21.195.223\" \"222\" \"b64>>d2VuOjMwMTI1OTY5NDQ4OTVAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI=\" \"en::6d49b3b3fb5721e430d82ae005431d2a\" \"root_10.11.0.75\"";
+            let service = ExternalLaunchService::default();
+            let launch = service
+                .register_from_forwarded_args(
+                    ["zterm.exe", &path.to_string_lossy()],
+                    Some(parent_command_line.to_string()),
+                )
+                .expect("args should parse")
+                .expect("request should exist");
+            let session = service.get_session(&launch.id).unwrap().unwrap();
+            assert_eq!(launch.host, "172.21.195.223");
+            assert_eq!(launch.port, 222);
+            assert_eq!(
+                launch.username,
+                "b64>>d2VuOjMwMTI1OTY5NDQ4OTVAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI="
+            );
+            assert_eq!(
+                session
+                    .credential_ref
+                    .as_deref()
+                    .and_then(|r| service.secret_for_external_ref(r))
+                    .as_deref(),
+                Some("en::6d49b3b3fb5721e430d82ae005431d2a")
+            );
+        });
     }
 
     #[test]
     fn parses_ssh_url_target_and_rejects_invalid_port() {
-        let request = parse_external_ssh_launch_args([
+        let request = parse_ssh([
             "zTerm.exe",
             "--external-ssh",
             "ssh://ops:secret-value@cloud.example.test:2022",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-
-        assert_eq!(request.host, "cloud.example.test");
-        assert_eq!(request.port, 2022);
-        assert_eq!(request.username, "ops");
-        assert_eq!(request.password.as_deref(), Some("secret-value"));
+        ]);
+        assert_ssh_target(&request, "cloud.example.test", 2022, "ops", Some("secret-value"));
 
         let error = parse_external_ssh_launch_args([
             "zTerm.exe",
@@ -1669,12 +1600,10 @@ mod tests {
 
     #[test]
     fn ignores_normal_app_start_without_external_flags() {
-        assert!(parse_external_ssh_launch_args(["zTerm.exe"])
-            .expect("parse should succeed")
-            .is_none());
+        assert!(parse_external_ssh_launch_args(["zTerm.exe"]).unwrap().is_none());
         assert!(
             parse_external_ssh_launch_args(["zTerm.exe", "--some-tauri-flag"])
-                .expect("parse should succeed")
+                .unwrap()
                 .is_none()
         );
     }
@@ -1682,73 +1611,25 @@ mod tests {
     #[test]
     fn transient_session_keeps_secret_in_memory_and_removes_on_close() {
         let service = ExternalLaunchService::default();
-        let request = parse_external_ssh_launch_args([
-            "zTerm.exe",
-            "--external-ssh",
-            "--host",
-            "cloud.example.test",
-            "--user",
-            "ops",
-            "--password",
-            "secret-value",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-        let launch = service
-            .register_request(request)
-            .expect("transient launch should register");
-        let session = service
-            .get_session(&launch.id)
-            .expect("lookup should succeed")
-            .expect("session should exist");
+        let launch = register_sample_ssh(&service, &[]);
+        let session = service.get_session(&launch.id).unwrap().unwrap();
         let expected_ref = format!("external-secret:{}:password", launch.id);
 
         assert_eq!(session.id, launch.id);
-        assert_eq!(
-            session.credential_ref.as_deref(),
-            Some(expected_ref.as_str())
-        );
-        assert!(service
-            .take_pending_launches()
-            .expect("pending should drain")
-            .contains(&launch));
-        assert!(service
-            .take_pending_launches()
-            .expect("pending should be empty")
-            .is_empty());
+        assert_eq!(session.credential_ref.as_deref(), Some(expected_ref.as_str()));
+        assert!(service.take_pending_launches().unwrap().contains(&launch));
+        assert!(service.take_pending_launches().unwrap().is_empty());
 
         service.remove_session(&launch.id);
-        assert!(service
-            .get_session(&launch.id)
-            .expect("lookup should succeed")
-            .is_none());
+        assert!(service.get_session(&launch.id).unwrap().is_none());
     }
 
     #[test]
     fn transient_session_defaults_to_enabled_docker_container_options() {
         let service = ExternalLaunchService::default();
-        let request = parse_external_ssh_launch_args([
-            "zTerm.exe",
-            "--external-ssh",
-            "--host",
-            "cloud.example.test",
-            "--user",
-            "ops",
-            "--password",
-            "secret-value",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-        let launch = service
-            .register_request(request)
-            .expect("transient launch should register");
-
-        let options = service
-            .get_ssh_options(&launch.id)
-            .expect("external ssh options should load");
-        let container = options
-            .container
-            .expect("container should be enabled by default");
+        let launch = register_sample_ssh(&service, &[]);
+        let options = service.get_ssh_options(&launch.id).unwrap();
+        let container = options.container.expect("container should be enabled by default");
 
         assert!(container.enabled);
         assert_eq!(container.runtime, "docker");
@@ -1760,24 +1641,8 @@ mod tests {
     #[test]
     fn transient_ssh_options_update_only_mutable_runtime_fields() {
         let service = ExternalLaunchService::default();
-        let request = parse_external_ssh_launch_args([
-            "zTerm.exe",
-            "--external-ssh",
-            "--host",
-            "cloud.example.test",
-            "--user",
-            "ops",
-            "--password",
-            "secret-value",
-            "--identity-file",
-            "C:\\Users\\ops\\.ssh\\id_ed25519",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
-        let launch = service
-            .register_request(request)
-            .expect("transient launch should register");
-
+        let launch =
+            register_sample_ssh(&service, &["--identity-file", "C:\\Users\\ops\\.ssh\\id_ed25519"]);
         let updated = service
             .update_ssh_options(
                 &launch.id,
@@ -1787,39 +1652,21 @@ mod tests {
                     proxy_command: Some("ignored".to_string()),
                     identity_file: None,
                     jump_hosts: vec!["ignored".to_string()],
-                    tunnels: vec![SshTunnel {
-                        mode: Some("host_service".to_string()),
-                        name: Some("管理后台".to_string()),
-                        kind: SshTunnelKind::Local,
-                        auto_open: true,
-                        bind_address: Some("127.0.0.1".to_string()),
-                        local_port: Some(18080),
-                        remote_host: Some("127.0.0.1".to_string()),
-                        remote_port: Some(8080),
-                    }],
-                    container: Some(SshContainerOptions {
-                        enabled: true,
-                        runtime: "podman".to_string(),
-                        container: String::new(),
-                        shell: Some("/bin/sh".to_string()),
-                        user: None,
-                        workdir: None,
-                    }),
+                    tunnels: vec![sample_tunnel()],
+                    container: Some(sample_container("podman")),
                 },
             )
             .expect("external options should update");
-        let session = service
+        let session_options = service
             .get_session(&launch.id)
-            .expect("lookup should succeed")
-            .expect("session should remain");
-        let session_options = session.ssh_options.expect("ssh options should remain");
+            .unwrap()
+            .unwrap()
+            .ssh_options
+            .expect("ssh options should remain");
 
         assert_eq!(updated.tunnels.len(), 1);
         assert_eq!(
-            updated
-                .container
-                .as_ref()
-                .map(|container| container.runtime.as_str()),
+            updated.container.as_ref().map(|c| c.runtime.as_str()),
             Some("podman")
         );
         assert_eq!(
@@ -1833,59 +1680,28 @@ mod tests {
     #[test]
     fn single_channel_transient_ssh_options_reject_any_tunnel() {
         let service = ExternalLaunchService::default();
-        let request = parse_external_ssh_launch_args([
-            "Xshell.exe",
-            "-url",
-            "ssh://\"b64>>d2VuOjQ2ODI3MTc4NTE2MDJAcm9vdEAxMC4xMS4wLjc1OjIyOlNTSDI=\":\"en::6d49b3b3fb5721e430d82ae005431d2a\"@172.21.195.223:222",
-        ])
-        .expect("args should parse")
-        .expect("request should exist");
         let launch = service
-            .register_request(request)
+            .register_request(parse_ssh(["Xshell.exe", "-url", BHOST_GATEWAY_URL]))
             .expect("transient launch should register");
 
         let error = service
             .update_ssh_options(
                 &launch.id,
                 SshOptions {
-                    connect_timeout_ms: None,
-                    keepalive_interval_ms: None,
-                    proxy_command: None,
-                    identity_file: None,
-                    jump_hosts: Vec::new(),
-                    tunnels: vec![SshTunnel {
-                        mode: Some("host_service".to_string()),
-                        name: Some("管理后台".to_string()),
-                        kind: SshTunnelKind::Local,
-                        auto_open: true,
-                        bind_address: Some("127.0.0.1".to_string()),
-                        local_port: Some(18080),
-                        remote_host: Some("127.0.0.1".to_string()),
-                        remote_port: Some(8080),
-                    }],
-                    container: Some(SshContainerOptions {
-                        enabled: true,
-                        runtime: "docker".to_string(),
-                        container: String::new(),
-                        shell: Some("/bin/sh".to_string()),
-                        user: None,
-                        workdir: None,
-                    }),
+                    tunnels: vec![sample_tunnel()],
+                    container: Some(sample_container("docker")),
+                    ..SshOptions::default()
                 },
             )
             .expect_err("single-channel launch should reject any tunnel");
-
         assert!(error.to_string().contains("不允许配置隧道"));
     }
 
     #[test]
     fn transient_ssh_options_reject_non_external_ids() {
-        let service = ExternalLaunchService::default();
-
-        let error = service
+        let error = ExternalLaunchService::default()
             .get_ssh_options("session-1")
             .expect_err("saved sessions are not external launch options");
-
         assert!(error.to_string().contains("临时 SSH"));
     }
 }

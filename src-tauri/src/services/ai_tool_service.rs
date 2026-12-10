@@ -1,25 +1,28 @@
 // Author: Liz
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use serde::de::DeserializeOwned;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tauri::{Emitter, Manager};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::services::{
-    ai_tool_catalog::{tool_definition, tool_definitions},
-    command_history_service::CommandHistoryService,
-    credential_service::CredentialService,
-    sftp_service::{local_path_total_bytes, SftpService},
-    ssh_command_service::SshCommandService,
-    terminal_manager::TerminalManager,
-    transfer_queue::{spawn_endpoint_transfer, TransferQueue},
+pub(crate) use super::ai_tool_helpers::{TERMINAL_READ_DEFAULT_CHARS, TERMINAL_READ_MAX_CHARS};
+use super::ai_tool_helpers::{
+    affected_domains_for_tool, assess_risk, credential_id_from_ref,
+    ensure_visible_ssh_runtime_info, nonempty_str_field, normalize_optional, normalized_arguments,
+    object_arg, optional_int_arg, optional_string_arg, optional_transfer_conflict_policy_arg,
+    optional_transfer_kind_arg, parse_session_url, recover_password_misplaced_in_name,
+    reject_secret_argument_values, requires_confirmation, requires_session_password,
+    sanitized_session_value, sanitized_transfer_task_value, secret_inputs_password,
+    secret_inputs_present_for_tool, session_protocol_label, set_missing_string, string_arg,
+    string_arg_preserve, summarize_arguments, take_nonempty_string, target_summary,
+    terminal_output_for_response, terminal_read_budget, terminal_read_output_for_response,
+    terminal_write_result_summary, validate_arguments, validate_transfer_tool_session,
+    AUTH_REUSE_MARKER_KEY,
 };
 use crate::{
     error::{AppError, AppResult},
@@ -27,17 +30,23 @@ use crate::{
         ai::{
             AiApprovalMode, AiToolAuditListRequest, AiToolAuditRecord, AiToolConfirmRequest,
             AiToolDefinition, AiToolFrontendActionEvent, AiToolInvocationStatus,
-            AiToolPendingInvocation, AiToolPrepareRequest, AiToolSecretInputs, RiskLevel,
+            AiToolPendingInvocation, AiToolPrepareRequest, AiToolSecretInputs,
         },
         credential::{CredentialDraft, CredentialKind, CredentialRecord},
         session::{AuthMode, SavedSession, SavedSessionDraft, SessionType},
-        sftp::{
-            TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferKind,
-            TransferTask, TransferTaskOrigin,
-        },
+        sftp::{TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferTaskOrigin},
         terminal::{RuntimeSessionInfo, RuntimeSessionKind},
     },
     security::redaction::redact_sensitive,
+    services::{
+        ai_tool_catalog::{tool_definition, tool_definitions},
+        command_history_service::CommandHistoryService,
+        credential_service::CredentialService,
+        sftp_service::{local_path_total_bytes, SftpService},
+        ssh_command_service::SshCommandService,
+        terminal_manager::TerminalManager,
+        transfer_queue::{spawn_endpoint_transfer, TransferQueue},
+    },
     storage::{
         ai::{
             ai_tool_pending_exists, delete_ai_tool_pending, find_ai_tool_pending_by_request,
@@ -52,18 +61,6 @@ use crate::{
     time::now_ms,
     validation::required_text,
 };
-
-pub(crate) const TERMINAL_READ_DEFAULT_CHARS: usize = 4000;
-pub(crate) const TERMINAL_READ_MAX_CHARS: usize = 24_000;
-const AUTH_REUSE_MARKER_KEY: &str = "_ai_auth_reuse";
-
-fn terminal_read_budget(arguments: &Value) -> usize {
-    arguments
-        .get("max_chars")
-        .and_then(Value::as_u64)
-        .unwrap_or(TERMINAL_READ_DEFAULT_CHARS as u64)
-        .clamp(1, TERMINAL_READ_MAX_CHARS as u64) as usize
-}
 
 pub struct AiTerminalOutputSnapshot {
     pub output: Option<String>,
@@ -346,18 +343,18 @@ impl AiToolCommandWriter for RuntimeAiToolWriter {
                 max_chars,
             )?),
         };
-        match read {
-            Some(read) => Ok(AiTerminalOutputSnapshot {
+        Ok(match read {
+            Some(read) => AiTerminalOutputSnapshot {
                 output: Some(read.output),
                 cursor: Some(read.cursor),
                 truncated: read.truncated,
-            }),
-            None => Ok(AiTerminalOutputSnapshot {
+            },
+            None => AiTerminalOutputSnapshot {
                 output: None,
                 cursor,
                 truncated: false,
-            }),
-        }
+            },
+        })
     }
 
     fn read_terminal_output_tail(
@@ -432,20 +429,15 @@ impl AiToolService {
     ) -> AppResult<Option<String>> {
         let runtime_session_id = required_text("运行时会话 ID", runtime_session_id)?;
         Ok(self
-            .writer
-            .list_terminals()?
-            .into_iter()
-            .find(|runtime| runtime.runtime_session_id == runtime_session_id)
+            .find_runtime(&runtime_session_id)?
             .and_then(|runtime| runtime.saved_session_id))
     }
 
     pub fn ensure_visible_ssh_runtime(&self, runtime_session_id: &str) -> AppResult<()> {
         let runtime_session_id = required_text("运行时会话 ID", runtime_session_id)?;
-        let runtime = self
-            .visible_ssh_runtime(&runtime_session_id)?
-            .ok_or_else(|| {
-                AppError::not_found(format!("终端运行态不存在: {runtime_session_id}"))
-            })?;
+        let runtime = self.find_runtime(&runtime_session_id)?.ok_or_else(|| {
+            AppError::not_found(format!("终端运行态不存在: {runtime_session_id}"))
+        })?;
         ensure_visible_ssh_runtime_info(&runtime)
     }
 
@@ -489,8 +481,10 @@ impl AiToolService {
 
         let fallback = runtimes
             .iter()
-            .filter(|runtime| runtime.kind == RuntimeSessionKind::Ssh)
-            .filter(|runtime| runtime.saved_session_id.as_deref() == Some(saved_session_id))
+            .filter(|runtime| {
+                runtime.kind == RuntimeSessionKind::Ssh
+                    && runtime.saved_session_id.as_deref() == Some(saved_session_id)
+            })
             .min_by(|left, right| left.runtime_session_id.cmp(&right.runtime_session_id))
             .ok_or_else(|| {
                 AppError::not_found(format!(
@@ -500,10 +494,7 @@ impl AiToolService {
         Ok(fallback.runtime_session_id.clone())
     }
 
-    fn visible_ssh_runtime(
-        &self,
-        runtime_session_id: &str,
-    ) -> AppResult<Option<RuntimeSessionInfo>> {
+    fn find_runtime(&self, runtime_session_id: &str) -> AppResult<Option<RuntimeSessionInfo>> {
         Ok(self
             .writer
             .list_terminals()?
@@ -516,9 +507,10 @@ impl AiToolService {
         store: &SqliteStore,
         request: AiToolPrepareRequest,
     ) -> AppResult<AiToolPendingInvocation> {
-        let pending = self.build_pending(store, request, AiApprovalMode::RequestApproval)?;
-        upsert_ai_tool_pending(store, &pending.0, &pending.1)?;
-        Ok(pending.0)
+        let (pending, arguments) =
+            self.build_pending(store, request, AiApprovalMode::RequestApproval)?;
+        upsert_ai_tool_pending(store, &pending, &arguments)?;
+        Ok(pending)
     }
 
     pub fn execute_if_allowed(
@@ -529,29 +521,21 @@ impl AiToolService {
     ) -> AppResult<AiToolExecutionOutcome> {
         let (pending, arguments) = self.build_pending(store, request, approval_mode)?;
         if pending.requires_confirmation {
-            if let Some(requested_by) = pending
-                .requested_by
-                .as_deref()
-                .filter(|requested_by| *requested_by == "mcp")
-            {
-                if let Some(existing) = find_ai_tool_pending_by_request(
-                    store,
-                    &pending.tool_id,
-                    &arguments,
-                    requested_by,
-                )? {
-                    let _ = self.writer.notify_pending_tools();
-                    return Ok(AiToolExecutionOutcome {
-                        pending_invocation: Some(existing),
-                        audit_record: None,
-                        structured_content: None,
-                    });
+            let invocation = if pending.requested_by.as_deref() == Some("mcp") {
+                match find_ai_tool_pending_by_request(store, &pending.tool_id, &arguments, "mcp")? {
+                    Some(existing) => existing,
+                    None => {
+                        upsert_ai_tool_pending(store, &pending, &arguments)?;
+                        pending
+                    }
                 }
-            }
-            upsert_ai_tool_pending(store, &pending, &arguments)?;
+            } else {
+                upsert_ai_tool_pending(store, &pending, &arguments)?;
+                pending
+            };
             let _ = self.writer.notify_pending_tools();
             return Ok(AiToolExecutionOutcome {
-                pending_invocation: Some(pending),
+                pending_invocation: Some(invocation),
                 audit_record: None,
                 structured_content: None,
             });
@@ -728,47 +712,42 @@ impl AiToolService {
             })
         };
         let completed_at_ms = now_ms();
-        let structured_content = execution
-            .as_ref()
-            .ok()
-            .and_then(|result| result.structured_content.clone());
-        let audit = match execution {
-            Ok(result) => AiToolAuditRecord {
-                id: Uuid::new_v4().to_string(),
-                invocation_id: invocation_id.clone(),
-                tool_id: pending.tool_id.clone(),
-                tool_title: pending.tool_title.clone(),
-                risk_level: pending.risk_level,
-                arguments_summary: pending.arguments_summary.clone(),
-                risk_summary: pending.risk_summary.clone(),
-                status: if approved {
+        let (status, result_summary, error, affected_domains, structured_content) = match execution
+        {
+            Ok(result) => (
+                if approved {
                     AiToolInvocationStatus::Succeeded
                 } else {
                     AiToolInvocationStatus::Rejected
                 },
-                result_summary: Some(result.summary),
-                error: None,
-                audit_context_json: audit_context_json.clone(),
-                affected_domains: result.affected_domains,
-                created_at_ms: pending.created_at_ms,
-                completed_at_ms,
-            },
-            Err(error) => AiToolAuditRecord {
-                id: Uuid::new_v4().to_string(),
-                invocation_id,
-                tool_id: pending.tool_id.clone(),
-                tool_title: pending.tool_title.clone(),
-                risk_level: pending.risk_level,
-                arguments_summary: pending.arguments_summary.clone(),
-                risk_summary: pending.risk_summary.clone(),
-                status: AiToolInvocationStatus::Failed,
-                result_summary: None,
-                error: Some(error.to_string()),
-                audit_context_json,
-                affected_domains: affected_domains_for_tool(&pending.tool_id),
-                created_at_ms: pending.created_at_ms,
-                completed_at_ms,
-            },
+                Some(result.summary),
+                None,
+                result.affected_domains,
+                result.structured_content,
+            ),
+            Err(error) => (
+                AiToolInvocationStatus::Failed,
+                None,
+                Some(error.to_string()),
+                affected_domains_for_tool(&pending.tool_id),
+                None,
+            ),
+        };
+        let audit = AiToolAuditRecord {
+            id: Uuid::new_v4().to_string(),
+            invocation_id,
+            tool_id: pending.tool_id,
+            tool_title: pending.tool_title,
+            risk_level: pending.risk_level,
+            arguments_summary: pending.arguments_summary,
+            risk_summary: pending.risk_summary,
+            status,
+            result_summary,
+            error,
+            audit_context_json,
+            affected_domains,
+            created_at_ms: pending.created_at_ms,
+            completed_at_ms,
         };
         insert_ai_tool_audit(store, &audit)?;
         Ok((audit, structured_content))
@@ -810,16 +789,15 @@ impl AiToolService {
                 let snapshot =
                     self.writer
                         .read_terminal_output_snapshot(&runtime_session_id, cursor, 4000)?;
-                let output = snapshot.output;
-                let next_cursor = snapshot.cursor;
-                let readable_output = terminal_output_for_response(&data, output.as_deref(), 4000);
+                let readable_output =
+                    terminal_output_for_response(&data, snapshot.output.as_deref(), 4000);
                 Ok(structured_execution_result(
-                    terminal_write_result_summary(&data, output.as_deref()),
+                    terminal_write_result_summary(&data, snapshot.output.as_deref()),
                     ["terminal", "history"],
                     json!({
                         "runtime_session_id": runtime_session_id,
                         "output": readable_output,
-                        "cursor": next_cursor,
+                        "cursor": snapshot.cursor,
                         "truncated": snapshot.truncated
                     }),
                 ))
@@ -835,45 +813,47 @@ impl AiToolService {
                     .list_terminals()?
                     .into_iter()
                     .filter(|terminal| {
-                        saved_session_id.as_ref().is_none_or(|saved_session_id| {
-                            terminal.saved_session_id.as_deref() == Some(saved_session_id.as_str())
-                        })
-                    })
-                    .filter(|terminal| {
-                        !ssh_only
+                        saved_session_id.as_deref().is_none_or(|id| {
+                            terminal.saved_session_id.as_deref() == Some(id)
+                        }) && (!ssh_only
                             || matches!(
                                 terminal.kind,
                                 RuntimeSessionKind::Ssh | RuntimeSessionKind::SshContainer
-                            )
+                            ))
                     })
                     .collect::<Vec<_>>();
+                let active_id = self
+                    .active_terminal
+                    .lock()
+                    .map_err(|_| AppError::ai("活动终端上下文锁已损坏"))?
+                    .as_ref()
+                    .filter(|id| {
+                        terminals.iter().any(|terminal| {
+                            terminal.runtime_session_id == **id
+                                && matches!(
+                                    terminal.kind,
+                                    RuntimeSessionKind::Ssh | RuntimeSessionKind::SshContainer
+                                )
+                        })
+                    })
+                    .cloned();
                 Ok(structured_execution_result(
                     format!("终端运行态已读取：{} 个。", terminals.len()),
                     ["terminal"],
-                    json!({
-                        "active_runtime_session_id": self.active_terminal.lock()
-                            .map_err(|_| AppError::ai("活动终端上下文锁已损坏"))?
-                            .as_ref()
-                            .filter(|id| terminals.iter().any(|terminal| {
-                                terminal.runtime_session_id == **id
-                                    && matches!(terminal.kind, RuntimeSessionKind::Ssh | RuntimeSessionKind::SshContainer)
-                            })).cloned(),
-                        "terminals": terminals
-                    }),
+                    json!({ "active_runtime_session_id": active_id, "terminals": terminals }),
                 ))
             }
             "terminal.read" => {
                 let runtime_session_id = string_arg(arguments, "runtime_session_id")?;
                 let max_chars = terminal_read_budget(arguments);
-                let cursor = optional_usize_arg(arguments, "cursor");
+                let cursor = optional_int_arg::<usize>(arguments, "cursor");
                 let snapshot = self.writer.read_terminal_output_snapshot(
                     &runtime_session_id,
                     cursor,
                     max_chars,
                 )?;
-                let output = snapshot.output;
-                let next_cursor = snapshot.cursor;
-                let output = output
+                let output = snapshot
+                    .output
                     .map(|value| terminal_read_output_for_response(&value, max_chars))
                     .unwrap_or_default();
                 let summary = if output.is_empty() {
@@ -887,7 +867,7 @@ impl AiToolService {
                     json!({
                         "runtime_session_id": runtime_session_id,
                         "output": output,
-                        "cursor": next_cursor,
+                        "cursor": snapshot.cursor,
                         "truncated": snapshot.truncated,
                         "effective_max_chars": max_chars
                     }),
@@ -905,16 +885,13 @@ impl AiToolService {
                     .sessions
                     .iter()
                     .filter(|session| {
-                        query.as_ref().is_none_or(|query| {
+                        query.as_deref().is_none_or(|query| {
                             session.name.to_ascii_lowercase().contains(query)
                                 || session.host.to_ascii_lowercase().contains(query)
                                 || session.username.to_ascii_lowercase().contains(query)
-                        })
-                    })
-                    .filter(|session| {
-                        session_type.as_ref().is_none_or(|session_type| {
-                            session.session_type.as_str() == session_type.as_str()
-                        })
+                        }) && session_type
+                            .as_deref()
+                            .is_none_or(|st| session.session_type.as_str() == st)
                     })
                     .map(sanitized_session_value)
                     .collect::<Vec<_>>();
@@ -925,10 +902,7 @@ impl AiToolService {
                         sessions.sessions.len()
                     ),
                     ["sessions"],
-                    json!({
-                        "groups": sessions.groups,
-                        "sessions": sanitized_sessions
-                    }),
+                    json!({ "groups": sessions.groups, "sessions": sanitized_sessions }),
                 ))
             }
             "sessions.save" => {
@@ -943,7 +917,7 @@ impl AiToolService {
             }
             "transfer.list" => {
                 let saved_session_id = optional_string_arg(arguments, "saved_session_id");
-                let limit = optional_u32_arg(arguments, "limit").unwrap_or(200);
+                let limit = optional_int_arg::<u32>(arguments, "limit").unwrap_or(200);
                 let tasks = list_transfer_tasks(store, saved_session_id.as_deref(), limit)?;
                 let sanitized_tasks = tasks
                     .iter()
@@ -1037,14 +1011,11 @@ impl AiToolService {
         let top_password = take_nonempty_string(root, "password");
         let top_group_name = take_nonempty_string(root, "group_name");
         let reuse_auth_from_session_id = take_nonempty_string(root, "reuse_auth_from_session_id");
-        let Some(draft_value) = root.get_mut("draft") else {
-            return Ok(arguments);
-        };
-        let Some(draft_object) = draft_value.as_object_mut() else {
+        let Some(draft_object) = root.get_mut("draft").and_then(Value::as_object_mut) else {
             return Ok(arguments);
         };
 
-        let mut auth_reuse_source: Option<(String, String, String, u16)> = None;
+        let mut auth_reuse_source = None;
         if let Some(source_session_id) = reuse_auth_from_session_id {
             let source = get_session(store, &source_session_id)?;
             auth_reuse_source = Some((
@@ -1097,12 +1068,10 @@ impl AiToolService {
         if let Some(url) = parsed_url.as_ref() {
             set_missing_string(draft_object, "type", url.session_type);
             set_missing_string(draft_object, "host", &url.host);
-            if !draft_object.contains_key("port") {
-                draft_object.insert("port".to_string(), Value::from(url.port));
-            }
-            if !url.username.is_empty() {
-                set_missing_string(draft_object, "username", &url.username);
-            }
+            draft_object
+                .entry("port".to_string())
+                .or_insert_with(|| Value::from(url.port));
+            set_missing_string(draft_object, "username", &url.username);
             set_missing_string(draft_object, "name", &url.host);
         }
         if let Some(username) = top_username {
@@ -1112,13 +1081,7 @@ impl AiToolService {
             password = recover_password_misplaced_in_name(draft_object);
         }
         let group_name = take_nonempty_string(draft_object, "group_name").or(top_group_name);
-        if draft_object
-            .get("group_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .is_none()
-        {
+        if nonempty_str_field(draft_object, "group_id").is_none() {
             if let Some(group_name) = group_name {
                 if let Some(group_id) = resolve_session_group_id_by_name(store, &group_name)? {
                     draft_object.insert("group_id".to_string(), Value::String(group_id));
@@ -1131,32 +1094,28 @@ impl AiToolService {
         set_missing_string(draft_object, "host", "localhost");
         set_missing_string(draft_object, "username", "");
         set_missing_string(draft_object, "auth_mode", "none");
-        if !draft_object.contains_key("port") {
-            draft_object.insert("port".to_string(), Value::from(22));
-        }
-        if !draft_object.contains_key("tags") {
-            draft_object.insert("tags".to_string(), Value::Array(Vec::new()));
-        }
-        if !draft_object.contains_key("sort_order") {
-            draft_object.insert("sort_order".to_string(), Value::from(0));
-        }
-        if draft_object
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|value| value == "rdp")
-            && !draft_object.contains_key("rdp_options")
-        {
-            draft_object.insert(
-                "rdp_options".to_string(),
-                json!({
-                    "domain": null,
-                    "width": 1280,
-                    "height": 720,
-                    "color_depth": 32,
-                    "redirect_clipboard": true,
-                    "fullscreen": false
-                }),
-            );
+        draft_object
+            .entry("port".to_string())
+            .or_insert_with(|| Value::from(22));
+        draft_object
+            .entry("tags".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        draft_object
+            .entry("sort_order".to_string())
+            .or_insert_with(|| Value::from(0));
+        if draft_object.get("type").and_then(Value::as_str) == Some("rdp") {
+            draft_object
+                .entry("rdp_options".to_string())
+                .or_insert_with(|| {
+                    json!({
+                        "domain": null,
+                        "width": 1280,
+                        "height": 720,
+                        "color_depth": 32,
+                        "redirect_clipboard": true,
+                        "fullscreen": false
+                    })
+                });
         }
 
         let draft =
@@ -1166,14 +1125,11 @@ impl AiToolService {
             let credential_ref = self
                 .save_session_password_credential(&draft, password)?
                 .credential_ref;
-            draft_object.insert("credential_ref".to_string(), Value::String(credential_ref));
             draft_object.insert(
                 "_ai_created_credential_ref".to_string(),
-                draft_object
-                    .get("credential_ref")
-                    .cloned()
-                    .unwrap_or(Value::Null),
+                Value::String(credential_ref.clone()),
             );
+            draft_object.insert("credential_ref".to_string(), Value::String(credential_ref));
         }
         if let Some((source_id, source_name, source_host, source_port)) = auth_reuse_source {
             let target_host = draft.host.trim().to_string();
@@ -1200,7 +1156,7 @@ impl AiToolService {
         if tool_id != "sessions.save" {
             return;
         }
-        let Some(credential_ref) = arguments
+        let Some(credential_id) = arguments
             .get("draft")
             .and_then(Value::as_object)
             .and_then(|draft| draft.get("_ai_created_credential_ref"))
@@ -1210,7 +1166,7 @@ impl AiToolService {
             return;
         };
         if let Some(service) = self.credential_service.as_ref() {
-            let _ = service.delete_credential(&credential_ref);
+            let _ = service.delete_credential(&credential_id);
         }
     }
 
@@ -1227,9 +1183,7 @@ impl AiToolService {
         let kind = match draft.session_type {
             SessionType::Ssh | SessionType::Sftp | SessionType::Ftp => CredentialKind::SshPassword,
             SessionType::Rdp => CredentialKind::RdpPassword,
-            SessionType::Local => {
-                return Err(AppError::validation("本机会话不支持保存密码"));
-            }
+            SessionType::Local => return Err(AppError::validation("本机会话不支持保存密码")),
         };
         // Existing connections may share an older credential through explicit auth reuse.
         let credential_id = format!("ai-session-{}-password", Uuid::new_v4());
@@ -1301,6 +1255,12 @@ impl AiToolService {
             .ok_or_else(|| AppError::ai("AI 工具执行器未装配 SFTP 服务"))
     }
 
+    fn ssh_command_service(&self) -> AppResult<SshCommandService> {
+        self.ssh_command_service
+            .clone()
+            .ok_or_else(|| AppError::ai("AI 工具执行器未装配 SSH 命令服务"))
+    }
+
     fn enqueue_saved_connection_transfer(
         &self,
         store: &SqliteStore,
@@ -1366,344 +1326,6 @@ impl AiToolService {
             json!({ "task": task }),
         ))
     }
-
-    fn ssh_command_service(&self) -> AppResult<SshCommandService> {
-        self.ssh_command_service
-            .clone()
-            .ok_or_else(|| AppError::ai("AI 工具执行器未装配 SSH 命令服务"))
-    }
-}
-
-fn ensure_visible_ssh_runtime_info(runtime: &RuntimeSessionInfo) -> AppResult<()> {
-    if !matches!(
-        runtime.kind,
-        RuntimeSessionKind::Ssh | RuntimeSessionKind::SshContainer
-    ) {
-        return Err(AppError::validation(
-            "zTerm 侧栏只允许操作可见的 SSH 服务器终端",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_arguments(tool_id: &str, arguments: &Value) -> AppResult<()> {
-    match tool_id {
-        "terminal.write" => {
-            let _ = string_arg(arguments, "runtime_session_id")?;
-            let _ = string_arg_preserve(arguments, "data")?;
-        }
-        "terminal.read" => {
-            let _ = string_arg(arguments, "runtime_session_id")?;
-            if arguments
-                .get("max_chars")
-                .is_some_and(|value| value.as_u64().is_none_or(|budget| budget == 0))
-            {
-                return Err(AppError::validation(
-                    "max_chars 必须是正整数；可省略以使用默认值",
-                ));
-            }
-        }
-        "terminal.open" => {
-            let _ = string_arg(arguments, "saved_session_id")?;
-        }
-        "terminal.close" => {
-            let _ = string_arg(arguments, "runtime_session_id")?;
-        }
-        "ssh.execute" => {
-            let _ = string_arg(arguments, "saved_session_id")?;
-            let script = string_arg_preserve(arguments, "script")?;
-            if script.chars().count() > 16_384 {
-                return Err(AppError::validation("SSH script 不能超过 16384 个字符"));
-            }
-        }
-        "sessions.list" | "terminal.list" => {}
-        "sessions.save" => {
-            let _ = object_arg::<SavedSessionDraft>(arguments, "draft")?;
-        }
-        "transfer.list" => {
-            if optional_u32_arg(arguments, "limit").is_some_and(|value| value > 1000) {
-                return Err(AppError::validation("传输任务 limit 不能超过 1000"));
-            }
-        }
-        "ssh.upload" | "ssh.download" | "sftp.upload" | "sftp.download" | "ftp.upload"
-        | "ftp.download" => {
-            let _ = string_arg(arguments, "saved_session_id")?;
-            let local_path = string_arg(arguments, "local_path")?;
-            if !Path::new(&local_path).is_absolute() {
-                return Err(AppError::validation("local_path 必须是绝对路径"));
-            }
-            let _ = string_arg(arguments, "remote_path")?;
-            let _ = optional_transfer_kind_arg(arguments)?;
-            let _ = optional_transfer_conflict_policy_arg(arguments)?;
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
-struct AssessedRisk {
-    level: RiskLevel,
-    summary: Option<String>,
-}
-
-fn requires_session_password(tool_id: &str, arguments: &Value) -> AppResult<bool> {
-    if tool_id != "sessions.save" {
-        return Ok(false);
-    }
-    let draft = object_arg::<SavedSessionDraft>(arguments, "draft")?;
-    let required = draft.auth_mode == AuthMode::Password && draft.credential_ref.is_none();
-    if required && draft.session_type == SessionType::Local {
-        return Err(AppError::validation("本机会话不支持保存密码"));
-    }
-    Ok(required)
-}
-
-fn secret_inputs_password(secret_inputs: Option<&AiToolSecretInputs>) -> Option<String> {
-    secret_inputs?
-        .password
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-fn secret_inputs_present_for_tool(
-    tool_id: &str,
-    secret_inputs: Option<&AiToolSecretInputs>,
-) -> bool {
-    if tool_id == "sessions.save" {
-        secret_inputs_password(secret_inputs).is_some()
-    } else {
-        false
-    }
-}
-
-fn assess_risk(tool: &AiToolDefinition, arguments: &Value) -> AssessedRisk {
-    if tool.id == "sessions.save" {
-        if let Some(reuse) = arguments.get(AUTH_REUSE_MARKER_KEY) {
-            let source_name = reuse
-                .get("source_name")
-                .and_then(Value::as_str)
-                .unwrap_or("已有连接");
-            let source_host = reuse
-                .get("source_host")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let source_port = reuse
-                .get("source_port")
-                .and_then(Value::as_u64)
-                .unwrap_or(22);
-            let target_host = reuse
-                .get("target_host")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let target_port = reuse
-                .get("target_port")
-                .and_then(Value::as_u64)
-                .unwrap_or(22);
-            let cross_host = reuse
-                .get("cross_host")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let summary = if cross_host {
-                format!(
-                    "跨主机复用连接「{source_name}」({source_host}:{source_port}) 的认证凭据到 {target_host}:{target_port}；请确认目标主机可信，避免凭据泄露。"
-                )
-            } else {
-                format!(
-                    "复用连接「{source_name}」({source_host}:{source_port}) 的认证凭据；请确认操作。"
-                )
-            };
-            return AssessedRisk {
-                level: RiskLevel::High,
-                summary: Some(summary),
-            };
-        }
-    }
-    if tool.id == "terminal.write" || tool.id == "ssh.execute" {
-        let command = arguments
-            .get(if tool.id == "ssh.execute" {
-                "script"
-            } else {
-                "data"
-            })
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim_matches(['\r', '\n']);
-        let risk = crate::services::ai_risk::classify_command(command);
-        return AssessedRisk {
-            level: risk.risk_level,
-            summary: Some(format!("{}；{}。", risk.reason, risk.expected_effect)),
-        };
-    }
-    AssessedRisk {
-        level: tool.risk_level,
-        summary: None,
-    }
-}
-
-fn requires_confirmation(approval_mode: AiApprovalMode, risk_level: RiskLevel) -> bool {
-    match approval_mode {
-        AiApprovalMode::RequestApproval => true,
-        AiApprovalMode::Safe => matches!(risk_level, RiskLevel::High | RiskLevel::Critical),
-        AiApprovalMode::FullAccess => false,
-    }
-}
-
-fn target_summary(arguments: &Value) -> Option<String> {
-    let object = arguments.as_object()?;
-    let mut parts = Vec::new();
-    for key in ["pane_id", "runtime_session_id", "saved_session_id"] {
-        if let Some(value) = object
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            parts.push(format!("{key}={}", redact_sensitive(&truncate(value, 96))));
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(", "))
-    }
-}
-
-fn normalized_arguments(arguments: Value) -> Value {
-    match arguments {
-        Value::Object(_) => arguments,
-        Value::Null => json!({}),
-        other => json!({ "value": other }),
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ParsedSessionUrl {
-    session_type: &'static str,
-    host: String,
-    port: u16,
-    username: String,
-    password: Option<String>,
-}
-
-fn parse_session_url(value: &str) -> AppResult<ParsedSessionUrl> {
-    let url = url::Url::parse(value.trim())
-        .map_err(|error| AppError::validation(format!("连接 URL 无效: {error}")))?;
-    let session_type = match url.scheme().to_ascii_lowercase().as_str() {
-        "ssh" => "ssh",
-        "rdp" => "rdp",
-        scheme => {
-            return Err(AppError::validation(format!(
-                "AI 创建连接暂只支持 ssh:// 或 rdp:// URL，当前为 {scheme}://"
-            )));
-        }
-    };
-    let host = url
-        .host_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| AppError::validation("连接 URL 缺少主机"))?
-        .to_string();
-    let default_port = if session_type == "rdp" { 3389 } else { 22 };
-    Ok(ParsedSessionUrl {
-        session_type,
-        host,
-        port: url.port().unwrap_or(default_port),
-        username: url.username().trim().to_string(),
-        password: url.password().map(ToOwned::to_owned),
-    })
-}
-
-fn take_nonempty_string(object: &mut Map<String, Value>, key: &str) -> Option<String> {
-    match object.remove(key)? {
-        Value::String(value) => {
-            let value = value.trim().to_string();
-            if value.is_empty() {
-                None
-            } else {
-                Some(value)
-            }
-        }
-        other => {
-            object.insert(key.to_string(), other);
-            None
-        }
-    }
-}
-
-fn set_missing_string(object: &mut Map<String, Value>, key: &str, value: &str) {
-    let has_value = object
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .is_some_and(|value| !value.is_empty());
-    if !has_value && !value.trim().is_empty() {
-        object.insert(key.to_string(), Value::String(value.trim().to_string()));
-    }
-}
-
-fn recover_password_misplaced_in_name(draft_object: &mut Map<String, Value>) -> Option<String> {
-    let session_type = draft_object.get("type").and_then(Value::as_str)?;
-    if !matches!(session_type, "ssh" | "rdp") {
-        return None;
-    }
-    let auth_mode = draft_object
-        .get("auth_mode")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if !auth_mode.is_empty() && auth_mode != "password" {
-        return None;
-    }
-    if draft_object
-        .get("credential_ref")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some()
-    {
-        return None;
-    }
-
-    let name = draft_object
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    let host = draft_object
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    let username = draft_object
-        .get("username")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?;
-    if name == host || name.contains(host) || name.contains(username) {
-        return None;
-    }
-    if !looks_like_misplaced_secret(name) {
-        return None;
-    }
-
-    let password = name.to_string();
-    draft_object.insert("name".to_string(), Value::String(host.to_string()));
-    Some(password)
-}
-
-fn looks_like_misplaced_secret(value: &str) -> bool {
-    let value = value.trim();
-    value.len() >= 8
-        && !value.chars().any(char::is_whitespace)
-        && value.chars().any(|ch| {
-            matches!(
-                ch,
-                '@' | '!' | '#' | '$' | '%' | '^' | '&' | '*' | '+' | '='
-            )
-        })
 }
 
 fn resolve_session_group_id_by_name(
@@ -1712,7 +1334,7 @@ fn resolve_session_group_id_by_name(
 ) -> AppResult<Option<String>> {
     let group_name = required_text("分组名称", group_name)?;
     let sessions = list_sessions(store)?;
-    let exact = sessions
+    sessions
         .groups
         .iter()
         .find(|group| group.name.trim() == group_name)
@@ -1721,199 +1343,13 @@ fn resolve_session_group_id_by_name(
                 .groups
                 .iter()
                 .find(|group| group.name.trim().eq_ignore_ascii_case(&group_name))
-        });
-    match exact {
-        Some(group) => Ok(Some(group.id.clone())),
-        None => Err(AppError::validation(format!(
-            "未找到会话分组：{group_name}，请先创建分组或提供 group_id"
-        ))),
-    }
-}
-
-fn credential_id_from_ref(credential_ref: &str) -> Option<String> {
-    credential_ref
-        .strip_prefix("credential:")
-        .map(ToOwned::to_owned)
-        .filter(|value| !value.trim().is_empty())
-}
-
-fn summarize_arguments(arguments: &Value) -> String {
-    let Some(object) = arguments.as_object() else {
-        return redact_sensitive(&arguments.to_string());
-    };
-    if object.is_empty() {
-        return "无参数".to_string();
-    }
-    object
-        .iter()
-        .map(|(key, value)| format!("{key}={}", summarize_value(key, value)))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn reject_secret_argument_values(arguments: &Value) -> AppResult<()> {
-    let mut path = Vec::new();
-    if let Some(secret_path) = find_secret_argument_path(arguments, &mut path) {
-        return Err(AppError::validation(format!(
-            "工具参数包含敏感字段 {secret_path}；请由本地确认弹窗写入 OS keyring"
-        )));
-    }
-    Ok(())
-}
-
-fn find_secret_argument_path(value: &Value, path: &mut Vec<String>) -> Option<String> {
-    match value {
-        Value::Object(object) => {
-            for (key, child) in object {
-                path.push(key.clone());
-                if is_plain_secret_key(key) && secret_value_present(child) {
-                    return Some(path.join("."));
-                }
-                if let Some(found) = find_secret_argument_path(child, path) {
-                    return Some(found);
-                }
-                path.pop();
-            }
-            None
-        }
-        Value::Array(items) => {
-            for (index, child) in items.iter().enumerate() {
-                path.push(index.to_string());
-                if let Some(found) = find_secret_argument_path(child, path) {
-                    return Some(found);
-                }
-                path.pop();
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn secret_value_present(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::String(value) => !value.trim().is_empty(),
-        Value::Array(items) => items.iter().any(secret_value_present),
-        Value::Object(object) => object.values().any(secret_value_present),
-        Value::Bool(_) | Value::Number(_) => true,
-    }
-}
-
-fn is_plain_secret_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase();
-    if normalized.ends_with("_ref") || normalized == "credential_ref" || normalized == "api_key_ref"
-    {
-        return false;
-    }
-    normalized == "api_key"
-        || normalized == "token"
-        || normalized.ends_with("_token")
-        || normalized.contains("password")
-        || normalized.contains("passwd")
-        || normalized.contains("secret")
-}
-
-fn summarize_value(key: &str, value: &Value) -> String {
-    if is_sensitive_key(key) {
-        return "[已脱敏]".to_string();
-    }
-    match value {
-        Value::String(value) => redact_sensitive(&truncate(value, 96)),
-        Value::Number(_) | Value::Bool(_) | Value::Null => value.to_string(),
-        Value::Array(value) => format!("[{} 项]", value.len()),
-        Value::Object(value) => format!("{{{} 项}}", value.len()),
-    }
-}
-
-fn string_arg(arguments: &Value, key: &str) -> AppResult<String> {
-    arguments
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| AppError::validation(format!("缺少工具参数: {key}")))
-}
-
-fn string_arg_preserve(arguments: &Value, key: &str) -> AppResult<String> {
-    arguments
-        .get(key)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| AppError::validation(format!("缺少工具参数: {key}")))
-}
-
-fn optional_string_arg(arguments: &Value, key: &str) -> Option<String> {
-    arguments
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-fn optional_usize_arg(arguments: &Value, key: &str) -> Option<usize> {
-    arguments
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|value| usize::try_from(value).ok())
-}
-
-fn optional_u32_arg(arguments: &Value, key: &str) -> Option<u32> {
-    arguments
-        .get(key)
-        .and_then(Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-}
-
-fn optional_transfer_kind_arg(arguments: &Value) -> AppResult<Option<TransferKind>> {
-    optional_string_arg(arguments, "kind")
-        .map(|value| {
-            TransferKind::from_db(&value)
-                .ok_or_else(|| AppError::validation("传输类型必须是 file 或 directory"))
         })
-        .transpose()
-}
-
-fn optional_transfer_conflict_policy_arg(
-    arguments: &Value,
-) -> AppResult<Option<TransferConflictPolicy>> {
-    optional_string_arg(arguments, "conflict_policy")
-        .map(|value| {
-            TransferConflictPolicy::from_db(&value)
-                .ok_or_else(|| AppError::validation("冲突策略必须是 overwrite、skip 或 rename"))
+        .map(|group| Some(group.id.clone()))
+        .ok_or_else(|| {
+            AppError::validation(format!(
+                "未找到会话分组：{group_name}，请先创建分组或提供 group_id"
+            ))
         })
-        .transpose()
-}
-
-fn validate_transfer_tool_session(tool_id: &str, session_type: SessionType) -> AppResult<()> {
-    let valid = match tool_id {
-        "ftp.upload" | "ftp.download" => session_type == SessionType::Ftp,
-        "ssh.upload" | "ssh.download" => session_type == SessionType::Ssh,
-        "sftp.upload" | "sftp.download" => {
-            matches!(session_type, SessionType::Ssh | SessionType::Sftp)
-        }
-        _ => false,
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(AppError::validation(format!(
-            "工具 {tool_id} 与连接类型 {} 不匹配",
-            session_type.as_str()
-        )))
-    }
-}
-
-fn session_protocol_label(session_type: SessionType) -> &'static str {
-    match session_type {
-        SessionType::Ftp => "FTP",
-        SessionType::Sftp => "SFTP",
-        SessionType::Ssh => "SSH/SFTP",
-        SessionType::Local | SessionType::Rdp => "不支持的协议",
-    }
 }
 
 fn block_on_tool<T>(future: impl std::future::Future<Output = AppResult<T>>) -> AppResult<T> {
@@ -1923,15 +1359,6 @@ fn block_on_tool<T>(future: impl std::future::Future<Output = AppResult<T>>) -> 
             .map_err(|error| AppError::ai(error.to_string()))?
             .block_on(future),
     }
-}
-
-fn object_arg<T: DeserializeOwned>(arguments: &Value, key: &str) -> AppResult<T> {
-    let value = arguments
-        .get(key)
-        .cloned()
-        .ok_or_else(|| AppError::validation(format!("缺少工具参数: {key}")))?;
-    serde_json::from_value(value)
-        .map_err(|error| AppError::validation(format!("工具参数 {key} 无效: {error}")))
 }
 
 fn structured_execution_result(
@@ -1949,223 +1376,22 @@ fn structured_execution_result(
     }
 }
 
-fn affected_domains_for_tool(tool_id: &str) -> Vec<String> {
-    let domains: &[&str] = match tool_id {
-        "terminal.list" | "terminal.read" | "terminal.write" | "terminal.open"
-        | "terminal.close" | "ssh.execute" => &["terminal"],
-        "sessions.list" | "sessions.save" => &["sessions"],
-        "ssh.upload" | "ssh.download" | "sftp.upload" | "sftp.download" | "ftp.upload"
-        | "ftp.download" => &["files", "transfer"],
-        "transfer.list" => &["transfer"],
-        _ => &[],
-    };
-    domains.iter().map(|value| (*value).to_string()).collect()
-}
-
-fn normalize_optional(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase();
-    ["key", "token", "secret", "password", "passwd", "credential"]
-        .iter()
-        .any(|part| normalized.contains(part))
-}
-
-fn truncate(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
-        value.to_string()
-    } else {
-        format!("{}...", value.chars().take(max_chars).collect::<String>())
-    }
-}
-
-fn terminal_write_result_summary(command: &str, output: Option<&str>) -> String {
-    let readable_command = readable_terminal_command(command);
-    let command = redact_sensitive(&truncate(&readable_command, 240));
-    let output = output
-        .and_then(|value| readable_terminal_output(value, &readable_command))
-        .map(|value| redact_sensitive(&truncate(&value, 1600)));
-    match output {
-        Some(output) => format!("命令已写入活动终端。\n命令：{command}\n终端输出：\n{output}"),
-        None => format!("命令已写入活动终端。\n命令：{command}\n终端输出：未读取到额外输出。"),
-    }
-}
-
-fn terminal_output_for_response(command: &str, output: Option<&str>, max_chars: usize) -> String {
-    output
-        .and_then(|value| readable_terminal_output(value, &readable_terminal_command(command)))
-        .map(|value| redact_sensitive(&truncate(&value, max_chars)))
-        .unwrap_or_default()
-}
-
-fn terminal_read_output_for_response(output: &str, max_chars: usize) -> String {
-    redact_sensitive(&truncate(
-        &strip_terminal_controls(output)
-            .replace("\r\n", "\n")
-            .replace('\r', "\n"),
-        max_chars,
-    ))
-}
-
-fn sanitized_session_value(session: &SavedSession) -> Value {
-    json!({
-        "id": session.id,
-        "name": session.name,
-        "type": session.session_type.as_str(),
-        "group_id": session.group_id,
-        "host": session.host,
-        "port": session.port,
-        "username": session.username,
-        "auth_mode": session.auth_mode.as_str(),
-        "has_saved_auth": session.credential_ref.is_some(),
-        "description": session.description,
-        "tags": session.tags,
-        "sort_order": session.sort_order,
-        "last_used_at_ms": session.last_used_at_ms
-    })
-}
-
-fn sanitized_transfer_task_value(task: &TransferTask) -> Value {
-    json!({
-        "id": task.id,
-        "saved_session_id": task.saved_session_id,
-        "direction": task.direction,
-        "local_path": task.local_path,
-        "remote_path": task.remote_path,
-        "kind": task.kind,
-        "conflict_policy": task.conflict_policy,
-        "total_bytes": task.total_bytes,
-        "transferred_bytes": task.transferred_bytes,
-        "status": task.status,
-        "error_message": task.error_message.as_deref().map(redact_sensitive),
-        "created_at_ms": task.created_at_ms,
-        "updated_at_ms": task.updated_at_ms,
-        "task_origin": task.task_origin,
-        "source_endpoint": task.source_endpoint,
-        "destination_endpoint": task.destination_endpoint
-    })
-}
-
-fn readable_terminal_command(command: &str) -> String {
-    strip_terminal_controls(command)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn readable_terminal_output(output: &str, command: &str) -> Option<String> {
-    let command_lines = command
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>();
-    let normalized = strip_terminal_controls(output)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let lines = normalized
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter(|line| {
-            !command_lines
-                .iter()
-                .any(|command_line| line == command_line)
-        })
-        .filter(|line| !looks_like_shell_prompt(line))
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    let text = lines.join("\n");
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
-    }
-}
-
-fn looks_like_shell_prompt(line: &str) -> bool {
-    let value = line.trim();
-    ((value.ends_with('$') || value.ends_with('#')) && value.contains('@') && value.contains(':'))
-        || (value.starts_with("PS ") && value.ends_with('>'))
-        || (value.ends_with('>') && value.contains(":\\"))
-}
-
-fn strip_terminal_controls(input: &str) -> String {
-    let mut output = String::new();
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            match chars.next() {
-                Some('[') => {
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    let mut escaped = false;
-                    for next in chars.by_ref() {
-                        if escaped {
-                            if next == '\\' {
-                                break;
-                            }
-                            escaped = false;
-                            continue;
-                        }
-                        if next == '\u{1b}' {
-                            escaped = true;
-                        } else if next == '\u{7}' {
-                            break;
-                        }
-                    }
-                }
-                Some('P' | '_' | '^' | 'X') => {
-                    let mut escaped = false;
-                    for next in chars.by_ref() {
-                        if escaped {
-                            if next == '\\' {
-                                break;
-                            }
-                            escaped = false;
-                        } else if next == '\u{1b}' {
-                            escaped = true;
-                        }
-                    }
-                }
-                Some('O') => {
-                    chars.next();
-                }
-                Some(_) | None => {}
-            }
-            continue;
-        }
-        if ch.is_control() && !matches!(ch, '\r' | '\n' | '\t') {
-            continue;
-        }
-        output.push(ch);
-    }
-    output
-}
-
 #[cfg(test)]
 mod output_snapshot_tests {
     use super::*;
 
-    #[test]
-    fn terminal_read_budget_is_bounded_and_preserves_unicode_snapshot() {
-        assert_eq!(terminal_read_budget(&json!({})), 4000);
+    fn test_runtime_writer() -> (Arc<TerminalManager>, RuntimeAiToolWriter) {
         let manager = Arc::new(TerminalManager::default());
         let store = Arc::new(SqliteStore::open_in_memory().unwrap());
         let writer =
             RuntimeAiToolWriter::new(manager.clone(), Arc::new(CommandHistoryService::new(store)));
+        (manager, writer)
+    }
+
+    #[test]
+    fn terminal_read_budget_is_bounded_and_preserves_unicode_snapshot() {
+        assert_eq!(terminal_read_budget(&json!({})), 4000);
+        let (manager, writer) = test_runtime_writer();
         manager.record_output("test", &"中".repeat(24_000)).unwrap();
         for (requested, expected) in [
             (1, 1),
@@ -2192,9 +1418,7 @@ mod output_snapshot_tests {
             assert!(
                 validate_arguments(
                     "terminal.read",
-                    &json!({
-                        "runtime_session_id": "test", "max_chars": budget
-                    })
+                    &json!({ "runtime_session_id": "test", "max_chars": budget })
                 )
                 .is_ok(),
                 "budget {budget}"
@@ -2204,9 +1428,7 @@ mod output_snapshot_tests {
             assert!(
                 validate_arguments(
                     "terminal.read",
-                    &json!({
-                        "runtime_session_id": "test", "max_chars": budget
-                    })
+                    &json!({ "runtime_session_id": "test", "max_chars": budget })
                 )
                 .is_err(),
                 "invalid budget {budget}"
@@ -2216,10 +1438,7 @@ mod output_snapshot_tests {
 
     #[test]
     fn runtime_writer_preserves_cursor_and_reports_lost_history() {
-        let manager = Arc::new(TerminalManager::default());
-        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-        let writer =
-            RuntimeAiToolWriter::new(manager.clone(), Arc::new(CommandHistoryService::new(store)));
+        let (manager, writer) = test_runtime_writer();
         manager.record_output("test", &"x".repeat(30_000)).unwrap();
         let snapshot = writer
             .read_terminal_output_snapshot("test", Some(0), 4000)
@@ -2240,6 +1459,7 @@ mod output_snapshot_tests {
 #[cfg(test)]
 mod approval_regression_tests {
     use super::*;
+    use crate::models::ai::RiskLevel;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,

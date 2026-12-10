@@ -1,7 +1,6 @@
 // Author: Liz
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
     future::Future,
     io,
     path::{Path, PathBuf},
@@ -18,7 +17,7 @@ use russh_sftp::{
     client::fs::File as SftpFile,
     client::Config as SftpClientConfig,
     client::SftpSession as RusshSftpSession,
-    protocol::{FileAttributes, FileType, OpenFlags},
+    protocol::{FileAttributes, OpenFlags},
 };
 use tokio::{
     fs,
@@ -26,10 +25,20 @@ use tokio::{
     sync::Mutex as AsyncMutex,
 };
 
+#[path = "sftp_session_cache.rs"]
+mod session_cache;
 #[path = "transfer_publish.rs"]
 pub mod transfer_publish;
 #[path = "transfer_resume_io.rs"]
 mod transfer_resume_io;
+use session_cache::{
+    close_copy_connections, close_sftp_channels, collect_sftp_refs, connect_sftp_execution,
+    connect_sftp_for_transfer, connect_transfer_publisher, open_parallel_sftp_channels_if_needed,
+    should_skip_sftp_liveness_probe, sleep_transfer_retry_delay, CachedSftpLease,
+    CachedSftpSession, SftpCacheLane, SftpSessionCache, SftpSessionMetadata,
+};
+#[cfg(test)]
+use session_cache::{publisher_with_channel_fallback, retry_transfer_connection};
 pub use transfer_publish::SFTP_PUBLISH_OUTCOME_UNKNOWN;
 pub(crate) use transfer_publish::{local_partial, outcome_unknown, publish_local};
 use transfer_publish::{
@@ -37,27 +46,33 @@ use transfer_publish::{
     validate_remote_source, RemotePublisher,
 };
 
-pub use super::sftp_local::validate_destructive_local_path;
-pub use super::sftp_local::{
-    classify_local_paths, default_local_directory, delete_local_path, list_local_directory,
-    local_path_total_bytes, local_root_directories, rename_local_path,
+pub(crate) use super::sftp_local_and_paths::normalize_remote_posix_path;
+use super::sftp_local_and_paths::{
+    file_entry, is_already_exists_error, join_remote_path, local_conflict_candidates,
+    remote_conflict_candidates, remote_parent_path, required_path, required_remote_path,
+    should_retry_cached_transfer_session_error, should_retry_sftp_list_error,
+    should_retry_transfer_connect_error, validate_remote_entry_name,
+};
+pub use super::sftp_local_and_paths::{
+    build_sftp_auth_material, build_sftp_cache_key, classify_local_paths, default_local_directory,
+    delete_local_path, list_local_directory, local_path_total_bytes, local_root_directories,
+    numbered_conflict_candidate_name, rename_local_path, safe_join_local_entry,
+    sftp_uses_cached_session_for, validate_delete_request, validate_destructive_local_path,
+    validate_destructive_remote_path, SftpAuthMaterial, SftpCacheKey, SftpOperationKind,
 };
 
 use crate::{
     error::{AppError, AppResult},
     models::{
-        session::{AuthMode, SavedSession, SessionType},
+        session::SavedSession,
         sftp::{
-            FileEntry, FileKind, TransferConflict, TransferConflictCheckItem,
-            TransferConflictPolicy, TransferDirection, TransferKind,
+            FileEntry, TransferConflict, TransferConflictCheckItem, TransferConflictPolicy,
+            TransferDirection, TransferKind,
         },
     },
     services::{
-        credential_service::read_system_secret,
         ssh_command_service::{
-            build_ssh_command_execution, connect_chain, reusable_connection_key_for_execution,
-            reusable_connection_metadata_for_execution, SshCommandSecretResolver,
-            SshConnectionChain, SshReusableConnectionMetadata,
+            build_ssh_command_execution, SshCommandSecretResolver, SshConnectionChain,
         },
         transfer_queue::TransferRunControl,
     },
@@ -67,10 +82,6 @@ const TRANSFER_BUFFER_SIZE: usize = 128 * 1024;
 const SFTP_MAX_INFLIGHT_REQUESTS: usize = 64;
 const SFTP_DIR_PARALLEL_MIN_FILES: usize = 4;
 const SFTP_DIR_MAX_PARALLEL_CHANNELS: usize = 4;
-const SFTP_CACHE_IDLE_TTL: Duration = Duration::from_secs(90);
-const SFTP_CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
-const SFTP_CACHE_MAX_ENTRIES: usize = 8;
-const SFTP_FRESH_SESSION_PROBE_SKIP: Duration = Duration::from_secs(10);
 const SFTP_LIST_MAX_ATTEMPTS: usize = 3;
 const SFTP_COMPLETION_LIST_MAX_ENTRIES: usize = 5_000;
 const SFTP_LIST_RETRY_DELAY: Duration = Duration::from_millis(150);
@@ -152,7 +163,6 @@ impl<'a, W, F> TransferProgressWriter<'a, W, F> {
                 self.pause_wait = None;
                 return Poll::Ready(Ok(()));
             }
-
             let wait = self
                 .pause_wait
                 .get_or_insert_with(|| control.wait_for_state_change());
@@ -282,22 +292,7 @@ impl SftpService {
         path: &str,
     ) -> AppResult<Vec<FileEntry>> {
         let path = required_remote_path(path)?;
-        for attempt in 0..SFTP_LIST_MAX_ATTEMPTS {
-            match self
-                .list_once(session, all_sessions, secrets, &path, None)
-                .await
-            {
-                Ok(entries) => return Ok(entries),
-                Err(error)
-                    if attempt + 1 < SFTP_LIST_MAX_ATTEMPTS
-                        && should_retry_sftp_list_error(&error) =>
-                {
-                    sleep_sftp_list_retry_delay(attempt).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        unreachable!("SFTP directory listing must return from the retry loop")
+        retry_sftp_list(|| self.list_once(session, all_sessions, secrets, &path, None)).await
     }
 
     pub async fn list_for_completion(
@@ -308,28 +303,16 @@ impl SftpService {
         path: &str,
     ) -> AppResult<Vec<FileEntry>> {
         let path = required_remote_path(path)?;
-        for attempt in 0..SFTP_LIST_MAX_ATTEMPTS {
-            match self
-                .list_once(
-                    session,
-                    all_sessions,
-                    secrets,
-                    &path,
-                    Some(SFTP_COMPLETION_LIST_MAX_ENTRIES),
-                )
-                .await
-            {
-                Ok(entries) => return Ok(entries),
-                Err(error)
-                    if attempt + 1 < SFTP_LIST_MAX_ATTEMPTS
-                        && should_retry_sftp_list_error(&error) =>
-                {
-                    sleep_sftp_list_retry_delay(attempt).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        unreachable!("SFTP completion listing must return from the retry loop")
+        retry_sftp_list(|| {
+            self.list_once(
+                session,
+                all_sessions,
+                secrets,
+                &path,
+                Some(SFTP_COMPLETION_LIST_MAX_ENTRIES),
+            )
+        })
+        .await
     }
 
     /// Resolve a remote path through the same reusable SFTP connection used by directory listing.
@@ -371,10 +354,7 @@ impl SftpService {
                 AppError::sftp(error.to_string())
             })?
             .take(limit.unwrap_or(usize::MAX))
-            .map(|entry| {
-                let metadata = entry.metadata();
-                file_entry(entry.file_name(), entry.path(), metadata)
-            })
+            .map(|entry| file_entry(entry.file_name(), entry.path(), entry.metadata()))
             .collect::<Vec<_>>();
         entries.sort_by(|left, right| {
             left.kind
@@ -409,22 +389,7 @@ impl SftpService {
         path: &str,
     ) -> AppResult<bool> {
         let path = required_remote_path(path)?;
-        for attempt in 0..SFTP_LIST_MAX_ATTEMPTS {
-            match self
-                .exists_once(session, all_sessions, secrets, &path)
-                .await
-            {
-                Ok(exists) => return Ok(exists),
-                Err(error)
-                    if attempt + 1 < SFTP_LIST_MAX_ATTEMPTS
-                        && should_retry_sftp_list_error(&error) =>
-                {
-                    sleep_sftp_list_retry_delay(attempt).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        unreachable!("SFTP existence check must return from the retry loop")
+        retry_sftp_list(|| self.exists_once(session, all_sessions, secrets, &path)).await
     }
 
     async fn exists_once(
@@ -569,8 +534,7 @@ impl SftpService {
                         let entry_path = entry.path();
                         let entry_name = entry.file_name().to_string_lossy().to_string();
                         let remote_entry = join_remote_path(&remote_dir, &entry_name);
-                        let entry_metadata = entry.metadata().await?;
-                        if entry_metadata.is_dir() {
+                        if entry.metadata().await?.is_dir() {
                             ensure_remote_directory(&sftp, &remote_entry).await?;
                             created_dirs.insert(remote_entry.clone());
                             stack.push((entry_path, remote_entry));
@@ -579,17 +543,13 @@ impl SftpService {
                         }
                     }
                 }
-                let extra_channels = if files.len() >= SFTP_DIR_PARALLEL_MIN_FILES {
-                    open_parallel_sftp_channels(&lease.entry._connection, files.len()).await
-                } else {
-                    Vec::new()
-                };
+                let extra_channels = open_parallel_sftp_channels_if_needed(
+                    &lease.entry._connection,
+                    files.len(),
+                )
+                .await;
                 if !extra_channels.is_empty() {
-                    let mut sftps = Vec::with_capacity(1 + extra_channels.len());
-                    sftps.push(&*sftp);
-                    for extra in &extra_channels {
-                        sftps.push(extra);
-                    }
+                    let sftps = collect_sftp_refs(&sftp, &extra_channels);
                     let parallel_result = upload_directory_files_parallel(
                         &sftps,
                         publisher,
@@ -620,37 +580,35 @@ impl SftpService {
                         .await?;
                     }
                 }
+            } else if let Some(context) = control
+                .as_ref()
+                .and_then(TransferRunControl::resume_context)
+                .filter(|_| resumable_source)
+            {
+                transferred = transfer_resume_io::upload(
+                    &sftp,
+                    publisher,
+                    &context,
+                    lease.key.as_str(),
+                    &local_path,
+                    &remote_path,
+                    conflict_policy,
+                    control.as_ref(),
+                    &mut on_progress,
+                )
+                .await?;
             } else {
-                if let Some(context) = control
-                    .as_ref()
-                    .and_then(TransferRunControl::resume_context)
-                    .filter(|_| resumable_source)
-                {
-                    transferred = transfer_resume_io::upload(
-                        &sftp,
-                        &publisher,
-                        &context,
-                        lease.key.as_str(),
-                        &local_path,
-                        &remote_path,
-                        conflict_policy,
-                        control.as_ref(),
-                        &mut on_progress,
-                    )
-                    .await?;
-                } else {
-                    transferred = upload_file(
-                        &sftp,
-                        &publisher,
-                        &local_path,
-                        &remote_path,
-                        conflict_policy,
-                        transferred,
-                        control.as_ref(),
-                        &mut on_progress,
-                    )
-                    .await?;
-                }
+                transferred = upload_file(
+                    &sftp,
+                    publisher,
+                    &local_path,
+                    &remote_path,
+                    conflict_policy,
+                    transferred,
+                    control.as_ref(),
+                    &mut on_progress,
+                )
+                .await?;
             }
 
             // File publication has already committed; a final UI/storage
@@ -729,17 +687,13 @@ impl SftpService {
                         }
                     }
                 }
-                let extra_channels = if files.len() >= SFTP_DIR_PARALLEL_MIN_FILES {
-                    open_parallel_sftp_channels(&lease.entry._connection, files.len()).await
-                } else {
-                    Vec::new()
-                };
+                let extra_channels = open_parallel_sftp_channels_if_needed(
+                    &lease.entry._connection,
+                    files.len(),
+                )
+                .await;
                 if !extra_channels.is_empty() {
-                    let mut sftps = Vec::with_capacity(1 + extra_channels.len());
-                    sftps.push(&*sftp);
-                    for extra in &extra_channels {
-                        sftps.push(extra);
-                    }
+                    let sftps = collect_sftp_refs(&sftp, &extra_channels);
                     let parallel_result = download_directory_files_parallel(
                         &sftps,
                         &files,
@@ -766,35 +720,33 @@ impl SftpService {
                         .await?;
                     }
                 }
+            } else if let Some(context) = control
+                .as_ref()
+                .and_then(TransferRunControl::resume_context)
+                .filter(|_| metadata.file_type().is_file())
+            {
+                transferred = transfer_resume_io::download(
+                    &sftp,
+                    &context,
+                    lease.key.as_str(),
+                    &remote_path,
+                    &local_path,
+                    conflict_policy,
+                    control.as_ref(),
+                    &mut on_progress,
+                )
+                .await?;
             } else {
-                if let Some(context) = control
-                    .as_ref()
-                    .and_then(TransferRunControl::resume_context)
-                    .filter(|_| metadata.file_type().is_file())
-                {
-                    transferred = transfer_resume_io::download(
-                        &sftp,
-                        &context,
-                        lease.key.as_str(),
-                        &remote_path,
-                        &local_path,
-                        conflict_policy,
-                        control.as_ref(),
-                        &mut on_progress,
-                    )
-                    .await?;
-                } else {
-                    transferred = download_file(
-                        &sftp,
-                        &remote_path,
-                        &local_path,
-                        conflict_policy,
-                        transferred,
-                        control.as_ref(),
-                        &mut on_progress,
-                    )
-                    .await?;
-                }
+                transferred = download_file(
+                    &sftp,
+                    &remote_path,
+                    &local_path,
+                    conflict_policy,
+                    transferred,
+                    control.as_ref(),
+                    &mut on_progress,
+                )
+                .await?;
             }
 
             let _ = on_progress(progress_update(transferred, None));
@@ -878,12 +830,7 @@ impl SftpService {
                 prepare_remote_directory_root(destination_sftp, &destination_path, conflict_policy)
                     .await?
             else {
-                source_connection.close("sftp remote copy completed").await;
-                if let Some(destination_connection) = destination_connection {
-                    destination_connection
-                        .close("sftp remote copy completed")
-                        .await;
-                }
+                close_copy_connections(source_connection, destination_connection).await;
                 return Ok(());
             };
             let mut created_dirs = HashSet::new();
@@ -939,12 +886,7 @@ impl SftpService {
         }
 
         let _ = on_progress(progress_update(transferred, None));
-        source_connection.close("sftp remote copy completed").await;
-        if let Some(destination_connection) = destination_connection {
-            destination_connection
-                .close("sftp remote copy completed")
-                .await;
-        }
+        close_copy_connections(source_connection, destination_connection).await;
         Ok(())
     }
 
@@ -962,22 +904,10 @@ impl SftpService {
             .iter()
             .map(|path| required_remote_path(path))
             .collect::<AppResult<Vec<_>>>()?;
-        for attempt in 0..SFTP_LIST_MAX_ATTEMPTS {
-            match self
-                .check_paths_exist_once(session, all_sessions, secrets, &normalized)
-                .await
-            {
-                Ok(flags) => return Ok(flags),
-                Err(error)
-                    if attempt + 1 < SFTP_LIST_MAX_ATTEMPTS
-                        && should_retry_sftp_list_error(&error) =>
-                {
-                    sleep_sftp_list_retry_delay(attempt).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        unreachable!("SFTP batch existence check must return from the retry loop")
+        retry_sftp_list(|| {
+            self.check_paths_exist_once(session, all_sessions, secrets, &normalized)
+        })
+        .await
     }
 
     async fn check_paths_exist_once(
@@ -1097,8 +1027,10 @@ impl SftpService {
                 }
 
                 let eviction_epoch = self.cache.eviction_epoch();
-                let connection = connect_sftp_execution(execution).await?;
-                let entry = Arc::new(CachedSftpSession::new(metadata, connection));
+                let entry = Arc::new(CachedSftpSession::new(
+                    metadata,
+                    connect_sftp_execution(execution).await?,
+                ));
                 self.cache.insert_browse(key.clone(), Arc::clone(&entry));
                 Ok(CachedSftpLease {
                     key,
@@ -1122,8 +1054,10 @@ impl SftpService {
                     });
                 }
 
-                let connection = connect_sftp_execution(execution).await?;
-                let entry = Arc::new(CachedSftpSession::new(metadata, connection));
+                let entry = Arc::new(CachedSftpSession::new(
+                    metadata,
+                    connect_sftp_execution(execution).await?,
+                ));
                 Ok(CachedSftpLease {
                     key,
                     entry,
@@ -1196,657 +1130,24 @@ impl SftpService {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SftpOperationKind {
-    CreateDir,
-    Delete,
-    Download,
-    List,
-    Rename,
-    Upload,
-}
-
-pub fn sftp_uses_cached_session_for(operation: SftpOperationKind) -> bool {
-    matches!(
-        operation,
-        SftpOperationKind::CreateDir
-            | SftpOperationKind::Delete
-            | SftpOperationKind::Download
-            | SftpOperationKind::List
-            | SftpOperationKind::Rename
-            | SftpOperationKind::Upload
-    )
-}
-
-// Bulk transfers hold the SFTP mutex for their entire I/O operation. Separate
-// cache entries keep directory operations from waiting on that transfer lock.
-#[derive(Clone, Copy, Debug)]
-enum SftpCacheLane {
-    Browse,
-    BulkTransfer,
-}
-
-impl SftpCacheLane {
-    fn cache_key(
-        self,
-        execution: &crate::services::ssh_command_service::SshCommandExecution,
-    ) -> SftpCacheKey {
-        let scope = match self {
-            Self::Browse => "sftp:browse",
-            Self::BulkTransfer => "sftp:bulk",
-        };
-        SftpCacheKey(
-            reusable_connection_key_for_execution(scope, execution)
-                .as_str()
-                .to_string(),
-        )
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct SftpCacheKey(String);
-
-impl SftpCacheKey {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for SftpCacheKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("SftpCacheKey")
-            .field(&self.0)
-            .finish()
-    }
-}
-
-pub fn build_sftp_cache_key(session: &SavedSession) -> AppResult<SftpCacheKey> {
-    if !matches!(session.session_type, SessionType::Ssh | SessionType::Sftp) {
-        return Err(AppError::unsupported("SFTP 只支持 SSH/SFTP 会话"));
-    }
-    let host = required_path(&session.host)?;
-    let username = required_path(&session.username)?;
-    let ssh_options = session.ssh_options.as_ref();
-    let mut fields = vec![
-        sftp_cache_field("session_id", &session.id),
-        sftp_cache_field("updated_at_ms", &session.updated_at_ms.to_string()),
-        sftp_cache_field("host", &host),
-        sftp_cache_field("port", &session.port.to_string()),
-        sftp_cache_field("username", &username),
-        sftp_cache_field("auth_mode", session.auth_mode.as_str()),
-        sftp_cache_field(
-            "credential_ref",
-            session.credential_ref.as_deref().unwrap_or(""),
-        ),
-        sftp_cache_field(
-            "identity_file",
-            ssh_options
-                .and_then(|options| options.identity_file.as_deref())
-                .unwrap_or(""),
-        ),
-        sftp_cache_field(
-            "connect_timeout_ms",
-            &ssh_options
-                .and_then(|options| options.connect_timeout_ms)
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-        ),
-        sftp_cache_field(
-            "keepalive_interval_ms",
-            &ssh_options
-                .and_then(|options| options.keepalive_interval_ms)
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-        ),
-    ];
-    if let Some(options) = ssh_options {
-        for (index, jump_host) in options.jump_hosts.iter().enumerate() {
-            fields.push(sftp_cache_field(&format!("jump_{index}"), jump_host));
-        }
-        fields.push(sftp_cache_field(
-            "proxy_command",
-            options.proxy_command.as_deref().unwrap_or(""),
-        ));
-    }
-    Ok(SftpCacheKey(fields.join("\u{1f}")))
-}
-
-fn sftp_cache_field(label: &str, value: &str) -> String {
-    format!("{label}:{}:{value}", value.len())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SftpSessionMetadata {
-    ssh: SshReusableConnectionMetadata,
-}
-
-impl SftpSessionMetadata {
-    fn from_execution(
-        execution: &crate::services::ssh_command_service::SshCommandExecution,
-    ) -> Self {
-        Self {
-            ssh: reusable_connection_metadata_for_execution(execution),
-        }
-    }
-
-    fn matches_credential_ref(&self, credential_ref: &str) -> bool {
-        self.ssh.matches_credential_ref(credential_ref)
-    }
-
-    fn matches_session_id(&self, session_id: &str) -> bool {
-        self.ssh.matches_session_id(session_id)
-    }
-}
-
-#[derive(Default)]
-struct SftpSessionCacheState {
-    browse: HashMap<SftpCacheKey, Arc<CachedSftpSession>>,
-    idle_bulk: Vec<(SftpCacheKey, Arc<CachedSftpSession>)>,
-    eviction_epoch: u64,
-}
-
-struct SftpSessionCache {
-    state: Mutex<SftpSessionCacheState>,
-    last_pruned: Mutex<Instant>,
-}
-
-impl SftpSessionCache {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(SftpSessionCacheState::default()),
-            last_pruned: Mutex::new(Instant::now()),
-        }
-    }
-
-    fn eviction_epoch(&self) -> u64 {
-        self.state
-            .lock()
-            .map(|state| state.eviction_epoch)
-            .unwrap_or_default()
-    }
-
-    fn get_browse(&self, key: &SftpCacheKey) -> Option<(Arc<CachedSftpSession>, u64)> {
-        self.state.lock().ok().and_then(|state| {
-            state
-                .browse
-                .get(key)
-                .cloned()
-                .map(|entry| (entry, state.eviction_epoch))
-        })
-    }
-
-    fn insert_browse(&self, key: SftpCacheKey, entry: Arc<CachedSftpSession>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.browse.insert(key, entry);
-            prune_sftp_entries(&mut state, Instant::now());
-        }
-    }
-
-    fn take_idle_bulk(&self, key: &SftpCacheKey) -> (Option<Arc<CachedSftpSession>>, u64) {
-        let Ok(mut state) = self.state.lock() else {
-            return (None, 0);
-        };
-        let epoch = state.eviction_epoch;
-        let entry = state
-            .idle_bulk
-            .iter()
-            .rposition(|(existing_key, _)| existing_key == key)
-            .map(|index| state.idle_bulk.swap_remove(index).1);
-        (entry, epoch)
-    }
-
-    fn return_idle_bulk(
-        &self,
-        key: SftpCacheKey,
-        entry: Arc<CachedSftpSession>,
-        eviction_epoch: u64,
-    ) {
-        if let Ok(mut state) = self.state.lock() {
-            if state.eviction_epoch != eviction_epoch {
-                return;
-            }
-            state.idle_bulk.push((key, entry));
-            prune_sftp_entries(&mut state, Instant::now());
-        }
-    }
-
-    fn prune_if_due(&self) {
-        let Ok(mut last_pruned) = self.last_pruned.lock() else {
-            return;
-        };
-        if last_pruned.elapsed() < SFTP_CACHE_PRUNE_INTERVAL {
-            return;
-        }
-        *last_pruned = Instant::now();
-        drop(last_pruned);
-
-        if let Ok(mut state) = self.state.lock() {
-            prune_sftp_entries(&mut state, Instant::now());
-        }
-    }
-
-    fn remove_key_if_entry(&self, key: &SftpCacheKey, entry: &Arc<CachedSftpSession>) {
-        if let Ok(mut state) = self.state.lock() {
-            if state
-                .browse
-                .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, entry))
-            {
-                state.browse.remove(key);
-            }
-            state.idle_bulk.retain(|(existing_key, current)| {
-                existing_key != key || !Arc::ptr_eq(current, entry)
-            });
-        }
-    }
-
-    fn remove_matching(&self, mut predicate: impl FnMut(&SftpSessionMetadata) -> bool) {
-        if let Ok(mut state) = self.state.lock() {
-            state.browse.retain(|_, entry| !predicate(&entry.metadata));
-            state
-                .idle_bulk
-                .retain(|(_, entry)| !predicate(&entry.metadata));
-            state.eviction_epoch = state.eviction_epoch.saturating_add(1);
-        }
-    }
-}
-
-struct CachedSftpLease {
-    entry: Arc<CachedSftpSession>,
-    key: SftpCacheKey,
-    eviction_epoch: u64,
-    needs_liveness_probe: bool,
-}
-
-fn should_skip_sftp_liveness_probe(last_used: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(last_used) < SFTP_FRESH_SESSION_PROBE_SKIP
-}
-
-struct CachedSftpSession {
-    _connection: SshConnectionChain,
-    last_used: Mutex<Instant>,
-    metadata: SftpSessionMetadata,
-    sftp: AsyncMutex<RusshSftpSession>,
-    publisher: AsyncMutex<Option<(RemotePublisher, PublisherConnectionGuard)>>,
-}
-
-impl CachedSftpSession {
-    fn new(metadata: SftpSessionMetadata, connection: ConnectedSftpSession) -> Self {
-        Self {
-            _connection: connection.connection,
-            last_used: Mutex::new(Instant::now()),
-            metadata,
-            sftp: AsyncMutex::new(connection.sftp),
-            publisher: AsyncMutex::new(None),
-        }
-    }
-
-    fn last_used(&self) -> Instant {
-        self.last_used
-            .lock()
-            .map(|last_used| *last_used)
-            .unwrap_or_else(|_| Instant::now())
-    }
-
-    fn touch(&self) {
-        if let Ok(mut last_used) = self.last_used.lock() {
-            *last_used = Instant::now();
-        }
-    }
-}
-
-fn prune_sftp_entries(state: &mut SftpSessionCacheState, now: Instant) {
-    state
-        .browse
-        .retain(|_, entry| now.duration_since(entry.last_used()) <= SFTP_CACHE_IDLE_TTL);
-    state
-        .idle_bulk
-        .retain(|(_, entry)| now.duration_since(entry.last_used()) <= SFTP_CACHE_IDLE_TTL);
-
-    while state.browse.len() + state.idle_bulk.len() > SFTP_CACHE_MAX_ENTRIES {
-        let oldest_browse = state
-            .browse
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used())
-            .map(|(key, entry)| (key.clone(), entry.last_used()));
-        let oldest_bulk = state
-            .idle_bulk
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (_, entry))| entry.last_used())
-            .map(|(index, (_, entry))| (index, entry.last_used()));
-
-        match (oldest_browse, oldest_bulk) {
-            (Some((browse_key, browse_time)), Some((bulk_index, bulk_time))) => {
-                if browse_time <= bulk_time {
-                    state.browse.remove(&browse_key);
-                } else {
-                    state.idle_bulk.swap_remove(bulk_index);
-                }
-            }
-            (Some((browse_key, _)), None) => {
-                state.browse.remove(&browse_key);
-            }
-            (None, Some((bulk_index, _))) => {
-                state.idle_bulk.swap_remove(bulk_index);
-            }
-            (None, None) => break,
-        }
-    }
-}
-
-fn should_retry_sftp_list_error(error: &AppError) -> bool {
-    should_retry_cached_transfer_session_error(error)
-}
-
-fn should_retry_transfer_connect_error(error: &AppError) -> bool {
-    let AppError::Ssh(message) = error else {
-        return false;
-    };
-    is_retryable_connection_message(message)
-}
-
-fn should_retry_cached_transfer_session_error(error: &AppError) -> bool {
-    if should_retry_transfer_connect_error(error) {
-        return true;
-    }
-    let message = match error {
-        AppError::Ssh(message) | AppError::Sftp(message) => message,
-        _ => return false,
-    };
-    let normalized = message.to_ascii_lowercase();
-    is_retryable_connection_message(message)
-        || normalized.contains("session closed")
-        || normalized.contains("session is closed")
-        || normalized.contains("channel closed")
-        || normalized.contains("channel is closed")
-        || normalized.contains("connection closed")
-        || normalized.contains("connection is closed")
-        || normalized.contains("connection reset")
-        || normalized.contains("connection lost")
-        || normalized.contains("connection aborted")
-        || normalized.contains("unexpected eof")
-        || normalized.contains("broken pipe")
-}
-
-fn is_retryable_connection_message(message: &str) -> bool {
-    let normalized = message.to_ascii_lowercase();
-    normalized.contains("10060")
-        || normalized.contains("10061")
-        || normalized.contains("connection refused")
-        || normalized.contains("actively refused")
-        || normalized.contains("connection timed out")
-        || normalized.contains("connect timed out")
-        || normalized.contains("timed out")
-        || normalized.contains("积极拒绝")
-}
-
-async fn sleep_sftp_list_retry_delay(attempt: usize) {
-    let multiplier = 1_u32 << attempt.min(2);
-    tokio::time::sleep(SFTP_LIST_RETRY_DELAY.saturating_mul(multiplier)).await;
-}
-
-async fn sleep_transfer_retry_delay(attempt: usize) {
-    let multiplier = 1_u32 << attempt.min(3);
-    tokio::time::sleep(SFTP_TRANSFER_CONNECT_RETRY_DELAY.saturating_mul(multiplier)).await;
-}
-
-pub fn safe_join_local_entry(local_dir: &Path, file_name: &str) -> AppResult<PathBuf> {
-    if file_name.is_empty()
-        || file_name == "."
-        || file_name == ".."
-        || file_name.contains(['/', '\\', '\0', ':'])
-    {
-        return Err(AppError::validation(format!(
-            "非法的目录项名称: {file_name}"
-        )));
-    }
-    let mut components = Path::new(file_name).components();
-    match (components.next(), components.next()) {
-        (Some(std::path::Component::Normal(_)), None) => {}
-        _ => {
-            return Err(AppError::validation(format!(
-                "非法的目录项名称: {file_name}"
-            )));
-        }
-    }
-    let resolved = local_dir.join(file_name);
-    if !resolved.starts_with(local_dir) || resolved.parent() != Some(local_dir) {
-        return Err(AppError::validation(format!(
-            "目录项路径越界: {file_name}"
-        )));
-    }
-    Ok(resolved)
-}
-
-fn validate_remote_entry_name(file_name: &str) -> AppResult<()> {
-    if file_name.is_empty()
-        || file_name == "."
-        || file_name == ".."
-        || file_name.contains(['/', '\\', '\0'])
-    {
-        return Err(AppError::validation(format!(
-            "非法的远程目录项名称: {file_name}"
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn normalize_remote_posix_path(path: &str) -> String {
-    let trimmed = path.trim();
-    let is_absolute = trimmed.starts_with('/');
-    let mut stack: Vec<&str> = Vec::new();
-    for segment in trimmed.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                if let Some(last) = stack.last() {
-                    if *last != ".." {
-                        stack.pop();
-                        continue;
-                    }
-                }
-                if !is_absolute {
-                    stack.push("..");
-                }
-            }
-            other => stack.push(other),
-        }
-    }
-    if is_absolute {
-        if stack.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{}", stack.join("/"))
-        }
-    } else if stack.is_empty() {
-        ".".to_string()
-    } else {
-        stack.join("/")
-    }
-}
-
-pub fn validate_delete_request(path: &str, is_directory: bool, recursive: bool) -> AppResult<()> {
-    let _ = validate_destructive_remote_path(path)?;
-    if is_directory && !recursive {
-        return Err(AppError::validation(
-            "删除文件夹必须显式传入 recursive=true",
-        ));
-    }
-    Ok(())
-}
-
-pub fn validate_destructive_remote_path(path: &str) -> AppResult<String> {
-    let path = required_remote_path(path)?;
-    if path.contains('\0') {
-        return Err(AppError::validation("远程路径不能包含空字符"));
-    }
-    let normalized = normalize_remote_posix_path(&path);
-    if matches!(normalized.as_str(), "/" | "" | "." | "..") {
-        return Err(AppError::validation("不允许对远程根目录执行该操作"));
-    }
-    Ok(normalized)
-}
-
-async fn connect_sftp(
-    session: &SavedSession,
-    all_sessions: &[SavedSession],
-    secrets: &dyn SshCommandSecretResolver,
-) -> AppResult<ConnectedSftpSession> {
-    if !matches!(session.session_type, SessionType::Ssh | SessionType::Sftp) {
-        return Err(AppError::unsupported("SFTP 只支持 SSH/SFTP 会话"));
-    }
-    let execution =
-        build_ssh_command_execution(session, all_sessions, "true".to_string(), secrets)?;
-    connect_sftp_execution(execution).await
-}
-
-async fn connect_sftp_for_transfer(
-    session: &SavedSession,
-    all_sessions: &[SavedSession],
-    secrets: &dyn SshCommandSecretResolver,
-    control: Option<&TransferRunControl>,
-) -> AppResult<ConnectedSftpSession> {
-    retry_transfer_connection(
-        control,
-        SFTP_TRANSFER_CONNECT_MAX_ATTEMPTS,
-        SFTP_TRANSFER_CONNECT_RETRY_DELAY,
-        || connect_sftp(session, all_sessions, secrets),
-    )
-    .await
-}
-
-async fn retry_transfer_connection<T, Connect, ConnectFuture>(
-    control: Option<&TransferRunControl>,
-    max_attempts: usize,
-    base_delay: Duration,
-    mut connect: Connect,
-) -> AppResult<T>
+async fn retry_sftp_list<T, F, Fut>(mut operation: F) -> AppResult<T>
 where
-    Connect: FnMut() -> ConnectFuture,
-    ConnectFuture: Future<Output = AppResult<T>>,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = AppResult<T>>,
 {
-    let max_attempts = max_attempts.max(1);
-    for attempt in 0..max_attempts {
-        transfer_checkpoint(control).await?;
-        match connect().await {
-            Ok(connection) => return Ok(connection),
+    for attempt in 0..SFTP_LIST_MAX_ATTEMPTS {
+        match operation().await {
+            Ok(value) => return Ok(value),
             Err(error)
-                if attempt + 1 < max_attempts && should_retry_transfer_connect_error(&error) =>
+                if attempt + 1 < SFTP_LIST_MAX_ATTEMPTS && should_retry_sftp_list_error(&error) =>
             {
-                let multiplier = 1_u32 << attempt.min(3);
-                tokio::time::sleep(base_delay.saturating_mul(multiplier)).await;
+                let multiplier = 1_u32 << attempt.min(2);
+                tokio::time::sleep(SFTP_LIST_RETRY_DELAY.saturating_mul(multiplier)).await;
             }
             Err(error) => return Err(error),
         }
     }
-    unreachable!("transfer connection retry loop must return")
-}
-
-struct PublisherConnectionGuard(Option<SshConnectionChain>);
-
-impl Drop for PublisherConnectionGuard {
-    fn drop(&mut self) {
-        if let Some(connection) = self.0.take() {
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
-                    connection.disconnect("sftp publisher complete").await;
-                });
-            }
-            // Without a live runtime, release the owned handles. Do not create
-            // a blocking runtime inside async Drop during runtime shutdown.
-        }
-    }
-}
-
-fn publisher_channel_denied(error: &AppError) -> bool {
-    let AppError::Ssh(message) = error else {
-        return false;
-    };
-    // open_session_channel currently maps russh errors into AppError::Ssh.
-    // Match only the library's exact channel-refusal variants, never arbitrary
-    // transport, authentication, subsystem or host-key validation failures.
-    [
-        russh::ChannelOpenFailure::AdministrativelyProhibited,
-        russh::ChannelOpenFailure::ConnectFailed,
-        russh::ChannelOpenFailure::ResourceShortage,
-    ]
-    .into_iter()
-    .any(|reason| *message == russh::Error::ChannelOpenFailure(reason).to_string())
-}
-
-async fn publisher_with_channel_fallback<T, F, Fut>(
-    initial: AppResult<T>,
-    fallback: F,
-) -> AppResult<T>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = AppResult<T>>,
-{
-    match initial {
-        Err(error) if publisher_channel_denied(&error) => fallback().await,
-        result => result,
-    }
-}
-
-async fn connect_transfer_publisher(
-    connection: &SshConnectionChain,
-    session: &SavedSession,
-    all_sessions: &[SavedSession],
-    secrets: &dyn SshCommandSecretResolver,
-) -> AppResult<(RemotePublisher, PublisherConnectionGuard)> {
-    let initial = RemotePublisher::new(connection)
-        .await
-        .map(|publisher| (publisher, PublisherConnectionGuard(None)));
-    publisher_with_channel_fallback(initial, || async {
-        // MaxSessions=1 can reject the second channel on a healthy transport.
-        // Establish a separately authenticated and host-key-verified chain;
-        // open only its raw publisher channel, not another bulk SFTP session.
-        let execution =
-            build_ssh_command_execution(session, all_sessions, "true".to_string(), secrets)?;
-        let guard = PublisherConnectionGuard(Some(connect_chain(&execution).await?));
-        let publisher =
-            RemotePublisher::new(guard.0.as_ref().expect("publisher owns connection")).await?;
-        Ok((publisher, guard))
-    })
-    .await
-}
-
-async fn open_sftp_channel_on_connection(
-    connection: &SshConnectionChain,
-) -> AppResult<RusshSftpSession> {
-    let channel = connection.open_session_channel().await?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|error| AppError::sftp(error.to_string()))?;
-    RusshSftpSession::new_with_config(channel.into_stream(), bulk_transfer_sftp_config())
-        .await
-        .map_err(|error| AppError::sftp(error.to_string()))
-}
-
-async fn open_parallel_sftp_channels(
-    connection: &SshConnectionChain,
-    file_count: usize,
-) -> Vec<RusshSftpSession> {
-    let target_extra = file_count
-        .min(SFTP_DIR_MAX_PARALLEL_CHANNELS)
-        .saturating_sub(1);
-    let mut extras = Vec::with_capacity(target_extra);
-    for _ in 0..target_extra {
-        match open_sftp_channel_on_connection(connection).await {
-            Ok(session) => extras.push(session),
-            Err(_) => break,
-        }
-    }
-    extras
-}
-
-async fn close_sftp_channels(channels: Vec<RusshSftpSession>) {
-    for channel in channels {
-        let _ = channel.close().await;
-    }
+    unreachable!("SFTP list retry loop must return")
 }
 
 async fn run_concurrent_workers<Fut>(
@@ -1866,18 +1167,14 @@ where
                 continue;
             };
             match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(())) => {
-                    *slot = None;
-                }
+                Poll::Ready(Ok(())) => *slot = None,
                 Poll::Ready(Err(error)) => {
                     *slot = None;
                     if first_error.is_none() {
                         first_error = Some(error);
                     }
                 }
-                Poll::Pending => {
-                    any_pending = true;
-                }
+                Poll::Pending => any_pending = true,
             }
         }
         if first_error.is_some() && (!any_pending || publish_lock.try_lock().is_ok()) {
@@ -1891,6 +1188,41 @@ where
         }
     })
     .await
+}
+
+struct ParallelProgressTracker<'a, F> {
+    shared_transferred: AtomicU64,
+    total_bytes: Option<u64>,
+    progress_lock: Mutex<&'a mut F>,
+}
+
+impl<'a, F: FnMut(TransferProgressUpdate) -> AppResult<()>> ParallelProgressTracker<'a, F> {
+    fn new(initial_transferred: u64, total_bytes: Option<u64>, on_progress: &'a mut F) -> Self {
+        Self {
+            shared_transferred: AtomicU64::new(initial_transferred),
+            total_bytes,
+            progress_lock: Mutex::new(on_progress),
+        }
+    }
+
+    fn report_delta(&self, delta: u64) -> AppResult<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let total = self
+            .shared_transferred
+            .fetch_add(delta, Ordering::SeqCst)
+            .saturating_add(delta);
+        let mut cb = self
+            .progress_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (cb)(progress_update(total, self.total_bytes))
+    }
+
+    fn total_transferred(&self) -> u64 {
+        self.shared_transferred.load(Ordering::SeqCst)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1909,42 +1241,27 @@ where
 {
     let next_index = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
-    let shared_transferred = AtomicU64::new(initial_transferred);
-    let progress_lock = Mutex::new(on_progress);
+    let tracker = ParallelProgressTracker::new(initial_transferred, None, on_progress);
     let publish_lock = AsyncMutex::new(());
 
     let workers = sftps
         .iter()
         .map(|sftp| {
             let mut worker_dirs = created_dirs.clone();
-            let next_index = &next_index;
-            let abort = &abort;
-            let shared_transferred = &shared_transferred;
-            let progress_lock = &progress_lock;
-            let publish_lock = &publish_lock;
+            let (next_index, abort, tracker, publish_lock) =
+                (&next_index, &abort, &tracker, &publish_lock);
             async move {
-                loop {
-                    if abort.load(Ordering::SeqCst) {
-                        return Ok(());
-                    }
-                    let index = next_index.fetch_add(1, Ordering::SeqCst);
-                    let Some((local_file, remote_file)) = files.get(index) else {
-                        return Ok(());
+                while !abort.load(Ordering::SeqCst) {
+                    let Some((local_file, remote_file)) =
+                        files.get(next_index.fetch_add(1, Ordering::SeqCst))
+                    else {
+                        break;
                     };
                     let mut file_reported = 0_u64;
                     let mut worker_progress = |update: TransferProgressUpdate| {
                         let delta = update.transferred_bytes.saturating_sub(file_reported);
                         file_reported = update.transferred_bytes;
-                        if delta == 0 {
-                            return Ok(());
-                        }
-                        let total = shared_transferred
-                            .fetch_add(delta, Ordering::SeqCst)
-                            .saturating_add(delta);
-                        let mut cb = progress_lock
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        (cb)(progress_update(total, None))
+                        tracker.report_delta(delta)
                     };
                     if let Err(error) = upload_file_with_dir_cache(
                         sftp,
@@ -1964,12 +1281,13 @@ where
                         return Err(error);
                     }
                 }
+                Ok(())
             }
         })
         .collect::<Vec<_>>();
 
     run_concurrent_workers(workers, &publish_lock).await?;
-    Ok(shared_transferred.load(Ordering::SeqCst))
+    Ok(tracker.total_transferred())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1991,41 +1309,26 @@ where
     }
     let next_index = AtomicUsize::new(0);
     let abort = AtomicBool::new(false);
-    let shared_transferred = AtomicU64::new(initial_transferred);
-    let progress_lock = Mutex::new(on_progress);
+    let tracker = ParallelProgressTracker::new(initial_transferred, total_bytes, on_progress);
     let publish_lock = AsyncMutex::new(());
 
     let workers = sftps
         .iter()
         .map(|sftp| {
-            let next_index = &next_index;
-            let abort = &abort;
-            let shared_transferred = &shared_transferred;
-            let progress_lock = &progress_lock;
-            let publish_lock = &publish_lock;
+            let (next_index, abort, tracker, publish_lock) =
+                (&next_index, &abort, &tracker, &publish_lock);
             async move {
-                loop {
-                    if abort.load(Ordering::SeqCst) {
-                        return Ok(());
-                    }
-                    let index = next_index.fetch_add(1, Ordering::SeqCst);
-                    let Some((remote_file, local_file)) = files.get(index) else {
-                        return Ok(());
+                while !abort.load(Ordering::SeqCst) {
+                    let Some((remote_file, local_file)) =
+                        files.get(next_index.fetch_add(1, Ordering::SeqCst))
+                    else {
+                        break;
                     };
                     let mut file_reported = 0_u64;
                     let mut worker_progress = |update: TransferProgressUpdate| {
                         let delta = update.transferred_bytes.saturating_sub(file_reported);
                         file_reported = update.transferred_bytes;
-                        if delta == 0 {
-                            return Ok(());
-                        }
-                        let current = shared_transferred
-                            .fetch_add(delta, Ordering::SeqCst)
-                            .saturating_add(delta);
-                        let mut cb = progress_lock
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        (cb)(progress_update(current, total_bytes))
+                        tracker.report_delta(delta)
                     };
                     if let Err(error) = download_file_with_publish_lock(
                         sftp,
@@ -2043,1040 +1346,32 @@ where
                         return Err(error);
                     }
                 }
+                Ok(())
             }
         })
         .collect::<Vec<_>>();
 
     run_concurrent_workers(workers, &publish_lock).await?;
-    Ok(shared_transferred.load(Ordering::SeqCst))
+    Ok(tracker.total_transferred())
 }
 
-async fn connect_sftp_execution(
-    execution: crate::services::ssh_command_service::SshCommandExecution,
-) -> AppResult<ConnectedSftpSession> {
-    let connection = connect_chain(&execution).await?;
-    let sftp = match open_sftp_channel_on_connection(&connection).await {
-        Ok(sftp) => sftp,
-        Err(error) => {
-            connection.disconnect("sftp session failed").await;
-            return Err(error);
-        }
-    };
-    Ok(ConnectedSftpSession { connection, sftp })
-}
-
-struct ConnectedSftpSession {
-    connection: SshConnectionChain,
-    sftp: RusshSftpSession,
-}
-
-impl ConnectedSftpSession {
-    async fn close(self, message: &str) {
-        let _ = self.sftp.close().await;
-        self.connection.disconnect(message).await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[tokio::test]
-    async fn publisher_max_sessions_denial_uses_one_independent_connection_attempt() {
-        use std::cell::Cell;
-        let attempts = Cell::new(0);
-        let denied = crate::error::AppError::ssh(
-            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed).to_string(),
-        );
-        let result = super::publisher_with_channel_fallback(Err(denied), || async {
-            attempts.set(attempts.get() + 1);
-            Ok("one raw publisher channel")
-        })
-        .await
-        .unwrap();
-        assert_eq!(result, "one raw publisher channel");
-        assert_eq!(attempts.get(), 1);
-
-        let denied = crate::error::AppError::ssh(
-            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ResourceShortage)
-                .to_string(),
-        );
-        let failed =
-            super::publisher_with_channel_fallback::<(), _, _>(Err(denied.clone()), || async {
-                attempts.set(attempts.get() + 1);
-                Err(denied.clone())
-            })
-            .await;
-        assert_eq!(failed, Err(denied));
-        assert_eq!(
-            attempts.get(),
-            2,
-            "fallback failure must not retry connections or publication"
-        );
-    }
-
-    #[tokio::test]
-    async fn publisher_never_falls_back_on_identity_auth_transport_or_publish_errors() {
-        use crate::error::AppError;
-        for error in [
-            AppError::ssh("SSH 主机密钥校验失败"),
-            AppError::credential("authentication failed"),
-            AppError::ssh("Disconnected"),
-            AppError::sftp("Failed to open channel (ConnectFailed)"),
-            AppError::sftp(super::SFTP_PUBLISH_OUTCOME_UNKNOWN),
-            AppError::ssh(
-                russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::UnknownChannelType)
-                    .to_string(),
-            ),
-        ] {
-            let result =
-                super::publisher_with_channel_fallback::<(), _, _>(Err(error.clone()), || async {
-                    panic!("non-channel error must not open another connection")
-                })
-                .await;
-            assert_eq!(result, Err(error));
-        }
-        assert_eq!(
-            super::publisher_with_channel_fallback(Ok(7), || async {
-                panic!("working shared channel must be reused")
-            })
-            .await
-            .unwrap(),
-            7
-        );
-    }
-
-    use super::{
-        await_transfer_io, bulk_transfer_sftp_config, delete_local_path, rename_local_path,
-        retry_transfer_connection, should_retry_cached_transfer_session_error,
-        should_retry_sftp_list_error, should_retry_transfer_connect_error,
-        validate_destructive_local_path, SftpCacheLane, SftpSessionMetadata,
-        TransferProgressWriter, SFTP_MAX_INFLIGHT_REQUESTS,
-    };
-    use crate::{
-        error::{AppError, AppResult},
-        models::session::{AuthMode, SavedSession, SessionType, SshOptions},
-        services::{
-            ssh_command_service::{build_ssh_command_execution, SshCommandSecretResolver},
-            transfer_queue::TransferRunControl,
-        },
-    };
-    use std::{
-        io::ErrorKind,
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        },
-        time::Duration,
-    };
-    use tokio::io::AsyncWriteExt;
-
-    struct CacheTestSecrets;
-
-    impl SshCommandSecretResolver for CacheTestSecrets {
-        fn secret_for(&self, credential_ref: &str) -> AppResult<String> {
-            Ok(format!("test-only-{credential_ref}"))
+async fn ensure_remote_parent_dir(
+    sftp: &RusshSftpSession,
+    remote_path: &str,
+    created_dirs: Option<&mut HashSet<String>>,
+) -> AppResult<()> {
+    if let Some(parent) = remote_parent_path(remote_path) {
+        if let Some(created_dirs) = created_dirs {
+            create_remote_dir_all_cached(sftp, &parent, created_dirs).await?;
+        } else {
+            create_remote_dir_all(sftp, &parent).await?;
         }
     }
-
-    fn cache_test_session(id: &str) -> SavedSession {
-        SavedSession {
-            id: id.to_string(),
-            name: id.to_string(),
-            session_type: SessionType::Ssh,
-            group_id: None,
-            host: format!("{id}.example.test"),
-            port: 22,
-            username: "test".to_string(),
-            auth_mode: AuthMode::Password,
-            credential_ref: Some(format!("credential:{id}")),
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            created_at_ms: 1,
-            updated_at_ms: 1,
-            last_used_at_ms: None,
-            ssh_options: None,
-            rdp_options: None,
-            local_options: None,
-            ftp_options: None,
-        }
-    }
-
-    #[test]
-    fn sftp_cache_lanes_isolate_bulk_from_browse_and_preserve_reuse() {
-        let session = cache_test_session("target");
-        let execution =
-            build_ssh_command_execution(&session, &[], "true".to_string(), &CacheTestSecrets)
-                .unwrap();
-        let browse = SftpCacheLane::Browse.cache_key(&execution);
-        let bulk = SftpCacheLane::BulkTransfer.cache_key(&execution);
-        assert_ne!(browse, bulk);
-        assert_eq!(browse, SftpCacheLane::Browse.cache_key(&execution));
-        assert_eq!(bulk, SftpCacheLane::BulkTransfer.cache_key(&execution));
-    }
-
-    #[test]
-    fn sftp_cache_lanes_track_jump_configuration_and_credential_invalidation() {
-        let mut target = cache_test_session("target");
-        target.ssh_options = Some(SshOptions {
-            connect_timeout_ms: None,
-            keepalive_interval_ms: None,
-            proxy_command: None,
-            identity_file: None,
-            jump_hosts: vec!["jump".to_string()],
-            tunnels: Vec::new(),
-            container: None,
-        });
-        let jump = cache_test_session("jump");
-        let build = |jump: &SavedSession| {
-            build_ssh_command_execution(
-                &target,
-                std::slice::from_ref(jump),
-                "true".to_string(),
-                &CacheTestSecrets,
-            )
-            .unwrap()
-        };
-        let execution = build(&jump);
-        let mut changed_host = jump.clone();
-        changed_host.host = "other.example.test".to_string();
-        let mut changed_version = jump.clone();
-        changed_version.updated_at_ms += 1;
-        let mut changed_credential = jump.clone();
-        changed_credential.credential_ref = Some("credential:new-jump".to_string());
-
-        for lane in [SftpCacheLane::Browse, SftpCacheLane::BulkTransfer] {
-            let key = lane.cache_key(&execution);
-            for changed in [&changed_host, &changed_version, &changed_credential] {
-                assert_ne!(key, lane.cache_key(&build(changed)));
-            }
-        }
-        // Invalidation metadata intentionally has no lane: either session or
-        // credential update must evict entries for both workloads.
-        let metadata = SftpSessionMetadata::from_execution(&execution);
-        assert!(metadata.matches_session_id("target"));
-        assert!(metadata.matches_session_id("jump"));
-        assert!(metadata.matches_credential_ref("credential:target"));
-        assert!(metadata.matches_credential_ref("credential:jump"));
-    }
-
-    #[test]
-    fn retries_only_transient_ssh_and_sftp_directory_errors() {
-        assert!(should_retry_sftp_list_error(&AppError::ssh(
-            "connection reset"
-        )));
-        assert!(should_retry_sftp_list_error(&AppError::sftp(
-            "channel closed"
-        )));
-        assert!(!should_retry_sftp_list_error(&AppError::credential(
-            "invalid password"
-        )));
-        assert!(!should_retry_sftp_list_error(&AppError::validation(
-            "invalid path"
-        )));
-        assert!(!should_retry_sftp_list_error(&AppError::sftp(
-            "permission denied"
-        )));
-    }
-
-    #[test]
-    fn retries_only_closed_or_reset_cached_transfer_sessions() {
-        for message in [
-            "session closed",
-            "session is closed",
-            "channel closed",
-            "channel is closed",
-            "connection closed",
-            "connection reset by peer",
-            "connection timed out (os error 10060)",
-            "unexpected EOF",
-            "broken pipe",
-        ] {
-            assert!(should_retry_cached_transfer_session_error(&AppError::sftp(
-                message
-            ),));
-        }
-        assert!(should_retry_cached_transfer_session_error(&AppError::ssh(
-            "由于目标计算机积极拒绝，无法连接。 (os error 10061)",
-        )));
-        assert!(!should_retry_cached_transfer_session_error(
-            &AppError::sftp("permission denied"),
-        ));
-        assert!(!should_retry_cached_transfer_session_error(
-            &AppError::credential("invalid password"),
-        ));
-    }
-
-    #[test]
-    fn retries_only_refused_or_timed_out_transfer_connections() {
-        assert!(should_retry_transfer_connect_error(&AppError::ssh(
-            "由于目标计算机积极拒绝，无法连接。 (os error 10061)"
-        )));
-        assert!(should_retry_transfer_connect_error(&AppError::ssh(
-            "由于连接方在一段时间后没有正确答复，连接尝试失败。 (os error 10060)"
-        )));
-        assert!(should_retry_transfer_connect_error(&AppError::ssh(
-            "Connection refused"
-        )));
-        assert!(should_retry_transfer_connect_error(&AppError::ssh(
-            "connection timed out"
-        )));
-        assert!(!should_retry_transfer_connect_error(&AppError::ssh(
-            "authentication failed"
-        )));
-        assert!(!should_retry_transfer_connect_error(&AppError::credential(
-            "invalid password"
-        )));
-    }
-
-    #[tokio::test]
-    async fn retries_refused_transfer_connection_until_success() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let result = retry_transfer_connection(None, 5, Duration::ZERO, {
-            let attempts = Arc::clone(&attempts);
-            move || {
-                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if attempt < 2 {
-                        Err(AppError::ssh("connection refused"))
-                    } else {
-                        Ok("connected")
-                    }
-                }
-            }
-        })
-        .await
-        .expect("third connection attempt should succeed");
-
-        assert_eq!(result, "connected");
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn retries_timed_out_transfer_connection_until_success() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let result = retry_transfer_connection(None, 3, Duration::ZERO, {
-            let attempts = Arc::clone(&attempts);
-            move || {
-                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if attempt == 0 {
-                        Err(AppError::ssh("connection timed out (os error 10060)"))
-                    } else {
-                        Ok("connected")
-                    }
-                }
-            }
-        })
-        .await
-        .expect("second connection attempt should succeed");
-
-        assert_eq!(result, "connected");
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn does_not_retry_non_transient_transfer_connection_error() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let error = retry_transfer_connection(None, 5, Duration::ZERO, {
-            let attempts = Arc::clone(&attempts);
-            move || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                async { Err::<(), _>(AppError::credential("invalid password")) }
-            }
-        })
-        .await
-        .expect_err("credential error should fail immediately");
-
-        assert!(matches!(error, AppError::Credential(_)));
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn bulk_transfer_config_uses_a_large_sftp_request_window() {
-        let config = bulk_transfer_sftp_config();
-
-        assert_eq!(config.max_concurrent_writes, SFTP_MAX_INFLIGHT_REQUESTS);
-        assert_eq!(config.max_concurrent_writes, 64);
-    }
-
-    #[tokio::test]
-    async fn pipelined_writer_preserves_pause_resume_and_cancel() {
-        let control = TransferRunControl::new();
-        let mut output = tokio::io::sink();
-        let mut updates = Vec::new();
-        let mut on_progress = |update: super::TransferProgressUpdate| {
-            updates.push(update.transferred_bytes);
-            Ok(())
-        };
-
-        control.pause();
-        let mut writer = TransferProgressWriter::new(
-            &mut output,
-            0,
-            Some(&control),
-            &mut on_progress,
-            Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(10), writer.write_all(b"abc"))
-                .await
-                .is_err()
-        );
-
-        control.resume();
-        writer.write_all(b"abc").await.expect("transfer resumes");
-        control.cancel();
-        let error = writer
-            .write_all(b"d")
-            .await
-            .expect_err("cancelled transfer stops before another write");
-        assert_eq!(error.kind(), ErrorKind::Interrupted);
-        drop(writer);
-        assert_eq!(updates, vec![3]);
-    }
-
-    #[tokio::test]
-    async fn stalled_transfer_can_be_cancelled_without_waiting_for_timeout() {
-        let control = TransferRunControl::new();
-        let cancel = control.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            cancel.cancel();
-        });
-
-        let error = await_transfer_io(
-            std::future::pending::<crate::error::AppResult<()>>(),
-            Some(&control),
-            Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
-            Duration::from_secs(10),
-        )
-        .await
-        .expect_err("cancel should interrupt stalled remote I/O");
-
-        assert!(error.to_string().contains("取消"));
-    }
-
-    #[tokio::test]
-    async fn stalled_transfer_fails_after_inactivity_timeout() {
-        let error = await_transfer_io(
-            std::future::pending::<crate::error::AppResult<()>>(),
-            None,
-            Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
-            Duration::from_millis(10),
-        )
-        .await
-        .expect_err("stalled remote I/O should time out");
-
-        assert!(error.to_string().contains("长时间无响应"));
-    }
-
-    #[tokio::test]
-    async fn renames_and_deletes_local_files_and_directories() {
-        let root =
-            std::env::temp_dir().join(format!("zterm-local-file-ops-{}", uuid::Uuid::new_v4()));
-        let original = root.join("original.txt");
-        let renamed = root.join("renamed.txt");
-        let directory = root.join("nested");
-        tokio::fs::create_dir_all(&directory)
-            .await
-            .expect("create test directory");
-        tokio::fs::write(&original, b"data")
-            .await
-            .expect("create test file");
-        tokio::fs::write(directory.join("child.txt"), b"data")
-            .await
-            .expect("create nested test file");
-
-        rename_local_path(&original.to_string_lossy(), &renamed.to_string_lossy())
-            .await
-            .expect("rename local file");
-        assert!(!original.exists());
-        assert!(renamed.exists());
-
-        delete_local_path(&renamed.to_string_lossy(), false)
-            .await
-            .expect("delete local file");
-        assert!(!renamed.exists());
-        assert!(delete_local_path(&directory.to_string_lossy(), false)
-            .await
-            .is_err());
-        delete_local_path(&directory.to_string_lossy(), true)
-            .await
-            .expect("delete local directory recursively");
-        assert!(!directory.exists());
-
-        tokio::fs::remove_dir(root).await.expect("remove test root");
-    }
-
-    #[test]
-    fn rejects_local_root_paths() {
-        #[cfg(windows)]
-        let root = r"C:\";
-        #[cfg(not(windows))]
-        let root = "/";
-        assert!(validate_destructive_local_path(root).is_err());
-        assert!(validate_destructive_local_path("relative/file.txt").is_err());
-    }
-
-    #[tokio::test]
-    async fn batched_conflict_check_reads_each_parent_directory_once_and_falls_back_on_denied() {
-        use russh_sftp::protocol::{Attrs, File, Handle, Name, Status, StatusCode};
-        use std::collections::{HashMap, HashSet};
-        use std::sync::Mutex as StdMutex;
-
-        #[derive(Clone, Default)]
-        struct BatchCheckServer {
-            dirs: Arc<StdMutex<HashMap<String, Vec<String>>>>,
-            denied_dirs: Arc<StdMutex<HashSet<String>>>,
-            existing_paths: Arc<StdMutex<HashSet<String>>>,
-            opendir_calls: Arc<AtomicUsize>,
-            stat_calls: Arc<AtomicUsize>,
-            dir_cursors: Arc<StdMutex<HashMap<String, bool>>>,
-        }
-
-        impl russh_sftp::server::Handler for BatchCheckServer {
-            type Error = StatusCode;
-            fn unimplemented(&self) -> Self::Error {
-                StatusCode::OpUnsupported
-            }
-            async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-                self.opendir_calls.fetch_add(1, Ordering::SeqCst);
-                if self.denied_dirs.lock().unwrap().contains(&path) {
-                    return Err(StatusCode::PermissionDenied);
-                }
-                if !self.dirs.lock().unwrap().contains_key(&path) {
-                    return Err(StatusCode::NoSuchFile);
-                }
-                let handle = format!("dir:{id}:{path}");
-                self.dir_cursors
-                    .lock()
-                    .unwrap()
-                    .insert(handle.clone(), false);
-                Ok(Handle { id, handle })
-            }
-            async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
-                let mut cursors = self.dir_cursors.lock().unwrap();
-                let consumed = cursors.get_mut(&handle).ok_or(StatusCode::Failure)?;
-                if *consumed {
-                    return Err(StatusCode::Eof);
-                }
-                *consumed = true;
-                let path = handle.splitn(3, ':').nth(2).unwrap_or("");
-                let names = self
-                    .dirs
-                    .lock()
-                    .unwrap()
-                    .get(path)
-                    .cloned()
-                    .unwrap_or_default();
-                Ok(Name {
-                    id,
-                    files: names.into_iter().map(File::dummy).collect(),
-                })
-            }
-            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-                self.stat_calls.fetch_add(1, Ordering::SeqCst);
-                if self.existing_paths.lock().unwrap().contains(&path) {
-                    Ok(Attrs {
-                        id,
-                        attrs: super::FileAttributes::default(),
-                    })
-                } else {
-                    Err(StatusCode::NoSuchFile)
-                }
-            }
-            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-                self.stat(id, path).await
-            }
-            async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-                self.dir_cursors.lock().unwrap().remove(&handle);
-                Ok(Status {
-                    id,
-                    status_code: StatusCode::Ok,
-                    error_message: String::new(),
-                    language_tag: String::new(),
-                })
-            }
-        }
-
-        let server = BatchCheckServer::default();
-        {
-            let mut dirs = server.dirs.lock().unwrap();
-            dirs.insert("/dir_a".into(), vec!["a0.txt".into(), "a2.txt".into()]);
-            dirs.insert("/dir_b".into(), vec!["b1.txt".into()]);
-        }
-        server.denied_dirs.lock().unwrap().insert("/secret".into());
-        server
-            .existing_paths
-            .lock()
-            .unwrap()
-            .insert("/secret/hidden.txt".into());
-
-        let (client, peer) = tokio::io::duplex(65536);
-        russh_sftp::server::run(peer, server.clone()).await;
-        let sftp = super::RusshSftpSession::new(client).await.unwrap();
-
-        let paths = vec![
-            "/dir_a/a0.txt".to_string(),
-            "/dir_a/a1.txt".to_string(),
-            "/dir_a/a2.txt".to_string(),
-            "/dir_b/b0.txt".to_string(),
-            "/dir_b/b1.txt".to_string(),
-            "/missing_dir/x.txt".to_string(),
-            "/missing_dir/y.txt".to_string(),
-            "/secret/hidden.txt".to_string(),
-            "/secret/absent.txt".to_string(),
-        ];
-
-        let results = super::check_remote_paths_exist_batched(&sftp, &paths)
-            .await
-            .expect("batched check should succeed");
-
-        assert_eq!(
-            results,
-            vec![true, false, true, false, true, false, false, true, false]
-        );
-        // 4 unique parent directories: /dir_a, /dir_b, /missing_dir, /secret
-        assert_eq!(server.opendir_calls.load(Ordering::SeqCst), 4);
-        // Only the 2 files inside the PermissionDenied /secret dir fall back to stat!
-        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 2);
-        sftp.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cached_remote_dir_creation_skips_already_verified_ancestors() {
-        use russh_sftp::protocol::{Attrs, Status, StatusCode};
-        use std::collections::HashSet;
-        use std::sync::Mutex as StdMutex;
-
-        #[derive(Clone, Default)]
-        struct DirServer {
-            dirs: Arc<StdMutex<HashSet<String>>>,
-            stat_calls: Arc<AtomicUsize>,
-            mkdir_calls: Arc<AtomicUsize>,
-        }
-
-        impl russh_sftp::server::Handler for DirServer {
-            type Error = StatusCode;
-            fn unimplemented(&self) -> Self::Error {
-                StatusCode::OpUnsupported
-            }
-            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-                self.stat_calls.fetch_add(1, Ordering::SeqCst);
-                if self.dirs.lock().unwrap().contains(&path) {
-                    Ok(Attrs {
-                        id,
-                        attrs: super::FileAttributes::default(),
-                    })
-                } else {
-                    Err(StatusCode::NoSuchFile)
-                }
-            }
-            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-                self.stat(id, path).await
-            }
-            async fn mkdir(
-                &mut self,
-                id: u32,
-                path: String,
-                _: super::FileAttributes,
-            ) -> Result<Status, Self::Error> {
-                self.mkdir_calls.fetch_add(1, Ordering::SeqCst);
-                self.dirs.lock().unwrap().insert(path);
-                Ok(Status {
-                    id,
-                    status_code: StatusCode::Ok,
-                    error_message: String::new(),
-                    language_tag: String::new(),
-                })
-            }
-        }
-
-        let server = DirServer::default();
-        let (client, peer) = tokio::io::duplex(65536);
-        russh_sftp::server::run(peer, server.clone()).await;
-        let sftp = super::RusshSftpSession::new(client).await.unwrap();
-
-        let mut created = HashSet::new();
-        super::create_remote_dir_all_cached(&sftp, "/a/b/c", &mut created)
-            .await
-            .unwrap();
-        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 3);
-
-        // Repeat calls to the same path or sibling subdirs must skip cached ancestors!
-        super::create_remote_dir_all_cached(&sftp, "/a/b/c", &mut created)
-            .await
-            .unwrap();
-        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 3);
-
-        super::create_remote_dir_all_cached(&sftp, "/a/b/d", &mut created)
-            .await
-            .unwrap();
-        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 4);
-        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 4);
-        sftp.close().await.unwrap();
-    }
-
-    #[test]
-    fn sftp_fresh_session_skips_liveness_probe_within_ten_seconds() {
-        let used_at = std::time::Instant::now();
-        assert!(super::should_skip_sftp_liveness_probe(
-            used_at,
-            used_at + Duration::from_secs(9)
-        ));
-        assert!(!super::should_skip_sftp_liveness_probe(
-            used_at,
-            used_at + Duration::from_secs(10)
-        ));
-        assert!(!super::should_skip_sftp_liveness_probe(
-            used_at,
-            used_at + Duration::from_secs(30)
-        ));
-    }
-
-    #[tokio::test]
-    async fn parallel_directory_upload_and_download_preserve_contents_progress_and_publish_safety() {
-        use russh_sftp::protocol::{
-            Attrs, Data, Handle, OpenFlags, Packet, Status, StatusCode, Version,
-        };
-        use std::collections::{HashMap, HashSet};
-        use std::sync::Mutex as StdMutex;
-
-        #[derive(Clone, Default)]
-        struct MemSftpState {
-            files: Arc<StdMutex<HashMap<String, Vec<u8>>>>,
-            handles: Arc<StdMutex<HashMap<String, String>>>,
-            next_handle: Arc<AtomicUsize>,
-        }
-
-        impl russh_sftp::server::Handler for MemSftpState {
-            type Error = StatusCode;
-
-            fn unimplemented(&self) -> Self::Error {
-                StatusCode::OpUnsupported
-            }
-
-            async fn init(
-                &mut self,
-                version: u32,
-                _extensions: HashMap<String, String>,
-            ) -> Result<Version, Self::Error> {
-                let mut extensions = HashMap::new();
-                extensions.insert("posix-rename@openssh.com".to_string(), "1".to_string());
-                Ok(Version {
-                    version,
-                    extensions,
-                })
-            }
-
-            async fn open(
-                &mut self,
-                id: u32,
-                filename: String,
-                pflags: OpenFlags,
-                _attrs: super::FileAttributes,
-            ) -> Result<Handle, Self::Error> {
-                let mut files = self.files.lock().unwrap();
-                if pflags.contains(OpenFlags::CREATE) && pflags.contains(OpenFlags::EXCLUDE) {
-                    if files.contains_key(&filename) {
-                        return Err(StatusCode::Failure);
-                    }
-                    files.insert(filename.clone(), Vec::new());
-                } else if !files.contains_key(&filename) {
-                    return Err(StatusCode::NoSuchFile);
-                }
-                let handle = format!("h-{}", self.next_handle.fetch_add(1, Ordering::SeqCst));
-                self.handles
-                    .lock()
-                    .unwrap()
-                    .insert(handle.clone(), filename);
-                Ok(Handle { id, handle })
-            }
-
-            async fn read(
-                &mut self,
-                id: u32,
-                handle: String,
-                offset: u64,
-                len: u32,
-            ) -> Result<Data, Self::Error> {
-                let path = self
-                    .handles
-                    .lock()
-                    .unwrap()
-                    .get(&handle)
-                    .cloned()
-                    .ok_or(StatusCode::Failure)?;
-                let files = self.files.lock().unwrap();
-                let data = files.get(&path).ok_or(StatusCode::NoSuchFile)?;
-                let start = usize::try_from(offset).unwrap_or(usize::MAX);
-                if start >= data.len() {
-                    return Err(StatusCode::Eof);
-                }
-                let end = start.saturating_add(len as usize).min(data.len());
-                Ok(Data {
-                    id,
-                    data: data[start..end].to_vec(),
-                })
-            }
-
-            async fn write(
-                &mut self,
-                id: u32,
-                handle: String,
-                offset: u64,
-                data: Vec<u8>,
-            ) -> Result<Status, Self::Error> {
-                let path = self
-                    .handles
-                    .lock()
-                    .unwrap()
-                    .get(&handle)
-                    .cloned()
-                    .ok_or(StatusCode::Failure)?;
-                let mut files = self.files.lock().unwrap();
-                let buf = files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
-                let start = usize::try_from(offset).unwrap_or(usize::MAX);
-                let end = start + data.len();
-                if buf.len() < end {
-                    buf.resize(end, 0);
-                }
-                buf[start..end].copy_from_slice(&data);
-                Ok(Status {
-                    id,
-                    status_code: StatusCode::Ok,
-                    error_message: String::new(),
-                    language_tag: String::new(),
-                })
-            }
-
-            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-                let files = self.files.lock().unwrap();
-                let Some(data) = files.get(&path) else {
-                    return Err(StatusCode::NoSuchFile);
-                };
-                Ok(Attrs {
-                    id,
-                    attrs: super::FileAttributes {
-                        size: Some(data.len() as u64),
-                        permissions: Some(0o100644),
-                        mtime: Some(1_700_000_000),
-                        ..super::FileAttributes::empty()
-                    },
-                })
-            }
-
-            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-                self.stat(id, path).await
-            }
-
-            async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
-                let path = self
-                    .handles
-                    .lock()
-                    .unwrap()
-                    .get(&handle)
-                    .cloned()
-                    .ok_or(StatusCode::Failure)?;
-                self.stat(id, path).await
-            }
-
-            async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
-                self.handles.lock().unwrap().remove(&handle);
-                Ok(Status {
-                    id,
-                    status_code: StatusCode::Ok,
-                    error_message: String::new(),
-                    language_tag: String::new(),
-                })
-            }
-
-            async fn extended(
-                &mut self,
-                id: u32,
-                request: String,
-                data: Vec<u8>,
-            ) -> Result<Packet, Self::Error> {
-                if request != "posix-rename@openssh.com" || data.len() < 8 {
-                    return Err(StatusCode::OpUnsupported);
-                }
-                let src_len = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
-                let src = String::from_utf8(data[4..4 + src_len].to_vec())
-                    .map_err(|_| StatusCode::BadMessage)?;
-                let dst_off = 4 + src_len;
-                let dst_len =
-                    u32::from_be_bytes(data[dst_off..dst_off + 4].try_into().unwrap()) as usize;
-                let dst = String::from_utf8(data[dst_off + 4..dst_off + 4 + dst_len].to_vec())
-                    .map_err(|_| StatusCode::BadMessage)?;
-                let mut files = self.files.lock().unwrap();
-                let content = files.remove(&src).ok_or(StatusCode::NoSuchFile)?;
-                files.insert(dst, content);
-                Ok(Packet::Status(Status {
-                    id,
-                    status_code: StatusCode::Ok,
-                    error_message: String::new(),
-                    language_tag: String::new(),
-                }))
-            }
-        }
-
-        let server = MemSftpState::default();
-        let mut sessions = Vec::new();
-        for _ in 0..4 {
-            let (client, peer) = tokio::io::duplex(65536);
-            russh_sftp::server::run(peer, server.clone()).await;
-            sessions.push(
-                super::RusshSftpSession::new_with_config(client, bulk_transfer_sftp_config())
-                    .await
-                    .unwrap(),
-            );
-        }
-        let (pub_client, pub_peer) = tokio::io::duplex(65536);
-        russh_sftp::server::run(pub_peer, server.clone()).await;
-        let raw_pub = russh_sftp::client::RawSftpSession::new(pub_client);
-        let _ = raw_pub.init().await.unwrap();
-        let publisher = super::RemotePublisher::for_test(raw_pub, true);
-
-        let root = std::env::temp_dir().join(format!(
-            "zterm-parallel-sftp-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let src_dir = root.join("src");
-        let dst_dir = root.join("dst");
-        tokio::fs::create_dir_all(&src_dir).await.unwrap();
-        tokio::fs::create_dir_all(&dst_dir).await.unwrap();
-
-        let mut upload_files = Vec::new();
-        let mut download_files = Vec::new();
-        let mut expected_total = 0_u64;
-        for index in 0..8usize {
-            let payload = format!("file-{index}-").repeat(512 + index * 37).into_bytes();
-            expected_total += payload.len() as u64;
-            let local_src = src_dir.join(format!("item-{index}.dat"));
-            tokio::fs::write(&local_src, &payload).await.unwrap();
-            let remote_path = format!("/remote/item-{index}.dat");
-            upload_files.push((local_src, remote_path.clone()));
-            download_files.push((remote_path, dst_dir.join(format!("item-{index}.dat"))));
-        }
-
-        let mut created_dirs = HashSet::new();
-        created_dirs.insert("/remote".to_string());
-        let sftp_refs: Vec<&super::RusshSftpSession> = sessions.iter().collect();
-        let control = TransferRunControl::new();
-
-        // 1. Parallel upload across 4 channels
-        let mut upload_progress_points = Vec::new();
-        let uploaded = super::upload_directory_files_parallel(
-            &sftp_refs,
-            &publisher,
-            &upload_files,
-            crate::models::sftp::TransferConflictPolicy::Overwrite,
-            0,
-            Some(&control),
-            &created_dirs,
-            &mut |update| {
-                upload_progress_points.push(update.transferred_bytes);
-                Ok(())
-            },
-        )
-        .await
-        .expect("parallel directory upload must succeed");
-        assert_eq!(uploaded, expected_total);
-        assert!(upload_progress_points.windows(2).all(|w| w[0] <= w[1]));
-        assert_eq!(upload_progress_points.last().copied(), Some(expected_total));
-
-        // 2. Parallel download across 4 channels
-        let mut download_progress_points = Vec::new();
-        let downloaded = super::download_directory_files_parallel(
-            &sftp_refs,
-            &download_files,
-            Some(expected_total),
-            crate::models::sftp::TransferConflictPolicy::Overwrite,
-            0,
-            Some(&control),
-            &mut |update| {
-                download_progress_points.push(update.transferred_bytes);
-                Ok(())
-            },
-        )
-        .await
-        .expect("parallel directory download must succeed");
-        assert_eq!(downloaded, expected_total);
-        assert!(download_progress_points.windows(2).all(|w| w[0] <= w[1]));
-        assert_eq!(
-            download_progress_points.last().copied(),
-            Some(expected_total)
-        );
-
-        // Verify byte-for-byte parity for every file
-        for ((src, _), (_, dst)) in upload_files.iter().zip(download_files.iter()) {
-            let expected = tokio::fs::read(src).await.unwrap();
-            let actual = tokio::fs::read(dst).await.unwrap();
-            assert_eq!(actual, expected);
-        }
-
-        for session in sessions {
-            let _ = session.close().await;
-        }
-        let _ = tokio::fs::remove_dir_all(&root).await;
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SftpAuthMaterial {
-    Agent,
-    None,
-    Password(String),
-    PrivateKey {
-        identity_file: PathBuf,
-        passphrase: Option<String>,
-    },
-}
-
-pub fn build_sftp_auth_material(session: &SavedSession) -> AppResult<SftpAuthMaterial> {
-    match session.auth_mode {
-        AuthMode::Password => {
-            let credential_ref = session
-                .credential_ref
-                .as_deref()
-                .ok_or_else(|| AppError::credential("SSH 密码凭据引用不能为空"))?;
-            Ok(SftpAuthMaterial::Password(read_system_secret(
-                credential_ref,
-            )?))
-        }
-        AuthMode::None => Ok(SftpAuthMaterial::None),
-        AuthMode::Key => {
-            let identity_file = session
-                .ssh_options
-                .as_ref()
-                .and_then(|options| options.identity_file.as_deref())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| AppError::validation("密钥认证需要 ssh_options.identity_file"))?;
-            if identity_file.contains('\n')
-                || identity_file.contains('\r')
-                || identity_file.contains('\0')
-            {
-                return Err(AppError::validation("identity_file 不能包含控制字符"));
-            }
-            let passphrase = session
-                .credential_ref
-                .as_deref()
-                .map(read_system_secret)
-                .transpose()?;
-            Ok(SftpAuthMaterial::PrivateKey {
-                identity_file: PathBuf::from(identity_file),
-                passphrase,
-            })
-        }
-        AuthMode::Agent => Ok(SftpAuthMaterial::Agent),
-    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upload_file<F>(
+async fn upload_file<F: FnMut(TransferProgressUpdate) -> AppResult<()>>(
     sftp: &RusshSftpSession,
     publisher: &RemotePublisher,
     local_path: &Path,
@@ -3085,10 +1380,7 @@ async fn upload_file<F>(
     transferred: u64,
     control: Option<&TransferRunControl>,
     on_progress: &mut F,
-) -> AppResult<u64>
-where
-    F: FnMut(TransferProgressUpdate) -> AppResult<()>,
-{
+) -> AppResult<u64> {
     upload_file_with_dir_cache(
         sftp,
         publisher,
@@ -3122,13 +1414,7 @@ where
 {
     transfer_checkpoint(control).await?;
     let mut local = fs::File::open(local_path).await?;
-    if let Some(parent) = remote_parent_path(remote_path) {
-        if let Some(created_dirs) = created_dirs {
-            create_remote_dir_all_cached(sftp, &parent, created_dirs).await?;
-        } else {
-            create_remote_dir_all(sftp, &parent).await?;
-        }
-    }
+    ensure_remote_parent_dir(sftp, remote_path, created_dirs).await?;
     let before = local.metadata().await?;
     let file_size = before.len();
     if matches!(conflict_policy, TransferConflictPolicy::Skip)
@@ -3224,7 +1510,7 @@ async fn finish_remote_partial(
     .await
 }
 
-async fn download_file<F>(
+async fn download_file<F: FnMut(TransferProgressUpdate) -> AppResult<()>>(
     sftp: &RusshSftpSession,
     remote_path: &str,
     local_path: &Path,
@@ -3232,10 +1518,7 @@ async fn download_file<F>(
     transferred: u64,
     control: Option<&TransferRunControl>,
     on_progress: &mut F,
-) -> AppResult<u64>
-where
-    F: FnMut(TransferProgressUpdate) -> AppResult<()>,
-{
+) -> AppResult<u64> {
     download_file_with_publish_lock(
         sftp,
         remote_path,
@@ -3247,6 +1530,58 @@ where
         on_progress,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_remote_source_pipelined<W, F>(
+    source_sftp: &RusshSftpSession,
+    source: &mut SftpFile,
+    source_path: &str,
+    before: &FileAttributes,
+    dest: &mut W,
+    transferred: u64,
+    control: Option<&TransferRunControl>,
+    on_progress: &mut F,
+) -> AppResult<(u64, u64)>
+where
+    W: AsyncWrite + Unpin,
+    F: FnMut(TransferProgressUpdate) -> AppResult<()>,
+{
+    let start = transferred;
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let mut writer = TransferProgressWriter::new(
+        dest,
+        transferred,
+        control,
+        on_progress,
+        last_activity.clone(),
+    );
+    await_transfer_io(
+        async {
+            source
+                .read_to_writer_pipelined(&mut writer, SFTP_MAX_INFLIGHT_REQUESTS)
+                .await
+                .map_err(|error| AppError::sftp(error.to_string()))
+        },
+        control,
+        last_activity,
+        SFTP_TRANSFER_STALL_TIMEOUT,
+    )
+    .await?;
+    let end_transferred = writer.transferred_bytes();
+    drop(writer);
+    let copied = end_transferred - start;
+    validate_remote_source(before, &source.metadata().await.map_err(sftp_error)?, copied)?;
+    validate_remote_source(
+        before,
+        &source_sftp.metadata(source_path).await.map_err(sftp_error)?,
+        copied,
+    )?;
+    source
+        .shutdown()
+        .await
+        .map_err(|e| AppError::sftp(e.to_string()))?;
+    Ok((end_transferred, copied))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3286,52 +1621,25 @@ where
         return Ok(transferred);
     }
     let (partial, mut local) = local_partial(local_path).await?;
-    let start = transferred;
     let result = async {
-        let last_activity = Arc::new(Mutex::new(Instant::now()));
-        let mut writer = TransferProgressWriter::new(
+        let (end_transferred, copied) = stream_remote_source_pipelined(
+            sftp,
+            &mut remote,
+            remote_path,
+            &before,
             &mut local,
             transferred,
             control,
             on_progress,
-            last_activity.clone(),
-        );
-        await_transfer_io(
-            async {
-                remote
-                    .read_to_writer_pipelined(&mut writer, SFTP_MAX_INFLIGHT_REQUESTS)
-                    .await
-                    .map_err(|error| AppError::sftp(error.to_string()))
-            },
-            control,
-            last_activity,
-            SFTP_TRANSFER_STALL_TIMEOUT,
         )
         .await?;
-        transferred = writer.transferred_bytes();
-        drop(writer);
-        let copied = transferred - start;
-        validate_remote_source(
-            &before,
-            &remote.metadata().await.map_err(sftp_error)?,
-            copied,
-        )?;
-        validate_remote_source(
-            &before,
-            &sftp.metadata(remote_path).await.map_err(sftp_error)?,
-            copied,
-        )?;
-        remote
-            .shutdown()
-            .await
-            .map_err(|e| AppError::sftp(e.to_string()))?;
         transfer_checkpoint(control).await?;
         local.flush().await?;
         local.sync_all().await?;
         if local.metadata().await?.len() != copied {
             return Err(AppError::sftp("临时文件长度不符，未发布目标文件"));
         }
-        Ok(transferred)
+        Ok(end_transferred)
     }
     .await;
     drop(local);
@@ -3374,13 +1682,7 @@ where
     F: FnMut(TransferProgressUpdate) -> AppResult<()>,
 {
     transfer_checkpoint(control).await?;
-    if let Some(parent) = remote_parent_path(destination_path) {
-        if let Some(created_dirs) = created_dirs {
-            create_remote_dir_all_cached(destination_sftp, &parent, created_dirs).await?;
-        } else {
-            create_remote_dir_all(destination_sftp, &parent).await?;
-        }
-    }
+    ensure_remote_parent_dir(destination_sftp, destination_path, created_dirs).await?;
     let mut source = source_sftp
         .open(source_path.to_string())
         .await
@@ -3407,7 +1709,6 @@ where
         .check_overwrite(destination_sftp, destination_path, conflict_policy)
         .await?;
     let (partial, mut destination) = remote_partial(destination_sftp, destination_path).await?;
-    let start = transferred;
     let result = async {
         let preserved_mode = preserve_remote_overwrite_metadata(
             destination_sftp,
@@ -3416,46 +1717,17 @@ where
             conflict_policy,
         )
         .await?;
-        let last_activity = Arc::new(Mutex::new(Instant::now()));
-        let mut writer = TransferProgressWriter::new(
+        let (end_transferred, copied) = stream_remote_source_pipelined(
+            source_sftp,
+            &mut source,
+            source_path,
+            &before,
             &mut destination,
             transferred,
             control,
             on_progress,
-            last_activity.clone(),
-        );
-        await_transfer_io(
-            async {
-                source
-                    .read_to_writer_pipelined(&mut writer, SFTP_MAX_INFLIGHT_REQUESTS)
-                    .await
-                    .map_err(|error| AppError::sftp(error.to_string()))
-            },
-            control,
-            last_activity,
-            SFTP_TRANSFER_STALL_TIMEOUT,
         )
         .await?;
-        transferred = writer.transferred_bytes();
-        drop(writer);
-        let copied = transferred - start;
-        validate_remote_source(
-            &before,
-            &source.metadata().await.map_err(sftp_error)?,
-            copied,
-        )?;
-        validate_remote_source(
-            &before,
-            &source_sftp
-                .metadata(source_path)
-                .await
-                .map_err(sftp_error)?,
-            copied,
-        )?;
-        source
-            .shutdown()
-            .await
-            .map_err(|e| AppError::sftp(e.to_string()))?;
         finish_remote_partial(&mut destination, copied, control).await?;
         if preserved_mode.is_some_and(|mode| mode & 0o7000 != 0) {
             preserve_remote_overwrite_metadata(
@@ -3476,7 +1748,7 @@ where
                 conflict_policy,
             )
             .await?;
-        Ok(transferred)
+        Ok(end_transferred)
     }
     .await;
     drop(destination);
@@ -3530,8 +1802,7 @@ async fn check_remote_paths_exist_batched(
     let mut direct_fallback: Vec<usize> = Vec::new();
 
     for (index, path) in normalized_paths.iter().enumerate() {
-        let trimmed = path.trim_end_matches('/');
-        let name = trimmed.rsplit('/').next().unwrap_or("");
+        let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         if let Some(parent) = remote_parent_path(path) {
             if !name.is_empty() && name != "." && name != ".." {
                 by_parent
@@ -3553,9 +1824,7 @@ async fn check_remote_paths_exist_batched(
                     exists[index] = existing_names.contains(&name);
                 }
             }
-            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                // Parent directory does not exist, so none of its children exist.
-            }
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {}
             Err(_) => {
                 for (index, _) in children {
                     direct_fallback.push(index);
@@ -3685,115 +1954,876 @@ async fn prepare_local_directory_root(
     }
 }
 
-fn remote_conflict_candidates(remote_path: &str) -> impl Iterator<Item = String> + '_ {
-    std::iter::once(remote_path.to_string()).chain((1..).map(move |index| {
-        let parent = remote_parent_path(remote_path).unwrap_or_else(|| "/".to_string());
-        let name = remote_path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("file");
-        join_remote_path(&parent, &numbered_conflict_candidate_name(name, index))
-    }))
-}
-
-fn local_conflict_candidates(local_path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    std::iter::once(local_path.to_path_buf()).chain((1..).map(move |index| {
-        let name = local_path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .filter(|value| !value.is_empty())
-            .unwrap_or("file");
-        let candidate = numbered_conflict_candidate_name(name, index);
-        local_path
-            .parent()
-            .map(|parent| parent.join(&candidate))
-            .unwrap_or_else(|| PathBuf::from(candidate))
-    }))
-}
-
-pub fn numbered_conflict_candidate_name(name: &str, index: usize) -> String {
-    let name = if name.trim().is_empty() {
-        "file"
-    } else {
-        name.trim()
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::Cell,
+        collections::{HashMap, HashSet},
+        io::ErrorKind,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex as StdMutex,
+        },
+        time::Duration,
     };
-    let Some(dot_index) = name.rfind('.') else {
-        return format!("{name} ({index})");
+
+    use russh_sftp::protocol::{
+        Attrs, Data, File, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
     };
-    if dot_index == 0 {
-        return format!("{name} ({index})");
-    }
-    let (stem, extension) = name.split_at(dot_index);
-    format!("{stem} ({index}){extension}")
-}
+    use tokio::io::AsyncWriteExt;
 
-fn file_entry(name: String, path: String, metadata: FileAttributes) -> FileEntry {
-    FileEntry {
-        name,
-        path,
-        kind: file_kind(metadata.file_type()),
-        size: metadata.size.unwrap_or(0),
-        modified_at_ms: metadata.mtime.map(|mtime| i64::from(mtime) * 1000),
-        permissions: metadata
-            .permissions
-            .map(|mode| format!("{:03o}", mode & 0o777)),
-    }
-}
+    use super::{
+        await_transfer_io, bulk_transfer_sftp_config, delete_local_path, rename_local_path,
+        retry_transfer_connection, should_retry_cached_transfer_session_error,
+        should_retry_sftp_list_error, should_retry_transfer_connect_error,
+        validate_destructive_local_path, FileAttributes, RemotePublisher, RusshSftpSession,
+        SftpCacheLane, SftpSessionMetadata, TransferProgressUpdate, TransferProgressWriter,
+        SFTP_MAX_INFLIGHT_REQUESTS, SFTP_PUBLISH_OUTCOME_UNKNOWN,
+    };
+    use crate::{
+        error::{AppError, AppResult},
+        models::{
+            session::{AuthMode, SavedSession, SessionType, SshOptions},
+            sftp::TransferConflictPolicy,
+        },
+        services::{
+            ssh_command_service::{build_ssh_command_execution, SshCommandSecretResolver},
+            transfer_queue::TransferRunControl,
+        },
+    };
 
-fn file_kind(file_type: FileType) -> FileKind {
-    if file_type.is_dir() {
-        FileKind::Directory
-    } else if file_type.is_file() {
-        FileKind::File
-    } else if file_type.is_symlink() {
-        FileKind::Symlink
-    } else {
-        FileKind::Other
-    }
-}
+    struct CacheTestSecrets;
 
-fn join_remote_path(parent: &str, name: &str) -> String {
-    if parent.ends_with('/') {
-        format!("{parent}{name}")
-    } else {
-        format!("{parent}/{name}")
+    impl SshCommandSecretResolver for CacheTestSecrets {
+        fn secret_for(&self, credential_ref: &str) -> AppResult<String> {
+            Ok(format!("test-only-{credential_ref}"))
+        }
     }
-}
 
-fn remote_parent_path(path: &str) -> Option<String> {
-    let normalized = path.trim_end_matches('/');
-    let index = normalized.rfind('/')?;
-    if index == 0 {
-        Some("/".to_string())
-    } else {
-        Some(normalized[..index].to_string())
+    fn cache_test_session(id: &str) -> SavedSession {
+        SavedSession {
+            id: id.to_string(),
+            name: id.to_string(),
+            session_type: SessionType::Ssh,
+            group_id: None,
+            host: format!("{id}.example.test"),
+            port: 22,
+            username: "test".to_string(),
+            auth_mode: AuthMode::Password,
+            credential_ref: Some(format!("credential:{id}")),
+            description: None,
+            tags: Vec::new(),
+            sort_order: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_used_at_ms: None,
+            ssh_options: None,
+            rdp_options: None,
+            local_options: None,
+            ftp_options: None,
+        }
     }
-}
 
-fn is_already_exists_error(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("already exists")
-        || message.contains("file exists")
-        || message.contains("exists")
-}
+    fn ok_status(id: u32) -> Status {
+        Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        }
+    }
 
-fn required_remote_path(value: &str) -> AppResult<String> {
-    let mut value = required_path(value)?;
-    while value.len() > 1 && value.ends_with('/') {
-        value.pop();
+    async fn spawn_sftp<H>(handler: H, bulk: bool) -> RusshSftpSession
+    where
+        H: russh_sftp::server::Handler + Send + 'static,
+    {
+        let (client, peer) = tokio::io::duplex(65536);
+        russh_sftp::server::run(peer, handler).await;
+        if bulk {
+            RusshSftpSession::new_with_config(client, bulk_transfer_sftp_config())
+                .await
+                .unwrap()
+        } else {
+            RusshSftpSession::new(client).await.unwrap()
+        }
     }
-    if value.is_empty() {
-        return Err(AppError::validation("路径不能为空"));
-    }
-    Ok(value)
-}
 
-fn required_path(value: &str) -> AppResult<String> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(AppError::validation("路径不能为空"));
+    #[tokio::test]
+    async fn publisher_max_sessions_denial_uses_one_independent_connection_attempt() {
+        let attempts = Cell::new(0);
+        let denied = AppError::ssh(
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed).to_string(),
+        );
+        let result = super::publisher_with_channel_fallback(Err(denied), || async {
+            attempts.set(attempts.get() + 1);
+            Ok("one raw publisher channel")
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, "one raw publisher channel");
+        assert_eq!(attempts.get(), 1);
+
+        let denied = AppError::ssh(
+            russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ResourceShortage)
+                .to_string(),
+        );
+        let failed =
+            super::publisher_with_channel_fallback::<(), _, _>(Err(denied.clone()), || async {
+                attempts.set(attempts.get() + 1);
+                Err(denied.clone())
+            })
+            .await;
+        assert_eq!(failed, Err(denied));
+        assert_eq!(
+            attempts.get(),
+            2,
+            "fallback failure must not retry connections or publication"
+        );
     }
-    Ok(value.replace('\\', "/"))
+
+    #[tokio::test]
+    async fn publisher_never_falls_back_on_identity_auth_transport_or_publish_errors() {
+        for error in [
+            AppError::ssh("SSH 主机密钥校验失败"),
+            AppError::credential("authentication failed"),
+            AppError::ssh("Disconnected"),
+            AppError::sftp("Failed to open channel (ConnectFailed)"),
+            AppError::sftp(SFTP_PUBLISH_OUTCOME_UNKNOWN),
+            AppError::ssh(
+                russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::UnknownChannelType)
+                    .to_string(),
+            ),
+        ] {
+            let result =
+                super::publisher_with_channel_fallback::<(), _, _>(Err(error.clone()), || async {
+                    panic!("non-channel error must not open another connection")
+                })
+                .await;
+            assert_eq!(result, Err(error));
+        }
+        assert_eq!(
+            super::publisher_with_channel_fallback(Ok(7), || async {
+                panic!("working shared channel must be reused")
+            })
+            .await
+            .unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn sftp_cache_lanes_isolate_bulk_from_browse_and_preserve_reuse() {
+        let session = cache_test_session("target");
+        let execution =
+            build_ssh_command_execution(&session, &[], "true".to_string(), &CacheTestSecrets)
+                .unwrap();
+        let browse = SftpCacheLane::Browse.cache_key(&execution);
+        let bulk = SftpCacheLane::BulkTransfer.cache_key(&execution);
+        assert_ne!(browse, bulk);
+        assert_eq!(browse, SftpCacheLane::Browse.cache_key(&execution));
+        assert_eq!(bulk, SftpCacheLane::BulkTransfer.cache_key(&execution));
+    }
+
+    #[test]
+    fn sftp_cache_lanes_track_jump_configuration_and_credential_invalidation() {
+        let mut target = cache_test_session("target");
+        target.ssh_options = Some(SshOptions {
+            jump_hosts: vec!["jump".to_string()],
+            ..SshOptions::default()
+        });
+        let jump = cache_test_session("jump");
+        let build = |jump: &SavedSession| {
+            build_ssh_command_execution(
+                &target,
+                std::slice::from_ref(jump),
+                "true".to_string(),
+                &CacheTestSecrets,
+            )
+            .unwrap()
+        };
+        let execution = build(&jump);
+        let mut changed_host = jump.clone();
+        changed_host.host = "other.example.test".to_string();
+        let mut changed_version = jump.clone();
+        changed_version.updated_at_ms += 1;
+        let mut changed_credential = jump.clone();
+        changed_credential.credential_ref = Some("credential:new-jump".to_string());
+
+        for lane in [SftpCacheLane::Browse, SftpCacheLane::BulkTransfer] {
+            let key = lane.cache_key(&execution);
+            for changed in [&changed_host, &changed_version, &changed_credential] {
+                assert_ne!(key, lane.cache_key(&build(changed)));
+            }
+        }
+        let metadata = SftpSessionMetadata::from_execution(&execution);
+        assert!(metadata.matches_session_id("target"));
+        assert!(metadata.matches_session_id("jump"));
+        assert!(metadata.matches_credential_ref("credential:target"));
+        assert!(metadata.matches_credential_ref("credential:jump"));
+    }
+
+    #[test]
+    fn retries_only_transient_ssh_and_sftp_directory_errors() {
+        assert!(should_retry_sftp_list_error(&AppError::ssh("connection reset")));
+        assert!(should_retry_sftp_list_error(&AppError::sftp("channel closed")));
+        for error in [
+            AppError::credential("invalid password"),
+            AppError::validation("invalid path"),
+            AppError::sftp("permission denied"),
+        ] {
+            assert!(!should_retry_sftp_list_error(&error));
+        }
+    }
+
+    #[test]
+    fn retries_only_closed_or_reset_cached_transfer_sessions() {
+        for message in [
+            "session closed",
+            "session is closed",
+            "channel closed",
+            "channel is closed",
+            "connection closed",
+            "connection reset by peer",
+            "connection timed out (os error 10060)",
+            "unexpected EOF",
+            "broken pipe",
+        ] {
+            assert!(should_retry_cached_transfer_session_error(&AppError::sftp(
+                message
+            )));
+        }
+        assert!(should_retry_cached_transfer_session_error(&AppError::ssh(
+            "由于目标计算机积极拒绝，无法连接。 (os error 10061)",
+        )));
+        for error in [
+            AppError::sftp("permission denied"),
+            AppError::credential("invalid password"),
+        ] {
+            assert!(!should_retry_cached_transfer_session_error(&error));
+        }
+    }
+
+    #[test]
+    fn retries_only_refused_or_timed_out_transfer_connections() {
+        for message in [
+            "由于目标计算机积极拒绝，无法连接。 (os error 10061)",
+            "由于连接方在一段时间后没有正确答复，连接尝试失败。 (os error 10060)",
+            "Connection refused",
+            "connection timed out",
+        ] {
+            assert!(should_retry_transfer_connect_error(&AppError::ssh(message)));
+        }
+        for error in [
+            AppError::ssh("authentication failed"),
+            AppError::credential("invalid password"),
+        ] {
+            assert!(!should_retry_transfer_connect_error(&error));
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_refused_transfer_connection_until_success() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let result = retry_transfer_connection(None, 5, Duration::ZERO, {
+            let attempts = Arc::clone(&attempts);
+            move || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt < 2 {
+                        Err(AppError::ssh("connection refused"))
+                    } else {
+                        Ok("connected")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("third connection attempt should succeed");
+
+        assert_eq!(result, "connected");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn retries_timed_out_transfer_connection_until_success() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let result = retry_transfer_connection(None, 3, Duration::ZERO, {
+            let attempts = Arc::clone(&attempts);
+            move || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        Err(AppError::ssh("connection timed out (os error 10060)"))
+                    } else {
+                        Ok("connected")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("second connection attempt should succeed");
+
+        assert_eq!(result, "connected");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_non_transient_transfer_connection_error() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let error = retry_transfer_connection(None, 5, Duration::ZERO, {
+            let attempts = Arc::clone(&attempts);
+            move || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(AppError::credential("invalid password")) }
+            }
+        })
+        .await
+        .expect_err("credential error should fail immediately");
+
+        assert!(matches!(error, AppError::Credential(_)));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bulk_transfer_config_uses_a_large_sftp_request_window() {
+        let config = bulk_transfer_sftp_config();
+        assert_eq!(config.max_concurrent_writes, SFTP_MAX_INFLIGHT_REQUESTS);
+        assert_eq!(config.max_concurrent_writes, 64);
+    }
+
+    #[tokio::test]
+    async fn pipelined_writer_preserves_pause_resume_and_cancel() {
+        let control = TransferRunControl::new();
+        let mut output = tokio::io::sink();
+        let mut updates = Vec::new();
+        let mut on_progress = |update: TransferProgressUpdate| {
+            updates.push(update.transferred_bytes);
+            Ok(())
+        };
+
+        control.pause();
+        let mut writer = TransferProgressWriter::new(
+            &mut output,
+            0,
+            Some(&control),
+            &mut on_progress,
+            Arc::new(StdMutex::new(std::time::Instant::now())),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), writer.write_all(b"abc"))
+                .await
+                .is_err()
+        );
+
+        control.resume();
+        writer.write_all(b"abc").await.expect("transfer resumes");
+        control.cancel();
+        let error = writer
+            .write_all(b"d")
+            .await
+            .expect_err("cancelled transfer stops before another write");
+        assert_eq!(error.kind(), ErrorKind::Interrupted);
+        drop(writer);
+        assert_eq!(updates, vec![3]);
+    }
+
+    #[tokio::test]
+    async fn stalled_transfer_can_be_cancelled_without_waiting_for_timeout() {
+        let control = TransferRunControl::new();
+        let cancel = control.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel.cancel();
+        });
+
+        let error = await_transfer_io(
+            std::future::pending::<AppResult<()>>(),
+            Some(&control),
+            Arc::new(StdMutex::new(std::time::Instant::now())),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("cancel should interrupt stalled remote I/O");
+
+        assert!(error.to_string().contains("取消"));
+    }
+
+    #[tokio::test]
+    async fn stalled_transfer_fails_after_inactivity_timeout() {
+        let error = await_transfer_io(
+            std::future::pending::<AppResult<()>>(),
+            None,
+            Arc::new(StdMutex::new(std::time::Instant::now())),
+            Duration::from_millis(10),
+        )
+        .await
+        .expect_err("stalled remote I/O should time out");
+
+        assert!(error.to_string().contains("长时间无响应"));
+    }
+
+    #[tokio::test]
+    async fn renames_and_deletes_local_files_and_directories() {
+        let root =
+            std::env::temp_dir().join(format!("zterm-local-file-ops-{}", uuid::Uuid::new_v4()));
+        let original = root.join("original.txt");
+        let renamed = root.join("renamed.txt");
+        let directory = root.join("nested");
+        tokio::fs::create_dir_all(&directory).await.unwrap();
+        tokio::fs::write(&original, b"data").await.unwrap();
+        tokio::fs::write(directory.join("child.txt"), b"data")
+            .await
+            .unwrap();
+
+        rename_local_path(&original.to_string_lossy(), &renamed.to_string_lossy())
+            .await
+            .expect("rename local file");
+        assert!(!original.exists());
+        assert!(renamed.exists());
+
+        delete_local_path(&renamed.to_string_lossy(), false)
+            .await
+            .expect("delete local file");
+        assert!(!renamed.exists());
+        assert!(delete_local_path(&directory.to_string_lossy(), false)
+            .await
+            .is_err());
+        delete_local_path(&directory.to_string_lossy(), true)
+            .await
+            .expect("delete local directory recursively");
+        assert!(!directory.exists());
+
+        tokio::fs::remove_dir(root).await.expect("remove test root");
+    }
+
+    #[test]
+    fn rejects_local_root_paths() {
+        #[cfg(windows)]
+        let root = r"C:\";
+        #[cfg(not(windows))]
+        let root = "/";
+        assert!(validate_destructive_local_path(root).is_err());
+        assert!(validate_destructive_local_path("relative/file.txt").is_err());
+    }
+
+    #[tokio::test]
+    async fn batched_conflict_check_reads_each_parent_directory_once_and_falls_back_on_denied() {
+        #[derive(Clone, Default)]
+        struct BatchCheckServer {
+            dirs: Arc<StdMutex<HashMap<String, Vec<String>>>>,
+            denied_dirs: Arc<StdMutex<HashSet<String>>>,
+            existing_paths: Arc<StdMutex<HashSet<String>>>,
+            opendir_calls: Arc<AtomicUsize>,
+            stat_calls: Arc<AtomicUsize>,
+            dir_cursors: Arc<StdMutex<HashMap<String, bool>>>,
+        }
+
+        impl russh_sftp::server::Handler for BatchCheckServer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+                self.opendir_calls.fetch_add(1, Ordering::SeqCst);
+                if self.denied_dirs.lock().unwrap().contains(&path) {
+                    return Err(StatusCode::PermissionDenied);
+                }
+                if !self.dirs.lock().unwrap().contains_key(&path) {
+                    return Err(StatusCode::NoSuchFile);
+                }
+                let handle = format!("dir:{id}:{path}");
+                self.dir_cursors.lock().unwrap().insert(handle.clone(), false);
+                Ok(Handle { id, handle })
+            }
+            async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+                let mut cursors = self.dir_cursors.lock().unwrap();
+                let consumed = cursors.get_mut(&handle).ok_or(StatusCode::Failure)?;
+                if *consumed {
+                    return Err(StatusCode::Eof);
+                }
+                *consumed = true;
+                let path = handle.splitn(3, ':').nth(2).unwrap_or("");
+                let names = self.dirs.lock().unwrap().get(path).cloned().unwrap_or_default();
+                Ok(Name {
+                    id,
+                    files: names.into_iter().map(File::dummy).collect(),
+                })
+            }
+            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat_calls.fetch_add(1, Ordering::SeqCst);
+                if self.existing_paths.lock().unwrap().contains(&path) {
+                    Ok(Attrs {
+                        id,
+                        attrs: FileAttributes::default(),
+                    })
+                } else {
+                    Err(StatusCode::NoSuchFile)
+                }
+            }
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat(id, path).await
+            }
+            async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+                self.dir_cursors.lock().unwrap().remove(&handle);
+                Ok(ok_status(id))
+            }
+        }
+
+        let server = BatchCheckServer::default();
+        {
+            let mut dirs = server.dirs.lock().unwrap();
+            dirs.insert("/dir_a".into(), vec!["a0.txt".into(), "a2.txt".into()]);
+            dirs.insert("/dir_b".into(), vec!["b1.txt".into()]);
+        }
+        server.denied_dirs.lock().unwrap().insert("/secret".into());
+        server
+            .existing_paths
+            .lock()
+            .unwrap()
+            .insert("/secret/hidden.txt".into());
+
+        let sftp = spawn_sftp(server.clone(), false).await;
+        let paths = [
+            "/dir_a/a0.txt",
+            "/dir_a/a1.txt",
+            "/dir_a/a2.txt",
+            "/dir_b/b0.txt",
+            "/dir_b/b1.txt",
+            "/missing_dir/x.txt",
+            "/missing_dir/y.txt",
+            "/secret/hidden.txt",
+            "/secret/absent.txt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+
+        let results = super::check_remote_paths_exist_batched(&sftp, &paths)
+            .await
+            .expect("batched check should succeed");
+
+        assert_eq!(
+            results,
+            vec![true, false, true, false, true, false, false, true, false]
+        );
+        assert_eq!(server.opendir_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 2);
+        sftp.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_remote_dir_creation_skips_already_verified_ancestors() {
+        #[derive(Clone, Default)]
+        struct DirServer {
+            dirs: Arc<StdMutex<HashSet<String>>>,
+            stat_calls: Arc<AtomicUsize>,
+            mkdir_calls: Arc<AtomicUsize>,
+        }
+
+        impl russh_sftp::server::Handler for DirServer {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat_calls.fetch_add(1, Ordering::SeqCst);
+                if self.dirs.lock().unwrap().contains(&path) {
+                    Ok(Attrs {
+                        id,
+                        attrs: FileAttributes::default(),
+                    })
+                } else {
+                    Err(StatusCode::NoSuchFile)
+                }
+            }
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat(id, path).await
+            }
+            async fn mkdir(
+                &mut self,
+                id: u32,
+                path: String,
+                _: FileAttributes,
+            ) -> Result<Status, Self::Error> {
+                self.mkdir_calls.fetch_add(1, Ordering::SeqCst);
+                self.dirs.lock().unwrap().insert(path);
+                Ok(ok_status(id))
+            }
+        }
+
+        let server = DirServer::default();
+        let sftp = spawn_sftp(server.clone(), false).await;
+
+        let mut created = HashSet::new();
+        super::create_remote_dir_all_cached(&sftp, "/a/b/c", &mut created)
+            .await
+            .unwrap();
+        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 3);
+
+        super::create_remote_dir_all_cached(&sftp, "/a/b/c", &mut created)
+            .await
+            .unwrap();
+        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 3);
+
+        super::create_remote_dir_all_cached(&sftp, "/a/b/d", &mut created)
+            .await
+            .unwrap();
+        assert_eq!(server.stat_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 4);
+        sftp.close().await.unwrap();
+    }
+
+    #[test]
+    fn sftp_fresh_session_skips_liveness_probe_within_ten_seconds() {
+        let used_at = std::time::Instant::now();
+        assert!(super::should_skip_sftp_liveness_probe(
+            used_at,
+            used_at + Duration::from_secs(9)
+        ));
+        assert!(!super::should_skip_sftp_liveness_probe(
+            used_at,
+            used_at + Duration::from_secs(10)
+        ));
+        assert!(!super::should_skip_sftp_liveness_probe(
+            used_at,
+            used_at + Duration::from_secs(30)
+        ));
+    }
+
+    #[tokio::test]
+    async fn parallel_directory_upload_and_download_preserve_contents_progress_and_publish_safety() {
+        #[derive(Clone, Default)]
+        struct MemSftpState {
+            files: Arc<StdMutex<HashMap<String, Vec<u8>>>>,
+            handles: Arc<StdMutex<HashMap<String, String>>>,
+            next_handle: Arc<AtomicUsize>,
+        }
+
+        impl MemSftpState {
+            fn handle_path(&self, handle: &str) -> Result<String, StatusCode> {
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .get(handle)
+                    .cloned()
+                    .ok_or(StatusCode::Failure)
+            }
+        }
+
+        impl russh_sftp::server::Handler for MemSftpState {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn init(
+                &mut self,
+                version: u32,
+                _extensions: HashMap<String, String>,
+            ) -> Result<Version, Self::Error> {
+                Ok(Version {
+                    version,
+                    extensions: HashMap::from([(
+                        "posix-rename@openssh.com".to_string(),
+                        "1".to_string(),
+                    )]),
+                })
+            }
+            async fn open(
+                &mut self,
+                id: u32,
+                filename: String,
+                pflags: OpenFlags,
+                _attrs: FileAttributes,
+            ) -> Result<Handle, Self::Error> {
+                let mut files = self.files.lock().unwrap();
+                if pflags.contains(OpenFlags::CREATE) && pflags.contains(OpenFlags::EXCLUDE) {
+                    if files.contains_key(&filename) {
+                        return Err(StatusCode::Failure);
+                    }
+                    files.insert(filename.clone(), Vec::new());
+                } else if !files.contains_key(&filename) {
+                    return Err(StatusCode::NoSuchFile);
+                }
+                let handle = format!("h-{}", self.next_handle.fetch_add(1, Ordering::SeqCst));
+                self.handles.lock().unwrap().insert(handle.clone(), filename);
+                Ok(Handle { id, handle })
+            }
+            async fn read(
+                &mut self,
+                id: u32,
+                handle: String,
+                offset: u64,
+                len: u32,
+            ) -> Result<Data, Self::Error> {
+                let path = self.handle_path(&handle)?;
+                let files = self.files.lock().unwrap();
+                let data = files.get(&path).ok_or(StatusCode::NoSuchFile)?;
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                if start >= data.len() {
+                    return Err(StatusCode::Eof);
+                }
+                let end = start.saturating_add(len as usize).min(data.len());
+                Ok(Data {
+                    id,
+                    data: data[start..end].to_vec(),
+                })
+            }
+            async fn write(
+                &mut self,
+                id: u32,
+                handle: String,
+                offset: u64,
+                data: Vec<u8>,
+            ) -> Result<Status, Self::Error> {
+                let path = self.handle_path(&handle)?;
+                let mut files = self.files.lock().unwrap();
+                let buf = files.get_mut(&path).ok_or(StatusCode::NoSuchFile)?;
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                let end = start + data.len();
+                if buf.len() < end {
+                    buf.resize(end, 0);
+                }
+                buf[start..end].copy_from_slice(&data);
+                Ok(ok_status(id))
+            }
+            async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                let files = self.files.lock().unwrap();
+                let data = files.get(&path).ok_or(StatusCode::NoSuchFile)?;
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        size: Some(data.len() as u64),
+                        permissions: Some(0o100644),
+                        mtime: Some(1_700_000_000),
+                        ..FileAttributes::empty()
+                    },
+                })
+            }
+            async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                self.stat(id, path).await
+            }
+            async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+                let path = self.handle_path(&handle)?;
+                self.stat(id, path).await
+            }
+            async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+                self.handles.lock().unwrap().remove(&handle);
+                Ok(ok_status(id))
+            }
+            async fn extended(
+                &mut self,
+                id: u32,
+                request: String,
+                data: Vec<u8>,
+            ) -> Result<Packet, Self::Error> {
+                if request != "posix-rename@openssh.com" || data.len() < 8 {
+                    return Err(StatusCode::OpUnsupported);
+                }
+                let src_len = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+                let src = String::from_utf8(data[4..4 + src_len].to_vec())
+                    .map_err(|_| StatusCode::BadMessage)?;
+                let dst_off = 4 + src_len;
+                let dst_len =
+                    u32::from_be_bytes(data[dst_off..dst_off + 4].try_into().unwrap()) as usize;
+                let dst = String::from_utf8(data[dst_off + 4..dst_off + 4 + dst_len].to_vec())
+                    .map_err(|_| StatusCode::BadMessage)?;
+                let mut files = self.files.lock().unwrap();
+                let content = files.remove(&src).ok_or(StatusCode::NoSuchFile)?;
+                files.insert(dst, content);
+                Ok(Packet::Status(ok_status(id)))
+            }
+        }
+
+        let server = MemSftpState::default();
+        let mut sessions = Vec::new();
+        for _ in 0..4 {
+            sessions.push(spawn_sftp(server.clone(), true).await);
+        }
+        let (pub_client, pub_peer) = tokio::io::duplex(65536);
+        russh_sftp::server::run(pub_peer, server.clone()).await;
+        let raw_pub = russh_sftp::client::RawSftpSession::new(pub_client);
+        let _ = raw_pub.init().await.unwrap();
+        let publisher = RemotePublisher::for_test(raw_pub, true);
+
+        let root = std::env::temp_dir().join(format!(
+            "zterm-parallel-sftp-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let (src_dir, dst_dir) = (root.join("src"), root.join("dst"));
+        tokio::fs::create_dir_all(&src_dir).await.unwrap();
+        tokio::fs::create_dir_all(&dst_dir).await.unwrap();
+
+        let mut upload_files = Vec::new();
+        let mut download_files = Vec::new();
+        let mut expected_total = 0_u64;
+        for index in 0..8usize {
+            let payload = format!("file-{index}-").repeat(512 + index * 37).into_bytes();
+            expected_total += payload.len() as u64;
+            let local_src = src_dir.join(format!("item-{index}.dat"));
+            tokio::fs::write(&local_src, &payload).await.unwrap();
+            let remote_path = format!("/remote/item-{index}.dat");
+            upload_files.push((local_src, remote_path.clone()));
+            download_files.push((remote_path, dst_dir.join(format!("item-{index}.dat"))));
+        }
+
+        let created_dirs = HashSet::from(["/remote".to_string()]);
+        let sftp_refs: Vec<&RusshSftpSession> = sessions.iter().collect();
+        let control = TransferRunControl::new();
+
+        let mut upload_progress_points = Vec::new();
+        let uploaded = super::upload_directory_files_parallel(
+            &sftp_refs,
+            &publisher,
+            &upload_files,
+            TransferConflictPolicy::Overwrite,
+            0,
+            Some(&control),
+            &created_dirs,
+            &mut |update| {
+                upload_progress_points.push(update.transferred_bytes);
+                Ok(())
+            },
+        )
+        .await
+        .expect("parallel directory upload must succeed");
+        assert_eq!(uploaded, expected_total);
+        assert!(upload_progress_points.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(upload_progress_points.last().copied(), Some(expected_total));
+
+        let mut download_progress_points = Vec::new();
+        let downloaded = super::download_directory_files_parallel(
+            &sftp_refs,
+            &download_files,
+            Some(expected_total),
+            TransferConflictPolicy::Overwrite,
+            0,
+            Some(&control),
+            &mut |update| {
+                download_progress_points.push(update.transferred_bytes);
+                Ok(())
+            },
+        )
+        .await
+        .expect("parallel directory download must succeed");
+        assert_eq!(downloaded, expected_total);
+        assert!(download_progress_points.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(
+            download_progress_points.last().copied(),
+            Some(expected_total)
+        );
+
+        for ((src, _), (_, dst)) in upload_files.iter().zip(download_files.iter()) {
+            assert_eq!(
+                tokio::fs::read(dst).await.unwrap(),
+                tokio::fs::read(src).await.unwrap()
+            );
+        }
+
+        for session in sessions {
+            let _ = session.close().await;
+        }
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
 }
