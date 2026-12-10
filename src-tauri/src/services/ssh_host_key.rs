@@ -105,7 +105,10 @@ fn verify_server_key_at_path(
                 })
             });
             if cache_hit {
-                matching_host_keys(&cache.as_ref().expect("checked cache hit").entries, &host_port)
+                matching_host_keys(
+                    &cache.as_ref().expect("checked cache hit").entries,
+                    &host_port,
+                )
             } else {
                 let before = read_known_hosts(path)?;
                 // Match the parsed snapshot itself. russh's legacy file reader skips some

@@ -1005,10 +1005,7 @@ mod tests {
                 channel: ChannelId,
                 session: &mut server::Session,
             ) -> Result<(), Self::Error> {
-                let input = self
-                    .channel_inputs
-                    .remove(&channel)
-                    .unwrap_or_default();
+                let input = self.channel_inputs.remove(&channel).unwrap_or_default();
                 let script = String::from_utf8_lossy(&input).trim().to_string();
                 let handle = session.handle();
                 let barrier = Arc::clone(&self.barrier);
@@ -1016,7 +1013,9 @@ mod tests {
                     if script == "wait" {
                         barrier.wait().await;
                     }
-                    let _ = handle.data(channel, format!("done:{script}\n").into_bytes()).await;
+                    let _ = handle
+                        .data(channel, format!("done:{script}\n").into_bytes())
+                        .await;
                     let _ = handle.exit_status_request(channel, 0).await;
                     let _ = handle.eof(channel).await;
                     let _ = handle.close(channel).await;

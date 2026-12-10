@@ -384,7 +384,8 @@ fn secret_value_present(value: &Value) -> bool {
 
 fn is_plain_secret_key(key: &str) -> bool {
     let normalized = key.to_ascii_lowercase();
-    if normalized.ends_with("_ref") || matches!(normalized.as_str(), "credential_ref" | "api_key_ref")
+    if normalized.ends_with("_ref")
+        || matches!(normalized.as_str(), "credential_ref" | "api_key_ref")
     {
         return false;
     }
@@ -623,9 +624,7 @@ fn readable_terminal_output(output: &str, command: &str) -> Option<String> {
         .lines()
         .map(str::trim)
         .filter(|line| {
-            !line.is_empty()
-                && !command_lines.contains(line)
-                && !looks_like_shell_prompt(line)
+            !line.is_empty() && !command_lines.contains(line) && !looks_like_shell_prompt(line)
         })
         .collect::<Vec<_>>()
         .join("\n");

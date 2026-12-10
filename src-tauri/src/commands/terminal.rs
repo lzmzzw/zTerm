@@ -754,7 +754,8 @@ pub(crate) fn spawn_terminal_reader(
                                 );
                             }
                         }
-                        if !output_dispatcher.push(&runtime_session_id, String::new(), chunk.bytes) {
+                        if !output_dispatcher.push(&runtime_session_id, String::new(), chunk.bytes)
+                        {
                             output_stop_message =
                                 output_dispatcher.stop_reason(&runtime_session_id);
                             break;

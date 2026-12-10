@@ -478,7 +478,10 @@ mod tests {
         let mut batcher = TerminalOutputBatcher::default();
         batcher.push("raw".to_string(), String::new(), vec![0xe4, 0xb8], flow(9));
         let output = batcher.flush_runtime("raw").unwrap();
-        assert_eq!(output.payload, FlushedTerminalPayload::Raw(vec![0xe4, 0xb8]));
+        assert_eq!(
+            output.payload,
+            FlushedTerminalPayload::Raw(vec![0xe4, 0xb8])
+        );
         let raw_frame = output.to_binary_frame();
         assert_eq!(raw_frame[16], TERMINAL_BINARY_FRAME_FLAG_RAW);
         assert_eq!(&raw_frame[24..], &[0xe4, 0xb8]);
@@ -634,7 +637,12 @@ mod tests {
         let mut batcher = TerminalOutputBatcher::default();
 
         // Trailing '*' (0x2a) could be the start of a ZMODEM header split across reads.
-        batcher.push("star".to_string(), String::new(), b"prompt*".to_vec(), flow(1));
+        batcher.push(
+            "star".to_string(),
+            String::new(),
+            b"prompt*".to_vec(),
+            flow(1),
+        );
         let star_event = batcher
             .flush_runtime("star")
             .expect("trailing star should flush")

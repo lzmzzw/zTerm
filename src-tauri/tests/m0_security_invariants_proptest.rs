@@ -3,11 +3,7 @@
 // INV-09, INV-10, INV-11, INV-12, INV-13, INV-14, INV-07, INV-19, INV-22.
 mod common;
 
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashSet, path::PathBuf, sync::Arc};
 
 use proptest::prelude::*;
 use serde_json::{json, Value};
@@ -57,7 +53,11 @@ use zterm_lib::{
 struct NoopWriter;
 
 impl AiToolCommandWriter for NoopWriter {
-    fn write_terminal(&self, _runtime_session_id: &str, _data: &str) -> zterm_lib::error::AppResult<()> {
+    fn write_terminal(
+        &self,
+        _runtime_session_id: &str,
+        _data: &str,
+    ) -> zterm_lib::error::AppResult<()> {
         Ok(())
     }
 

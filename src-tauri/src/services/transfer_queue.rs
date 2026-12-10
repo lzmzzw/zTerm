@@ -1376,9 +1376,9 @@ where
                             .await
                     }
                 }
-                (TransferEndpointKind::Local, TransferEndpointKind::Local) => Err(
-                    AppError::validation("文件传输栏暂不支持本机到本机复制"),
-                ),
+                (TransferEndpointKind::Local, TransferEndpointKind::Local) => {
+                    Err(AppError::validation("文件传输栏暂不支持本机到本机复制"))
+                }
             }
         },
     )

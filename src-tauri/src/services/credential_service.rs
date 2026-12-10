@@ -305,8 +305,14 @@ mod tests {
             .unwrap();
         // Save populated the cache; repeated reads (even across clones) should hit memory.
         let cloned = service.clone();
-        assert_eq!(service.read_secret(&saved.credential_ref).unwrap(), "first-secret");
-        assert_eq!(cloned.read_secret(&saved.credential_ref).unwrap(), "first-secret");
+        assert_eq!(
+            service.read_secret(&saved.credential_ref).unwrap(),
+            "first-secret"
+        );
+        assert_eq!(
+            cloned.read_secret(&saved.credential_ref).unwrap(),
+            "first-secret"
+        );
         assert_eq!(backend.get_calls.load(Ordering::SeqCst), 0);
 
         // Fresh service starts with cold cache -> reads backend once, then hits cache.

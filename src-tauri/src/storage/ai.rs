@@ -174,8 +174,9 @@ pub fn list_ai_tool_pending(store: &SqliteStore) -> AppResult<Vec<AiToolPendingI
     let cutoff_ms = now_ms().saturating_sub(AI_TOOL_PENDING_TTL_MS);
     purge_expired_ai_tool_pending(store, cutoff_ms)?;
     store.with_connection(|connection| {
-        let mut statement =
-            connection.prepare(&format!("{AI_TOOL_PENDING_SELECT} order by created_at_ms desc"))?;
+        let mut statement = connection.prepare(&format!(
+            "{AI_TOOL_PENDING_SELECT} order by created_at_ms desc"
+        ))?;
         let records = statement
             .query_map([], |row| {
                 map_ai_tool_pending_state(connection, row).map(|(pending, _)| pending)

@@ -828,14 +828,57 @@ fn build_mcp_tool_catalog() -> Vec<McpToolDefinition> {
         ),
     ];
     for (id, title, description, risk_level, remote_desc) in [
-        ("ssh.upload", "SSH 上传", "基于已有 SSH 连接和认证，通过 SFTP 子系统上传本地文件或目录", RiskLevel::Medium, "上传目标远程路径"),
-        ("ssh.download", "SSH 下载", "基于已有 SSH 连接和认证，通过 SFTP 子系统下载远程文件或目录", RiskLevel::Low, "下载来源远程路径"),
-        ("sftp.upload", "SFTP 上传", "基于已有 SSH/SFTP 连接和认证上传本地文件或目录", RiskLevel::Medium, "上传目标远程路径"),
-        ("sftp.download", "SFTP 下载", "基于已有 SSH/SFTP 连接和认证下载远程文件或目录", RiskLevel::Low, "下载来源远程路径"),
-        ("ftp.upload", "FTP 上传", "基于已有 FTP 连接和认证上传本地文件或目录", RiskLevel::Medium, "上传目标远程路径"),
-        ("ftp.download", "FTP 下载", "基于已有 FTP 连接和认证下载远程文件或目录", RiskLevel::Low, "下载来源远程路径"),
+        (
+            "ssh.upload",
+            "SSH 上传",
+            "基于已有 SSH 连接和认证，通过 SFTP 子系统上传本地文件或目录",
+            RiskLevel::Medium,
+            "上传目标远程路径",
+        ),
+        (
+            "ssh.download",
+            "SSH 下载",
+            "基于已有 SSH 连接和认证，通过 SFTP 子系统下载远程文件或目录",
+            RiskLevel::Low,
+            "下载来源远程路径",
+        ),
+        (
+            "sftp.upload",
+            "SFTP 上传",
+            "基于已有 SSH/SFTP 连接和认证上传本地文件或目录",
+            RiskLevel::Medium,
+            "上传目标远程路径",
+        ),
+        (
+            "sftp.download",
+            "SFTP 下载",
+            "基于已有 SSH/SFTP 连接和认证下载远程文件或目录",
+            RiskLevel::Low,
+            "下载来源远程路径",
+        ),
+        (
+            "ftp.upload",
+            "FTP 上传",
+            "基于已有 FTP 连接和认证上传本地文件或目录",
+            RiskLevel::Medium,
+            "上传目标远程路径",
+        ),
+        (
+            "ftp.download",
+            "FTP 下载",
+            "基于已有 FTP 连接和认证下载远程文件或目录",
+            RiskLevel::Low,
+            "下载来源远程路径",
+        ),
     ] {
-        tools.push(mcp_tool(id, title, description, risk_level, false, file_transfer_schema(remote_desc)));
+        tools.push(mcp_tool(
+            id,
+            title,
+            description,
+            risk_level,
+            false,
+            file_transfer_schema(remote_desc),
+        ));
     }
     tools.push(mcp_tool(
         "transfer.list",
@@ -1378,18 +1421,29 @@ fn prepare_agent_tool_arguments(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| (-32602, "terminal.open requires saved_session_id".to_string()))?;
-            let session =
-                get_session(store, saved_session_id).map_err(|error| (-32602, error.to_string()))?;
+                .ok_or_else(|| {
+                    (
+                        -32602,
+                        "terminal.open requires saved_session_id".to_string(),
+                    )
+                })?;
+            let session = get_session(store, saved_session_id)
+                .map_err(|error| (-32602, error.to_string()))?;
             if session.session_type != SessionType::Ssh {
-                return Err((-32602, "zTerm 侧栏只能为已保存 SSH 连接打开可见终端".to_string()));
+                return Err((
+                    -32602,
+                    "zTerm 侧栏只能为已保存 SSH 连接打开可见终端".to_string(),
+                ));
             }
             let placement = object
                 .get("placement")
                 .and_then(Value::as_str)
                 .unwrap_or("tab")
                 .to_string();
-            if !matches!(placement.as_str(), "tab" | "split_horizontal" | "split_vertical") {
+            if !matches!(
+                placement.as_str(),
+                "tab" | "split_horizontal" | "split_vertical"
+            ) {
                 return Err((-32602, "terminal.open placement 无效".to_string()));
             }
             object.insert("placement".to_string(), Value::String(placement));

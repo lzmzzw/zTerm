@@ -164,10 +164,7 @@ pub struct RdpOptions {
     pub fullscreen: bool,
 }
 
-pub fn effective_rdp_username(
-    username: &str,
-    options: Option<&RdpOptions>,
-) -> Option<String> {
+pub fn effective_rdp_username(username: &str, options: Option<&RdpOptions>) -> Option<String> {
     let username = username.trim();
     if username.is_empty() {
         return None;

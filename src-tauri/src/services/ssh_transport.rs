@@ -24,10 +24,8 @@ use crate::{
     error::{AppError, AppResult},
     models::session::{AuthMode, SavedSession, SessionType},
     services::{
-        ssh_command_service::SshCommandSecretResolver,
-        ssh_host_key::VerifiedHostKey,
-        ssh_native_proxy::spawn_target_stream,
-        ssh_native_tunnels::ForwardedTcpip,
+        ssh_command_service::SshCommandSecretResolver, ssh_host_key::VerifiedHostKey,
+        ssh_native_proxy::spawn_target_stream, ssh_native_tunnels::ForwardedTcpip,
     },
     validation::required_text,
 };

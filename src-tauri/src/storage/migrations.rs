@@ -8,8 +8,7 @@ const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub fn run_migrations(connection: &mut Connection) -> AppResult<()> {
     connection.execute_batch("pragma foreign_keys = on; pragma secure_delete = on;")?;
-    let user_version: i64 =
-        connection.query_row("pragma user_version", [], |row| row.get(0))?;
+    let user_version: i64 = connection.query_row("pragma user_version", [], |row| row.get(0))?;
     if user_version >= CURRENT_SCHEMA_VERSION {
         return Ok(());
     }

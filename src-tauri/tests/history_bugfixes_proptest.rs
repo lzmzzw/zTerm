@@ -26,8 +26,7 @@ use zterm_lib::{
         transfer_resume::{binding, valid_manifest},
     },
     storage::{
-        history::search_command_history,
-        sqlite::SqliteStore,
+        history::search_command_history, sqlite::SqliteStore,
         transfer_resume::TransferResumeManifest,
     },
 };

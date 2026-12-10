@@ -26,8 +26,13 @@ impl JsonKvRepo {
         &self,
         connection: &Connection,
     ) -> AppResult<Option<T>> {
-        let sql = format!("select {} from {} where id = 1", self.json_column, self.table);
-        let raw: Option<String> = connection.query_row(&sql, [], |row| row.get(0)).optional()?;
+        let sql = format!(
+            "select {} from {} where id = 1",
+            self.json_column, self.table
+        );
+        let raw: Option<String> = connection
+            .query_row(&sql, [], |row| row.get(0))
+            .optional()?;
         raw.map(|value| {
             serde_json::from_str::<T>(&value).map_err(|error| AppError::storage(error.to_string()))
         })

@@ -142,7 +142,9 @@ where
     }
 
     #[cfg(test)]
-    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, HashMap<K, TtlCacheEntry<V>>>> {
+    fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, HashMap<K, TtlCacheEntry<V>>>> {
         self.entries.lock()
     }
 
@@ -458,11 +460,9 @@ impl CommandCompletionService {
         app: Option<AppHandle>,
         saved_session_id: String,
     ) {
-        let Ok((session, all_sessions, route)) = self.prepare_remote_route(
-            store.as_ref(),
-            external_launch.as_ref(),
-            &saved_session_id,
-        ) else {
+        let Ok((session, all_sessions, route)) =
+            self.prepare_remote_route(store.as_ref(), external_launch.as_ref(), &saved_session_id)
+        else {
             self.inner.refresh.invalidate(&saved_session_id);
             return;
         };
@@ -923,7 +923,12 @@ impl CommandCompletionService {
             return Ok(());
         }
 
-        let posix = || POSIX_BUILTINS.iter().map(|cmd| (*cmd).to_string()).collect::<Vec<_>>();
+        let posix = || {
+            POSIX_BUILTINS
+                .iter()
+                .map(|cmd| (*cmd).to_string())
+                .collect::<Vec<_>>()
+        };
         let commands = match context.kind {
             RuntimeSessionKind::Local => self.local_commands()?,
             RuntimeSessionKind::Ssh => {
@@ -1044,7 +1049,12 @@ impl CommandCompletionService {
                     end: request.cursor,
                 },
                 score: (0.88 + recency_bonus(index)).min(0.99),
-                source_label: if local { "本机路径" } else { "远端路径" }.to_string(),
+                source_label: if local {
+                    "本机路径"
+                } else {
+                    "远端路径"
+                }
+                .to_string(),
             });
         }
         Ok(())
@@ -1418,7 +1428,14 @@ mod tests {
                 40,
             ),
         ] {
-            insert_history(store.as_ref(), scope_id, runtime_id, command, None, started_at_ms);
+            insert_history(
+                store.as_ref(),
+                scope_id,
+                runtime_id,
+                command,
+                None,
+                started_at_ms,
+            );
         }
 
         let service = CommandCompletionService::new();
@@ -1467,7 +1484,14 @@ mod tests {
                 100 + index,
             );
         }
-        insert_history(&store, "current", "runtime-prefix", "ZCUSTOM uppercase", None, 1000);
+        insert_history(
+            &store,
+            "current",
+            "runtime-prefix",
+            "ZCUSTOM uppercase",
+            None,
+            1000,
+        );
         let service = CommandCompletionService::new();
         service.register_runtime(
             "runtime-prefix",
@@ -1558,7 +1582,13 @@ mod tests {
         assert!(!service.remote_cache_is_fresh("session"));
         assert!(!service.remote_path_cache_is_fresh(&path_key));
         assert_eq!(service.remote_commands("session").unwrap(), vec!["example"]);
-        assert_eq!(service.remote_path_entries("session", "/tmp").unwrap().len(), 1);
+        assert_eq!(
+            service
+                .remote_path_entries("session", "/tmp")
+                .unwrap()
+                .len(),
+            1
+        );
         service
             .inner
             .remote_paths
@@ -1567,14 +1597,20 @@ mod tests {
             .get_mut(&path_key)
             .unwrap()
             .stale_until = std::time::Instant::now();
-        assert!(service.remote_path_entries("session", "/tmp").unwrap().is_empty());
+        assert!(service
+            .remote_path_entries("session", "/tmp")
+            .unwrap()
+            .is_empty());
         let current = service
             .inner
             .refresh
             .bind("session", "route2".into())
             .unwrap();
         assert!(service.remote_commands("session").unwrap().is_empty());
-        assert!(service.remote_path_entries("session", "/tmp").unwrap().is_empty());
+        assert!(service
+            .remote_path_entries("session", "/tmp")
+            .unwrap()
+            .is_empty());
         assert!(!service
             .inner
             .refresh
@@ -1625,7 +1661,9 @@ mod tests {
         });
         let target = save_session(&store, target_draft).unwrap();
         let service = CommandCompletionService::new();
-        let (_, _, old_route) = service.prepare_remote_route(&store, None, &target.id).unwrap();
+        let (_, _, old_route) = service
+            .prepare_remote_route(&store, None, &target.id)
+            .unwrap();
         let mut changed_jump = ssh_draft("jump");
         changed_jump.id = Some(jump.id);
         changed_jump.host = "changed.invalid".into();
@@ -1635,7 +1673,9 @@ mod tests {
             .inner
             .refresh
             .publish(&old_route, || panic!("old jump route")));
-        let (_, _, new_route) = service.prepare_remote_route(&store, None, &target.id).unwrap();
+        let (_, _, new_route) = service
+            .prepare_remote_route(&store, None, &target.id)
+            .unwrap();
         assert!(service.route_still_current(&store, None, &target.id, &new_route));
         let mut changed_target = ssh_draft("target");
         changed_target.id = Some(target.id.clone());
@@ -1647,14 +1687,38 @@ mod tests {
     #[test]
     fn command_completion_deduplicates_remote_refresh_inflight_by_session() {
         let service = CommandCompletionService::new();
-        let first = service.inner.refresh.bind("session-1", "route1".into()).unwrap();
-        let second = service.inner.refresh.bind("session-2", "route2".into()).unwrap();
-        let mut probe = service.inner.refresh.start(&first, "host1", "commands").unwrap();
-        assert!(service.inner.refresh.start(&first, "host1", "commands").is_none());
-        assert!(service.inner.refresh.start(&second, "host2", "commands").is_some());
+        let first = service
+            .inner
+            .refresh
+            .bind("session-1", "route1".into())
+            .unwrap();
+        let second = service
+            .inner
+            .refresh
+            .bind("session-2", "route2".into())
+            .unwrap();
+        let mut probe = service
+            .inner
+            .refresh
+            .start(&first, "host1", "commands")
+            .unwrap();
+        assert!(service
+            .inner
+            .refresh
+            .start(&first, "host1", "commands")
+            .is_none());
+        assert!(service
+            .inner
+            .refresh
+            .start(&second, "host2", "commands")
+            .is_some());
         probe.succeeded();
         drop(probe);
-        assert!(service.inner.refresh.start(&first, "host1", "commands").is_some());
+        assert!(service
+            .inner
+            .refresh
+            .start(&first, "host1", "commands")
+            .is_some());
     }
 
     #[test]
@@ -1702,7 +1766,10 @@ mod tests {
             path_query("tar --directory=sr", Some("/srv"), false).expect("tar directory");
         assert_eq!(tar_directory.entry_filter, PathEntryFilter::Directories);
         assert_eq!(tar_directory.name_prefix, "sr");
-        assert_eq!(tar_directory.token_start, "tar --directory=".chars().count());
+        assert_eq!(
+            tar_directory.token_start,
+            "tar --directory=".chars().count()
+        );
 
         assert_eq!(
             path_query("zip ar", Some("/srv"), false)
@@ -1777,7 +1844,14 @@ mod tests {
             ],
         );
 
-        let cd = suggest_req(&service, store.as_ref(), "runtime-a", "cd lo", 8, Some("/srv"));
+        let cd = suggest_req(
+            &service,
+            store.as_ref(),
+            "runtime-a",
+            "cd lo",
+            8,
+            Some("/srv"),
+        );
         assert!(has_replacement(&cd, "cd logs/"));
         assert!(!cd.iter().any(|c| c.replacement_text.contains("local.txt")));
 
@@ -1785,17 +1859,37 @@ mod tests {
             ("cat lo", "cat logs/", "cat local.txt"),
             ("less lo", "less logs/", "less local.txt"),
         ] {
-            let results = suggest_req(&service, store.as_ref(), "runtime-a", input, 8, Some("/srv"));
+            let results = suggest_req(
+                &service,
+                store.as_ref(),
+                "runtime-a",
+                input,
+                8,
+                Some("/srv"),
+            );
             assert!(has_replacement(&results, expected_dir));
             assert!(has_replacement(&results, expected_file));
         }
 
-        let mkdir = suggest_req(&service, store.as_ref(), "runtime-a", "mkdir lo", 8, Some("/srv"));
+        let mkdir = suggest_req(
+            &service,
+            store.as_ref(),
+            "runtime-a",
+            "mkdir lo",
+            8,
+            Some("/srv"),
+        );
         assert_eq!(mkdir.len(), 1);
         assert_eq!(mkdir[0].replacement_text, "mkdir logs/");
 
-        let closed_quote =
-            suggest_req(&service, store.as_ref(), "runtime-a", "cd 'lo'", 8, Some("/srv"));
+        let closed_quote = suggest_req(
+            &service,
+            store.as_ref(),
+            "runtime-a",
+            "cd 'lo'",
+            8,
+            Some("/srv"),
+        );
         assert!(has_replacement(&closed_quote, "cd 'logs/'"));
 
         service.store_remote_path_entries(
@@ -1814,7 +1908,14 @@ mod tests {
             .map(|name| path_entry(name, FileKind::File))
             .collect(),
         );
-        let safe = suggest_req(&service, store.as_ref(), "runtime-a", "cat ", 20, Some("/srv"));
+        let safe = suggest_req(
+            &service,
+            store.as_ref(),
+            "runtime-a",
+            "cat ",
+            20,
+            Some("/srv"),
+        );
         assert!(has_replacement(&safe, "cat 'safe file'"));
         assert!(!safe.iter().any(|c| {
             ["touch", "`id`", "command", "quote"]
@@ -1825,9 +1926,21 @@ mod tests {
             .remote_path_entries("session-b", "/srv")
             .expect("session-b cache")
             .is_empty());
-        let route = service.inner.refresh.bind("session-a", "route".into()).unwrap();
-        let _probe = service.inner.refresh.start(&route, "host-a", "path:/tmp").unwrap();
-        assert!(service.inner.refresh.start(&route, "host-a", "path:/tmp").is_none());
+        let route = service
+            .inner
+            .refresh
+            .bind("session-a", "route".into())
+            .unwrap();
+        let _probe = service
+            .inner
+            .refresh
+            .start(&route, "host-a", "path:/tmp")
+            .unwrap();
+        assert!(service
+            .inner
+            .refresh
+            .start(&route, "host-a", "path:/tmp")
+            .is_none());
 
         for index in 0..200 {
             let directory = format!("/cache-{index}");
@@ -1845,8 +1958,22 @@ mod tests {
     fn path_commands_never_fall_back_to_history_when_the_directory_has_no_match() {
         let store = Arc::new(SqliteStore::open_in_memory().expect("store should open"));
         let session = save_session(store.as_ref(), ssh_draft("path context")).expect("session");
-        insert_history(store.as_ref(), &session.id, "runtime-path", "cd config", Some("/root"), 10);
-        insert_history(store.as_ref(), &session.id, "runtime-path", "cd ssh", Some("/root"), 20);
+        insert_history(
+            store.as_ref(),
+            &session.id,
+            "runtime-path",
+            "cd config",
+            Some("/root"),
+            10,
+        );
+        insert_history(
+            store.as_ref(),
+            &session.id,
+            "runtime-path",
+            "cd ssh",
+            Some("/root"),
+            20,
+        );
 
         let service = CommandCompletionService::new();
         service.register_runtime(
@@ -1867,27 +1994,54 @@ mod tests {
         );
 
         for input in ["cd", "cd c"] {
-            let candidates =
-                suggest_req(&service, store.as_ref(), "runtime-path", input, 8, Some("/root"));
+            let candidates = suggest_req(
+                &service,
+                store.as_ref(),
+                "runtime-path",
+                input,
+                8,
+                Some("/root"),
+            );
             assert!(candidates.is_empty(), "unexpected candidates for {input:?}");
         }
 
-        let visible =
-            suggest_req(&service, store.as_ref(), "runtime-path", "cd s", 8, Some("/root"));
+        let visible = suggest_req(
+            &service,
+            store.as_ref(),
+            "runtime-path",
+            "cd s",
+            8,
+            Some("/root"),
+        );
         assert_eq!(visible.len(), 2);
         assert_eq!(visible[0].replacement_text, "cd ssh/");
         assert_eq!(visible[0].source_label, "远端路径 · 历史常用");
-        assert!(visible.iter().all(|c| c.provider == CommandCompletionProvider::Path));
+        assert!(visible
+            .iter()
+            .all(|c| c.provider == CommandCompletionProvider::Path));
         assert!(has_replacement(&visible, "cd snap/"));
         assert!(has_replacement(&visible, "cd ssh/"));
 
-        let root = suggest_req(&service, store.as_ref(), "runtime-path", "cd ", 8, Some("/root"));
-        assert!(root
-            .iter()
-            .all(|c| !c.replacement_text.contains(".cache") && !c.replacement_text.contains(".vim")));
+        let root = suggest_req(
+            &service,
+            store.as_ref(),
+            "runtime-path",
+            "cd ",
+            8,
+            Some("/root"),
+        );
+        assert!(root.iter().all(
+            |c| !c.replacement_text.contains(".cache") && !c.replacement_text.contains(".vim")
+        ));
 
-        let hidden =
-            suggest_req(&service, store.as_ref(), "runtime-path", "cd .", 8, Some("/root"));
+        let hidden = suggest_req(
+            &service,
+            store.as_ref(),
+            "runtime-path",
+            "cd .",
+            8,
+            Some("/root"),
+        );
         assert!(has_replacement(&hidden, "cd .cache/"));
     }
 
@@ -1920,14 +2074,23 @@ mod tests {
             ("zip archive.zip s", "zip archive.zip src/"),
             ("tar -czf backup.tar s", "tar -czf backup.tar src/"),
             ("docker compose -f co", "docker compose -f compose.yaml"),
-            ("docker compose --file=co", "docker compose --file=compose.yaml"),
+            (
+                "docker compose --file=co",
+                "docker compose --file=compose.yaml",
+            ),
             (
                 "docker compose --project-directory c",
                 "docker compose --project-directory config/",
             ),
         ] {
-            let candidates =
-                suggest_req(&service, store.as_ref(), "runtime-tools", input, 8, Some("/srv"));
+            let candidates = suggest_req(
+                &service,
+                store.as_ref(),
+                "runtime-tools",
+                input,
+                8,
+                Some("/srv"),
+            );
             assert!(
                 candidates
                     .iter()
@@ -2023,11 +2186,21 @@ mod tests {
             ("cd /etc/zzz", "/", "cd /etc/zzz-nginx/"),
             ("cd /etc/cur", "/", "cd /etc/current"),
             ("python3 /etc/rep", "/", "python3 '/etc/report (1).txt'"),
-            ("kubectl apply -f /etc/dep", "/", "kubectl apply -f /etc/deploy.sh"),
+            (
+                "kubectl apply -f /etc/dep",
+                "/",
+                "kubectl apply -f /etc/deploy.sh",
+            ),
             ("./dep", "/etc", "./deploy.sh"),
         ] {
-            let candidates =
-                suggest_req(&service, store.as_ref(), "runtime-large", input, 8, Some(cwd));
+            let candidates = suggest_req(
+                &service,
+                store.as_ref(),
+                "runtime-large",
+                input,
+                8,
+                Some(cwd),
+            );
             assert!(
                 has_replacement(&candidates, expected),
                 "missing expected candidate {expected:?} for {input:?}"

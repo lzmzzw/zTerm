@@ -67,8 +67,8 @@ fn local_draft() -> SavedSessionDraft {
 #[test]
 fn sessions_can_save_and_list_ssh_and_rdp_entries() {
     let store = common::open_memory_store();
-    let group =
-        save_session_group(&store, common::group_draft(None, "生产环境")).expect("group should save");
+    let group = save_session_group(&store, common::group_draft(None, "生产环境"))
+        .expect("group should save");
 
     let ssh =
         save_session(&store, ssh_draft(Some(group.id.clone()))).expect("ssh session should save");
@@ -223,8 +223,8 @@ fn sessions_can_save_local_entries_and_ssh_tunnels() {
 #[test]
 fn non_empty_group_delete_returns_validation_error() {
     let store = common::open_memory_store();
-    let group =
-        save_session_group(&store, common::group_draft(None, "生产环境")).expect("group should save");
+    let group = save_session_group(&store, common::group_draft(None, "生产环境"))
+        .expect("group should save");
     save_session(&store, ssh_draft(Some(group.id.clone()))).expect("ssh session should save");
 
     let error =

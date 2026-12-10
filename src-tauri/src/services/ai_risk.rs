@@ -202,13 +202,11 @@ fn effective_command_name(tokens: &[ShellToken]) -> Option<String> {
         let word = token.text.as_str();
         let name = command_name(word);
         if token.unquoted_redirect_at.is_some()
-            && word
-                .find(['<', '>'])
-                .is_some_and(|index| {
-                    word[..index]
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || c == '&')
-                })
+            && word.find(['<', '>']).is_some_and(|index| {
+                word[..index]
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '&')
+            })
         {
             let op_index = word.find(['<', '>']).unwrap_or(0);
             let target = word[op_index..].trim_start_matches(['<', '>', '|', '&']);
@@ -269,8 +267,7 @@ fn classify_tokens(tokens: &[ShellToken], depth: usize) -> RiskLevel {
         let token = &tokens[index];
         if let Some(op_index) = token.unquoted_redirect_at {
             let prefix = &token.text[..op_index];
-            let is_standalone_redirect =
-                prefix.chars().all(|c| c.is_ascii_digit() || c == '&');
+            let is_standalone_redirect = prefix.chars().all(|c| c.is_ascii_digit() || c == '&');
             let target_in_token = token.text[op_index..].trim_start_matches(['<', '>', '|', '&']);
             if is_standalone_redirect {
                 index += if target_in_token.is_empty() { 2 } else { 1 };
@@ -345,9 +342,7 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
                     if let Some(payload) = option.strip_prefix("--split-string=") {
                         return classify_script(payload, depth + 1);
                     }
-                    if let Some(payload) = option
-                        .strip_prefix("-S")
-                        .filter(|rest| !rest.is_empty())
+                    if let Some(payload) = option.strip_prefix("-S").filter(|rest| !rest.is_empty())
                     {
                         return classify_script(payload, depth + 1);
                     }
@@ -536,10 +531,9 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
             || args.iter().any(|arg| {
                 arg.starts_with('-') && !arg.starts_with("--") && arg.contains(['r', 'R'])
             });
-        let targets_root = args
-            .iter()
-            .filter(|arg| !arg.starts_with('-'))
-            .any(|arg| matches!(arg.as_str(), "/" | "/*" | "/.") || normalize_posix_path_for_risk(arg) == "/");
+        let targets_root = args.iter().filter(|arg| !arg.starts_with('-')).any(|arg| {
+            matches!(arg.as_str(), "/" | "/*" | "/.") || normalize_posix_path_for_risk(arg) == "/"
+        });
         if recursive {
             return if targets_root {
                 RiskLevel::Critical
@@ -669,10 +663,7 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
     }
     if name == "hostname" {
         let mutates_hostname = args.iter().any(|arg| {
-            !arg.starts_with('-')
-                || arg == "-F"
-                || arg == "--file"
-                || arg.starts_with("--file=")
+            !arg.starts_with('-') || arg == "-F" || arg == "--file" || arg.starts_with("--file=")
         });
         return if mutates_hostname {
             RiskLevel::Medium

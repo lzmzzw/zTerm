@@ -47,18 +47,18 @@ use transfer_publish::{
 };
 
 pub(crate) use super::sftp_local_and_paths::normalize_remote_posix_path;
-use super::sftp_local_and_paths::{
-    file_entry, is_already_exists_error, join_remote_path, local_conflict_candidates,
-    remote_conflict_candidates, remote_parent_path, required_path, required_remote_path,
-    should_retry_cached_transfer_session_error, should_retry_sftp_list_error,
-    should_retry_transfer_connect_error, validate_remote_entry_name,
-};
 pub use super::sftp_local_and_paths::{
     build_sftp_auth_material, build_sftp_cache_key, classify_local_paths, default_local_directory,
     delete_local_path, list_local_directory, local_path_total_bytes, local_root_directories,
     numbered_conflict_candidate_name, rename_local_path, safe_join_local_entry,
     sftp_uses_cached_session_for, validate_delete_request, validate_destructive_local_path,
     validate_destructive_remote_path, SftpAuthMaterial, SftpCacheKey, SftpOperationKind,
+};
+use super::sftp_local_and_paths::{
+    file_entry, is_already_exists_error, join_remote_path, local_conflict_candidates,
+    remote_conflict_candidates, remote_parent_path, required_path, required_remote_path,
+    should_retry_cached_transfer_session_error, should_retry_sftp_list_error,
+    should_retry_transfer_connect_error, validate_remote_entry_name,
 };
 
 use crate::{
@@ -543,11 +543,9 @@ impl SftpService {
                         }
                     }
                 }
-                let extra_channels = open_parallel_sftp_channels_if_needed(
-                    &lease.entry._connection,
-                    files.len(),
-                )
-                .await;
+                let extra_channels =
+                    open_parallel_sftp_channels_if_needed(&lease.entry._connection, files.len())
+                        .await;
                 if !extra_channels.is_empty() {
                     let sftps = collect_sftp_refs(&sftp, &extra_channels);
                     let parallel_result = upload_directory_files_parallel(
@@ -687,11 +685,9 @@ impl SftpService {
                         }
                     }
                 }
-                let extra_channels = open_parallel_sftp_channels_if_needed(
-                    &lease.entry._connection,
-                    files.len(),
-                )
-                .await;
+                let extra_channels =
+                    open_parallel_sftp_channels_if_needed(&lease.entry._connection, files.len())
+                        .await;
                 if !extra_channels.is_empty() {
                     let sftps = collect_sftp_refs(&sftp, &extra_channels);
                     let parallel_result = download_directory_files_parallel(
@@ -904,10 +900,8 @@ impl SftpService {
             .iter()
             .map(|path| required_remote_path(path))
             .collect::<AppResult<Vec<_>>>()?;
-        retry_sftp_list(|| {
-            self.check_paths_exist_once(session, all_sessions, secrets, &normalized)
-        })
-        .await
+        retry_sftp_list(|| self.check_paths_exist_once(session, all_sessions, secrets, &normalized))
+            .await
     }
 
     async fn check_paths_exist_once(
@@ -958,10 +952,8 @@ impl SftpService {
                 .inspect_err(|_| {
                     self.cache.remove_key_if_entry(&lease.key, &lease.entry);
                 })?;
-            for ((item, remote_path), exists) in upload_items
-                .into_iter()
-                .zip(remote_paths)
-                .zip(exists_flags)
+            for ((item, remote_path), exists) in
+                upload_items.into_iter().zip(remote_paths).zip(exists_flags)
             {
                 if exists {
                     conflicts.push(TransferConflict {
@@ -1571,10 +1563,17 @@ where
     let end_transferred = writer.transferred_bytes();
     drop(writer);
     let copied = end_transferred - start;
-    validate_remote_source(before, &source.metadata().await.map_err(sftp_error)?, copied)?;
     validate_remote_source(
         before,
-        &source_sftp.metadata(source_path).await.map_err(sftp_error)?,
+        &source.metadata().await.map_err(sftp_error)?,
+        copied,
+    )?;
+    validate_remote_source(
+        before,
+        &source_sftp
+            .metadata(source_path)
+            .await
+            .map_err(sftp_error)?,
         copied,
     )?;
     source
@@ -2164,8 +2163,12 @@ mod tests {
 
     #[test]
     fn retries_only_transient_ssh_and_sftp_directory_errors() {
-        assert!(should_retry_sftp_list_error(&AppError::ssh("connection reset")));
-        assert!(should_retry_sftp_list_error(&AppError::sftp("channel closed")));
+        assert!(should_retry_sftp_list_error(&AppError::ssh(
+            "connection reset"
+        )));
+        assert!(should_retry_sftp_list_error(&AppError::sftp(
+            "channel closed"
+        )));
         for error in [
             AppError::credential("invalid password"),
             AppError::validation("invalid path"),
@@ -2432,7 +2435,10 @@ mod tests {
                     return Err(StatusCode::NoSuchFile);
                 }
                 let handle = format!("dir:{id}:{path}");
-                self.dir_cursors.lock().unwrap().insert(handle.clone(), false);
+                self.dir_cursors
+                    .lock()
+                    .unwrap()
+                    .insert(handle.clone(), false);
                 Ok(Handle { id, handle })
             }
             async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
@@ -2443,7 +2449,13 @@ mod tests {
                 }
                 *consumed = true;
                 let path = handle.splitn(3, ':').nth(2).unwrap_or("");
-                let names = self.dirs.lock().unwrap().get(path).cloned().unwrap_or_default();
+                let names = self
+                    .dirs
+                    .lock()
+                    .unwrap()
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_default();
                 Ok(Name {
                     id,
                     files: names.into_iter().map(File::dummy).collect(),
@@ -2593,7 +2605,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parallel_directory_upload_and_download_preserve_contents_progress_and_publish_safety() {
+    async fn parallel_directory_upload_and_download_preserve_contents_progress_and_publish_safety()
+    {
         #[derive(Clone, Default)]
         struct MemSftpState {
             files: Arc<StdMutex<HashMap<String, Vec<u8>>>>,
@@ -2647,7 +2660,10 @@ mod tests {
                     return Err(StatusCode::NoSuchFile);
                 }
                 let handle = format!("h-{}", self.next_handle.fetch_add(1, Ordering::SeqCst));
-                self.handles.lock().unwrap().insert(handle.clone(), filename);
+                self.handles
+                    .lock()
+                    .unwrap()
+                    .insert(handle.clone(), filename);
                 Ok(Handle { id, handle })
             }
             async fn read(
@@ -2747,10 +2763,8 @@ mod tests {
         let _ = raw_pub.init().await.unwrap();
         let publisher = RemotePublisher::for_test(raw_pub, true);
 
-        let root = std::env::temp_dir().join(format!(
-            "zterm-parallel-sftp-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("zterm-parallel-sftp-{}", uuid::Uuid::new_v4()));
         let (src_dir, dst_dir) = (root.join("src"), root.join("dst"));
         tokio::fs::create_dir_all(&src_dir).await.unwrap();
         tokio::fs::create_dir_all(&dst_dir).await.unwrap();
@@ -2759,7 +2773,9 @@ mod tests {
         let mut download_files = Vec::new();
         let mut expected_total = 0_u64;
         for index in 0..8usize {
-            let payload = format!("file-{index}-").repeat(512 + index * 37).into_bytes();
+            let payload = format!("file-{index}-")
+                .repeat(512 + index * 37)
+                .into_bytes();
             expected_total += payload.len() as u64;
             let local_src = src_dir.join(format!("item-{index}.dat"));
             tokio::fs::write(&local_src, &payload).await.unwrap();

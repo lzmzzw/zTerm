@@ -785,14 +785,8 @@ async fn connect_native_ssh(
                 let handler =
                     SshClientHandler::for_terminal(hop.host.clone(), hop.port, forwarded, None);
                 let mut handle = if let Some(upstream) = jumps.last() {
-                    connect_hop_through(
-                        upstream,
-                        &hop.host,
-                        hop.port,
-                        Arc::clone(&config),
-                        handler,
-                    )
-                    .await?
+                    connect_hop_through(upstream, &hop.host, hop.port, Arc::clone(&config), handler)
+                        .await?
                 } else {
                     connect_hop_direct_or_proxy(
                         &hop.host,

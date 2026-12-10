@@ -391,8 +391,14 @@ fn migrations_purge_legacy_model_data_and_fields() {
         "ai_tool_pending",
         "conversation_id"
     ));
-    assert_eq!(query_i64(&connection, "select count(*) from credential_records"), 1);
-    assert_eq!(query_i64(&connection, "select count(*) from ai_tool_pending"), 1);
+    assert_eq!(
+        query_i64(&connection, "select count(*) from credential_records"),
+        1
+    );
+    assert_eq!(
+        query_i64(&connection, "select count(*) from ai_tool_pending"),
+        1
+    );
 }
 
 #[test]

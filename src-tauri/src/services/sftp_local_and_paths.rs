@@ -425,9 +425,7 @@ pub fn safe_join_local_entry(local_dir: &Path, file_name: &str) -> AppResult<Pat
     }
     let resolved = local_dir.join(file_name);
     if !resolved.starts_with(local_dir) || resolved.parent() != Some(local_dir) {
-        return Err(AppError::validation(format!(
-            "目录项路径越界: {file_name}"
-        )));
+        return Err(AppError::validation(format!("目录项路径越界: {file_name}")));
     }
     Ok(resolved)
 }

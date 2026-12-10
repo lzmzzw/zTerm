@@ -516,9 +516,9 @@ fn local_path_backslash(chars: &[char], index: usize, local: bool) -> bool {
 fn contains_unsafe_path_expression(value: &str) -> bool {
     value.contains("$(")
         || value.contains("${")
-        || value.chars().any(|ch| {
-            ch.is_control() || matches!(ch, '`' | '*' | '?' | ';' | '&' | '|')
-        })
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '`' | '*' | '?' | ';' | '&' | '|'))
 }
 
 fn split_path_token(value: &str, local: bool) -> (String, String) {

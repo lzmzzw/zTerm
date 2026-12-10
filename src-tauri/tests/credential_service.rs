@@ -60,7 +60,11 @@ fn credential_save_returns_error_when_keyring_write_fails() {
     let service = CredentialService::with_secret_store(Arc::clone(&store), secrets);
 
     let error = service
-        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码", "do-not-leak"))
+        .save_credential(ssh_password_draft(
+            "ssh-prod",
+            "生产 SSH 密码",
+            "do-not-leak",
+        ))
         .expect_err("keyring write failure should reject the save");
 
     assert!(matches!(error, AppError::Credential(message) if !message.contains("do-not-leak")));
@@ -115,7 +119,11 @@ fn credential_update_failure_restores_existing_secret() {
         Arc::new(MemorySecretStore::default()),
     );
     let record = service
-        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码", "old-secret"))
+        .save_credential(ssh_password_draft(
+            "ssh-prod",
+            "生产 SSH 密码",
+            "old-secret",
+        ))
         .expect("initial credential should save");
 
     store
@@ -134,7 +142,11 @@ fn credential_update_failure_restores_existing_secret() {
         .expect("failure trigger should install");
 
     let error = service
-        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码 2", "new-secret"))
+        .save_credential(ssh_password_draft(
+            "ssh-prod",
+            "生产 SSH 密码 2",
+            "new-secret",
+        ))
         .expect_err("metadata failure should reject update");
 
     assert!(matches!(error, AppError::Storage(_)));
@@ -152,7 +164,11 @@ fn credential_delete_removes_metadata_when_secret_is_already_missing() {
     let secrets = Arc::new(MemorySecretStore::default());
     let service = CredentialService::with_secret_store(Arc::clone(&store), secrets.clone());
     let record = service
-        .save_credential(ssh_password_draft("ssh-prod", "生产 SSH 密码", "old-secret"))
+        .save_credential(ssh_password_draft(
+            "ssh-prod",
+            "生产 SSH 密码",
+            "old-secret",
+        ))
         .expect("credential should save");
     secrets
         .delete_secret(&record.credential_ref)

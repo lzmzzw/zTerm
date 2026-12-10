@@ -10,7 +10,6 @@ use tauri::{Emitter, Manager};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-pub(crate) use super::ai_tool_helpers::{TERMINAL_READ_DEFAULT_CHARS, TERMINAL_READ_MAX_CHARS};
 use super::ai_tool_helpers::{
     affected_domains_for_tool, assess_risk, credential_id_from_ref,
     ensure_visible_ssh_runtime_info, nonempty_str_field, normalize_optional, normalized_arguments,
@@ -24,6 +23,7 @@ use super::ai_tool_helpers::{
     terminal_write_result_summary, validate_arguments, validate_transfer_tool_session,
     AUTH_REUSE_MARKER_KEY,
 };
+pub(crate) use super::ai_tool_helpers::{TERMINAL_READ_DEFAULT_CHARS, TERMINAL_READ_MAX_CHARS};
 use crate::{
     error::{AppError, AppResult},
     models::{
@@ -813,13 +813,14 @@ impl AiToolService {
                     .list_terminals()?
                     .into_iter()
                     .filter(|terminal| {
-                        saved_session_id.as_deref().is_none_or(|id| {
-                            terminal.saved_session_id.as_deref() == Some(id)
-                        }) && (!ssh_only
-                            || matches!(
-                                terminal.kind,
-                                RuntimeSessionKind::Ssh | RuntimeSessionKind::SshContainer
-                            ))
+                        saved_session_id
+                            .as_deref()
+                            .is_none_or(|id| terminal.saved_session_id.as_deref() == Some(id))
+                            && (!ssh_only
+                                || matches!(
+                                    terminal.kind,
+                                    RuntimeSessionKind::Ssh | RuntimeSessionKind::SshContainer
+                                ))
                     })
                     .collect::<Vec<_>>();
                 let active_id = self

@@ -64,7 +64,13 @@ pub async fn sftp_delete(
 ) -> AppResult<SftpDeleteResult> {
     let ctx = sftp_command_context(&state, &saved_session_id)?;
     ctx.service
-        .delete(&ctx.session, &ctx.all_sessions, &ctx.secrets, &path, recursive)
+        .delete(
+            &ctx.session,
+            &ctx.all_sessions,
+            &ctx.secrets,
+            &path,
+            recursive,
+        )
         .await?;
     Ok(SftpDeleteResult { deleted: true })
 }
@@ -278,7 +284,12 @@ pub async fn file_transfer_list_endpoint(
         } => ftp_service::list(&session, &credentials, secret.as_deref(), &endpoint.path).await,
         EndpointTarget::Sftp(ctx) => {
             ctx.service
-                .list(&ctx.session, &ctx.all_sessions, &ctx.secrets, &endpoint.path)
+                .list(
+                    &ctx.session,
+                    &ctx.all_sessions,
+                    &ctx.secrets,
+                    &endpoint.path,
+                )
                 .await
         }
     }
@@ -308,7 +319,13 @@ pub async fn file_transfer_rename_endpoint(
         }
         EndpointTarget::Sftp(ctx) => {
             ctx.service
-                .rename(&ctx.session, &ctx.all_sessions, &ctx.secrets, &endpoint.path, &to)
+                .rename(
+                    &ctx.session,
+                    &ctx.all_sessions,
+                    &ctx.secrets,
+                    &endpoint.path,
+                    &to,
+                )
                 .await?
         }
     }
@@ -619,11 +636,8 @@ fn spawn_transfer_with_sessions(
     let secrets = state
         .external_launch_service()
         .composite_secret_resolver(state.credential_service());
-    let ftp_secret = transient_ftp_secret(
-        state,
-        source_session.as_ref(),
-        destination_session.as_ref(),
-    )?;
+    let ftp_secret =
+        transient_ftp_secret(state, source_session.as_ref(), destination_session.as_ref())?;
     let _ = spawn_endpoint_transfer(
         Some(app),
         state.sftp_service(),

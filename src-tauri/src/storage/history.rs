@@ -79,7 +79,10 @@ pub fn insert_command_history(
                 entry.finished_at_ms
             ],
         )?;
-        if HISTORY_INSERT_COUNTER.fetch_add(1, Ordering::Relaxed) % HISTORY_PRUNE_INTERVAL == 0 {
+        if HISTORY_INSERT_COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(HISTORY_PRUNE_INTERVAL)
+        {
             prune_history_for_scope(transaction, entry.scope_kind, entry.scope_id.as_deref())?;
         }
         Ok(entry)
@@ -140,9 +143,8 @@ pub(crate) fn search_command_history_prefix(
             filters.params.push(Value::Text(upper_bound));
         }
         let where_clause = filters.where_clause();
-        let sql = format!(
-            "{COMMAND_HISTORY_SELECT} {where_clause} order by started_at_ms desc, id desc"
-        );
+        let sql =
+            format!("{COMMAND_HISTORY_SELECT} {where_clause} order by started_at_ms desc, id desc");
         let mut statement = connection.prepare(&sql)?;
         // Apply the limit after deduplication, retaining the latest record for
         // each command and the existing timestamp/id tie-break order.

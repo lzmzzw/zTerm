@@ -16,9 +16,7 @@ use zterm_lib::{
             parse_external_ssh_launch_args, ExternalFileTransferProtocol, ExternalSshChannelPolicy,
         },
         rdp_service::{build_rdp_file_content, rdp_password_credential_target},
-        sftp_service::{
-            numbered_conflict_candidate_name, transfer_publish::rename_payload,
-        },
+        sftp_service::{numbered_conflict_candidate_name, transfer_publish::rename_payload},
         ssh_container_service::parse_container_ps_output,
         ssh_host_key::recorded_host_keys,
         ssh_openssh_config::config_arguments,

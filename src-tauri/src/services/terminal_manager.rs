@@ -1098,8 +1098,9 @@ impl TerminalManager {
             }
 
             if now >= deadline {
-                return Ok((buffer.end_cursor > cursor)
-                    .then(|| buffer.read_after(cursor, max_chars)));
+                return Ok(
+                    (buffer.end_cursor > cursor).then(|| buffer.read_after(cursor, max_chars))
+                );
             }
 
             let until_deadline = deadline.saturating_duration_since(now);
@@ -1178,8 +1179,7 @@ pub(crate) fn output_tail_looks_like_sensitive_prompt(tail: &str) -> bool {
         return false;
     }
     let lower = current_line.to_ascii_lowercase();
-    let ends_like_prompt =
-        lower.ends_with(':') || lower.ends_with('：') || lower.ends_with('?');
+    let ends_like_prompt = lower.ends_with(':') || lower.ends_with('：') || lower.ends_with('?');
     if !ends_like_prompt {
         return false;
     }

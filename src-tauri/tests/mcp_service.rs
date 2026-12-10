@@ -24,8 +24,7 @@ use zterm_lib::{
     error::AppResult,
     models::{
         ai::{
-            AiApprovalMode, AiToolFrontendActionEvent, AiToolInvocationStatus,
-            AiToolPrepareRequest,
+            AiApprovalMode, AiToolFrontendActionEvent, AiToolInvocationStatus, AiToolPrepareRequest,
         },
         session::{AuthMode, SavedSessionDraft},
         settings::McpSettings,
@@ -246,7 +245,13 @@ async fn call_sidebar_tool(
     name: &str,
     arguments: Value,
 ) -> Value {
-    post_rpc(client, endpoint, token, common::rpc_tool_call(id, name, arguments)).await
+    post_rpc(
+        client,
+        endpoint,
+        token,
+        common::rpc_tool_call(id, name, arguments),
+    )
+    .await
 }
 
 async fn call_http_json(store: &Arc<SqliteStore>, tools: &AiToolService, body: Value) -> Value {
@@ -300,7 +305,11 @@ async fn call_http_tool_async_raw(
     (response.body, body)
 }
 
-async fn wait_for_pending_tool(store: &SqliteStore, tools: &AiToolService, tool_id: &str) -> String {
+async fn wait_for_pending_tool(
+    store: &SqliteStore,
+    tools: &AiToolService,
+    tool_id: &str,
+) -> String {
     timeout(Duration::from_secs(1), async {
         loop {
             if let Some(pending) = tools
@@ -705,7 +714,10 @@ async fn sidebar_agent_token_is_scoped_to_visible_ssh_terminals() {
     )
     .await;
     let terminal_result = &terminals["result"]["structuredContent"]["result"];
-    assert_eq!(terminal_result["terminals"][0]["runtime_session_id"], "runtime-1");
+    assert_eq!(
+        terminal_result["terminals"][0]["runtime_session_id"],
+        "runtime-1"
+    );
     assert_eq!(
         terminal_result["terminals"]
             .as_array()
@@ -1575,7 +1587,11 @@ fn mcp_password_rdp_context_matches_effective_login_account() {
 #[tokio::test]
 async fn mcp_password_confirmations_bind_passwords_and_results_to_distinct_invocations() {
     let (store, tools, credentials) = password_mcp_fixture();
-    save_session_group(&store, common::group_draft(Some("test-servers"), "Test Servers")).unwrap();
+    save_session_group(
+        &store,
+        common::group_draft(Some("test-servers"), "Test Servers"),
+    )
+    .unwrap();
 
     let ssh_draft = json!({"draft": {
         "name": "Fixture!Connection", "type": "ssh",
@@ -1651,7 +1667,10 @@ async fn mcp_password_confirmations_bind_passwords_and_results_to_distinct_invoc
     let ssh_password = "fixture-ssh-password";
     let rdp_password = "fixture-rdp-password";
     let rdp_audit = tools
-        .confirm(&store, common::secret_confirm_request(rdp_id, true, rdp_password))
+        .confirm(
+            &store,
+            common::secret_confirm_request(rdp_id, true, rdp_password),
+        )
         .unwrap();
     assert_eq!(rdp_audit.status, AiToolInvocationStatus::Succeeded);
     assert_eq!(tools.list_pending(&store).unwrap()[0].id, ssh_id);
@@ -1664,7 +1683,10 @@ async fn mcp_password_confirmations_bind_passwords_and_results_to_distinct_invoc
         .unwrap();
     assert_eq!(rdp_retry.id, rdp_audit.id);
     let ssh_audit = tools
-        .confirm(&store, common::secret_confirm_request(ssh_id, true, ssh_password))
+        .confirm(
+            &store,
+            common::secret_confirm_request(ssh_id, true, ssh_password),
+        )
         .unwrap();
     assert_eq!(ssh_audit.status, AiToolInvocationStatus::Succeeded);
 

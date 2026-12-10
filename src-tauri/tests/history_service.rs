@@ -306,9 +306,8 @@ fn command_history_search_and_clear_scope_to_local_profile() {
         vec!["whoami", "pwd"]
     );
 
-    let cleared =
-        clear_command_history(&store, Some(HistoryScopeKind::LocalProfile), Some("pwsh"))
-            .expect("local profile history should clear");
+    let cleared = clear_command_history(&store, Some(HistoryScopeKind::LocalProfile), Some("pwsh"))
+        .expect("local profile history should clear");
     assert!(cleared.cleared);
 
     let remaining = search_scope(&store, HistoryScopeKind::LocalProfile, "git-bash");
@@ -595,8 +594,8 @@ fn session_command_groups_round_trip_and_stay_scoped_to_saved_session() {
     assert_eq!(updated.items.len(), 1);
     assert_eq!(updated.items[0].command, "whoami");
 
-    let deleted = delete_session_command_group(&store, &updated.id)
-        .expect("command group should delete");
+    let deleted =
+        delete_session_command_group(&store, &updated.id).expect("command group should delete");
     assert!(deleted.deleted);
     assert!(
         list_session_command_groups(&store, HistoryScopeKind::SavedSession, &session_a.id)

@@ -145,7 +145,19 @@ pub fn validate_proxy_substitution_value(value: &str, label: &str) -> AppResult<
         ch.is_whitespace()
             || matches!(
                 ch,
-                ';' | '&' | '|' | '$' | '`' | '(' | ')' | '<' | '>' | '\'' | '"' | '\\' | '\n' | '\r'
+                ';' | '&'
+                    | '|'
+                    | '$'
+                    | '`'
+                    | '('
+                    | ')'
+                    | '<'
+                    | '>'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '\n'
+                    | '\r'
             )
     }) {
         return Err(AppError::validation(format!(
@@ -234,7 +246,12 @@ fn jump_arguments(host: &str, port: u16, jumps: &[&str]) -> AppResult<Vec<String
     Ok(args)
 }
 
-pub(crate) fn expand_proxy_command(template: &str, host: &str, port: u16, username: &str) -> String {
+pub(crate) fn expand_proxy_command(
+    template: &str,
+    host: &str,
+    port: u16,
+    username: &str,
+) -> String {
     let mut expanded = String::with_capacity(template.len());
     let mut chars = template.chars();
     while let Some(ch) = chars.next() {

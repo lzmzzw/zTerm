@@ -233,9 +233,10 @@ fn forwarded_instance_parent_command_line(args: &[String]) -> Option<String> {
         .values()
         .filter(|process| {
             process.pid() != current_pid
-                && process
-                    .exe()
-                    .is_some_and(|exe| exe.as_os_str().eq_ignore_ascii_case(executable_path.as_os_str()))
+                && process.exe().is_some_and(|exe| {
+                    exe.as_os_str()
+                        .eq_ignore_ascii_case(executable_path.as_os_str())
+                })
         })
         .max_by_key(|process| process.start_time())?;
     let parent_pid = sibling.parent()?;

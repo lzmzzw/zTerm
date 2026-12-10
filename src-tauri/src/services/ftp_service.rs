@@ -150,10 +150,7 @@ pub async fn list(
 ) -> AppResult<Vec<FileEntry>> {
     let remote_path = required_remote_path(path)?;
     let (key, mut ftp) = checkout_connection(session, credentials, transient_secret).await?;
-    let lines = ftp
-        .list(Some(remote_path))
-        .await
-        .map_err(ftp_error)?;
+    let lines = ftp.list(Some(remote_path)).await.map_err(ftp_error)?;
     let mut entries = lines
         .into_iter()
         .filter_map(|line| File::try_from(line.as_str()).ok())
@@ -903,7 +900,10 @@ mod tests {
                 .expect("welcome");
             while let Some(line) = lines.next_line().await.expect("command") {
                 if line.starts_with("USER ") {
-                    writer.write_all(b"331 Password required\r\n").await.unwrap();
+                    writer
+                        .write_all(b"331 Password required\r\n")
+                        .await
+                        .unwrap();
                 } else if line.starts_with("PASS ") {
                     writer.write_all(b"230 Logged in\r\n").await.unwrap();
                 } else if line == "TYPE I" {
@@ -943,7 +943,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zterm-ftp-atomic-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).await.unwrap();
         let target = dir.join("important.bin");
-        fs::write(&target, b"original-intact-content").await.unwrap();
+        fs::write(&target, b"original-intact-content")
+            .await
+            .unwrap();
 
         let credentials = CredentialService::new(Arc::new(
             SqliteStore::open_in_memory().expect("store should open"),
@@ -1083,9 +1085,7 @@ mod tests {
                             .await;
                     } else if let Some(path) = line.strip_prefix("STOR ") {
                         server_stored.lock().unwrap().push(path.to_string());
-                        let _ = writer
-                            .write_all(b"150 Opening data connection\r\n")
-                            .await;
+                        let _ = writer.write_all(b"150 Opening data connection\r\n").await;
                         if let Ok((mut data_stream, _)) = data_listener.accept().await {
                             let mut sink = Vec::new();
                             let _ = data_stream.read_to_end(&mut sink).await;

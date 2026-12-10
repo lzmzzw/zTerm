@@ -1,7 +1,10 @@
 // Author: Liz
 #![allow(dead_code)]
 
-use std::{io::Read, sync::{mpsc, Arc}};
+use std::{
+    io::Read,
+    sync::{mpsc, Arc},
+};
 
 use russh::keys::{self, PublicKey};
 use serde_json::{json, Value};
