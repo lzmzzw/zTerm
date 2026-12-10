@@ -21,7 +21,7 @@ import {
   resumeTransferTask,
   retryTransferTask,
 } from "./transferTaskApi";
-import { mergeTransferTaskList, newerTransferTask } from "./transferTaskSnapshots";
+import { mergeTransferTaskList, upsertTransferTaskSnapshot } from "./transferTaskSnapshots";
 
 interface TransferOptions {
   kind?: TransferKind;
@@ -268,19 +268,10 @@ function isActiveDirectory(state: FileState, savedSessionId: string, path: strin
 }
 
 function upsertTransfer(set: FileStoreSet, task: TransferTask) {
-  if (deletedTransferIds.has(task.id)) {
-    return;
-  }
+  if (deletedTransferIds.has(task.id)) return;
   set((state) => {
-    if (state.transferSessionId !== task.saved_session_id) {
-      return {};
-    }
-    const idx = state.transfers.findIndex((item) => item.id === task.id);
-    if (idx < 0) return { transfers: [task, ...state.transfers] };
-    const next = newerTransferTask(state.transfers[idx], task);
-    if (next === state.transfers[idx]) return state;
-    const transfers = state.transfers.slice();
-    transfers[idx] = next;
-    return { transfers };
+    if (state.transferSessionId !== task.saved_session_id) return state;
+    const transfers = upsertTransferTaskSnapshot(state.transfers, task);
+    return transfers === state.transfers ? state : { transfers };
   });
 }

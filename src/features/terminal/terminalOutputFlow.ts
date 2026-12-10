@@ -1,5 +1,52 @@
 // Author: Liz
+import * as tauriClient from "../../lib/tauriClient";
 import { invokeTauri } from "../../lib/tauriClient";
+
+export const TERMINAL_BINARY_FRAME_HEADER_BYTES = 24;
+export const TERMINAL_BINARY_FRAME_FLAG_UTF8 = 0x01;
+export const TERMINAL_BINARY_FRAME_FLAG_RAW = 0x02;
+
+type TerminalBinaryFrameInput = ArrayBuffer | Uint8Array | number[];
+
+export interface DecodedTerminalBinaryFrame {
+  generation: number;
+  sequence: number;
+  flags: number;
+  data: string;
+  rawBytes?: Uint8Array;
+}
+
+const utf8FrameDecoder = new TextDecoder("utf-8", { fatal: false });
+
+function toUint8Array(raw: TerminalBinaryFrameInput): Uint8Array | null {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (Array.isArray(raw)) return Uint8Array.from(raw);
+  return null;
+}
+
+function readU64LeSafe(view: DataView, offset: number): number {
+  const low = view.getUint32(offset, true);
+  const high = view.getUint32(offset + 4, true);
+  return high * 0x1_0000_0000 + low;
+}
+
+export function decodeTerminalBinaryFrame(raw: TerminalBinaryFrameInput): DecodedTerminalBinaryFrame | null {
+  const bytes = toUint8Array(raw);
+  if (!bytes || bytes.byteLength < TERMINAL_BINARY_FRAME_HEADER_BYTES) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, TERMINAL_BINARY_FRAME_HEADER_BYTES);
+  const generation = readU64LeSafe(view, 0);
+  const sequence = readU64LeSafe(view, 8);
+  const flags = view.getUint8(16);
+  const payload = bytes.subarray(TERMINAL_BINARY_FRAME_HEADER_BYTES);
+  if ((flags & TERMINAL_BINARY_FRAME_FLAG_RAW) !== 0) {
+    return { generation, sequence, flags, data: "", rawBytes: payload };
+  }
+  if ((flags & TERMINAL_BINARY_FRAME_FLAG_UTF8) !== 0) {
+    return { generation, sequence, flags, data: utf8FrameDecoder.decode(payload) };
+  }
+  return null;
+}
 
 export interface TerminalOutputFlowEvent {
   runtimeSessionId: string;
@@ -30,14 +77,32 @@ interface RuntimeRenderState {
 
 const leases = new Map<string, number>();
 const renderStates = new Map<string, RuntimeRenderState>();
+let binaryFrameHandler: ((runtimeSessionId: string, frame: DecodedTerminalBinaryFrame) => void) | null = null;
+
+export function setTerminalBinaryFrameHandler(
+  handler: ((runtimeSessionId: string, frame: DecodedTerminalBinaryFrame) => void) | null,
+) {
+  binaryFrameHandler = handler;
+}
 
 export function resetTerminalOutputFlowForTest() {
   leases.clear();
   renderStates.clear();
+  binaryFrameHandler = null;
 }
 
 export async function openTerminalOutputFlow(runtimeSessionId: string): Promise<() => void> {
-  const lease = await invokeTauri<TerminalOutputFlowLease>("terminal_output_flow_open", { runtimeSessionId });
+  const createChannel = "createTauriChannel" in tauriClient ? tauriClient.createTauriChannel : undefined;
+  const channel = binaryFrameHandler && typeof createChannel === "function"
+    ? createChannel<TerminalBinaryFrameInput>((raw) => {
+      const decoded = decodeTerminalBinaryFrame(raw);
+      if (decoded) binaryFrameHandler?.(runtimeSessionId, decoded);
+    })
+    : undefined;
+  const lease = await invokeTauri<TerminalOutputFlowLease>(
+    "terminal_output_flow_open",
+    channel ? { runtimeSessionId, onOutput: channel } : { runtimeSessionId },
+  );
   leases.set(runtimeSessionId, lease.generation);
   let released = false;
   return () => {

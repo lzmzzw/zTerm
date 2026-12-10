@@ -1,5 +1,5 @@
 // Author: Liz
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type EventCallback, type Options, type UnlistenFn } from "@tauri-apps/api/event";
 
 import {
@@ -35,6 +35,13 @@ export function invokeTypedTauri<K extends keyof TypedCommandArgs>(
 export function listenTauri<T>(event: string, handler: EventCallback<T>, options?: Options): Promise<UnlistenFn> {
   if (browserTauriMockEnabled()) return listenBrowserTauri(event, handler);
   return options === undefined ? listen<T>(event, handler) : listen<T>(event, handler, options);
+}
+
+export function createTauriChannel<T>(onMessage: (payload: T) => void): Channel<T> | undefined {
+  if (browserTauriMockEnabled() || !("__TAURI_INTERNALS__" in globalThis) || typeof Channel !== "function") {
+    return undefined;
+  }
+  return new Channel<T>(onMessage);
 }
 
 export type { UnlistenFn };

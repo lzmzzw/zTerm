@@ -21,7 +21,7 @@ import {
   resumeTransferTask,
   retryTransferTask,
 } from "./transferTaskApi";
-import { mergeTransferTaskList, newerTransferTask } from "./transferTaskSnapshots";
+import { mergeTransferTaskList, upsertTransferTaskSnapshot } from "./transferTaskSnapshots";
 
 export type FileTransferSide = "left" | "right";
 
@@ -335,7 +335,7 @@ export const useFileTransferStore = create<FileTransferState>((set, get) => ({
     await runTransferTaskAction(set, get, taskId, cancelTransferTask);
   },
   async deleteTransfer(taskId) {
-    await runTransferTaskVoidAction(set, get, taskId, deleteTransferTask);
+    await runTransferTaskOperation(set, get, taskId, deleteTransferTask);
     deletedTransferIds.add(taskId);
     set((state) => ({ transfers: state.transfers.filter((task) => task.id !== taskId) }));
   },
@@ -424,13 +424,8 @@ function isCurrentPaneRequest(side: FileTransferSide, requestId: number) {
 function upsertTransfer(set: FileTransferSet, task: TransferTask) {
   if (deletedTransferIds.has(task.id)) return;
   set((state) => {
-    const idx = state.transfers.findIndex((item) => item.id === task.id);
-    if (idx < 0) return { transfers: [task, ...state.transfers] };
-    const next = newerTransferTask(state.transfers[idx], task);
-    if (next === state.transfers[idx]) return state;
-    const transfers = state.transfers.slice();
-    transfers[idx] = next;
-    return { transfers };
+    const transfers = upsertTransferTaskSnapshot(state.transfers, task);
+    return transfers === state.transfers ? state : { transfers };
   });
 }
 
@@ -440,27 +435,18 @@ async function runTransferTaskAction(
   taskId: string,
   action: (taskId: string) => Promise<TransferTask>,
 ) {
-  try {
-    const task = await action(taskId);
-    upsertTransfer(set, task);
-  } catch (error) {
-    const failedTask = get().transfers.find((task) => task.id === taskId);
-    set({
-      transferError: fileTransferErrorMessage(error),
-      transferErrorSessionId: failedTask?.saved_session_id ?? null,
-    });
-    throw error;
-  }
+  const task = await runTransferTaskOperation(set, get, taskId, action);
+  upsertTransfer(set, task);
 }
 
-async function runTransferTaskVoidAction(
+async function runTransferTaskOperation<T>(
   set: FileTransferSet,
   get: () => FileTransferState,
   taskId: string,
-  action: (taskId: string) => Promise<void>,
-) {
+  action: (taskId: string) => Promise<T>,
+): Promise<T> {
   try {
-    await action(taskId);
+    return await action(taskId);
   } catch (error) {
     const failedTask = get().transfers.find((task) => task.id === taskId);
     set({

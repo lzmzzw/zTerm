@@ -1,8 +1,10 @@
-// Property-based & concurrency tests for app-layer terminal actions (INV-21)
+// Property-based & concurrency tests for app-layer terminal actions (INV-21, PBT-3.3)
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { SavedSession } from "../features/sessions/types";
 import type { RuntimeSessionInfo } from "../features/terminal/terminalStore";
 import type { PaneNode } from "../features/terminal-layout/types";
+import { type ActiveConnectionKind, visibleRightTools } from "./rightTools";
 import { createTerminalActions } from "./terminalActions";
 
 function makeLeaf(id: string, tabIds: string[]): PaneNode {
@@ -102,6 +104,39 @@ describe("Terminal Actions Concurrency Invariants (INV-21)", () => {
       "pane-1",
       "pane-1-tab-1",
       expect.objectContaining({ runtime_session_id: "rt-winner" }),
+    );
+  });
+
+  it("PBT-3.3: visibleRightTools restricts single-channel transient SSH and preserves core tools", () => {
+    const kindArb: fc.Arbitrary<ActiveConnectionKind> = fc.constantFrom(
+      "none",
+      "local",
+      "ssh",
+      "ssh_transient_multi",
+      "ssh_transient_restricted",
+    );
+    fc.assert(
+      fc.property(kindArb, (kind) => {
+        const tools = visibleRightTools(kind);
+        expect(tools).toContain("monitor");
+        expect(tools).toContain("agent");
+        expect(new Set(tools).size).toBe(tools.length);
+        if (kind === "none") {
+          expect(tools).not.toContain("history");
+        } else {
+          expect(tools).toContain("history");
+        }
+        if (kind === "ssh_transient_restricted" || kind === "local" || kind === "none") {
+          expect(tools).not.toContain("files");
+          expect(tools).not.toContain("containers");
+          expect(tools).not.toContain("tunnels");
+        } else {
+          expect(tools).toContain("files");
+          expect(tools).toContain("containers");
+          expect(tools).toContain("tunnels");
+        }
+      }),
+      { numRuns: 50 },
     );
   });
 });

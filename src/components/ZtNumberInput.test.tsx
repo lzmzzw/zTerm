@@ -1,8 +1,8 @@
 // Author: Liz
 import { act, useState } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { changeInput, renderTestUi } from "../test/harness";
 import { ZtNumberInput } from "./ZtNumberInput";
 
 const cleanups: Array<() => void> = [];
@@ -17,21 +17,13 @@ function render(options: { value?: number | null; min?: number; max?: number; st
       onChange={(next) => { onChange(next); setValue(next); }}
       onClear={options.clearable ? () => { onClear(); setValue(null); } : undefined} />;
   }
-  const container = document.createElement("div");
-  document.body.append(container);
-  const root = createRoot(container);
-  act(() => root.render(<Form />));
-  cleanups.push(() => { act(() => root.unmount()); container.remove(); });
-  const input = container.querySelector("input")!;
-  const buttons = Array.from(container.querySelectorAll("button"));
+  const view = renderTestUi(<Form />);
+  cleanups.push(view.unmount);
+  const input = view.container.querySelector("input")!;
+  const buttons = Array.from(view.container.querySelectorAll("button"));
   return {
     input, buttons, onChange, onClear,
-    type(text: string) {
-      act(() => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    },
+    type(text: string) { changeInput(input, text); },
     key(key: string) { act(() => { input.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })); }); },
     blur() { act(() => { input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); }); },
     click(index: number) { act(() => buttons[index].click()); },

@@ -1,8 +1,8 @@
 // Author: Liz
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 
+import { changeInput, renderTestUi } from "../../test/harness";
 import { AgentApprovalQueue } from "./AgentApprovalQueue";
 import type { McpToolPendingInvocation } from "./mcpStore";
 
@@ -20,24 +20,18 @@ const cleanup: (() => void)[] = [];
 afterEach(() => cleanup.splice(0).forEach((fn) => fn()));
 
 function render(items: McpToolPendingInvocation[], onConfirmTool = vi.fn()) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root = createRoot(container);
-  const update = (pendingInvocations: McpToolPendingInvocation[]) => act(() => root.render(<AgentApprovalQueue pendingInvocations={pendingInvocations} onConfirmTool={onConfirmTool} />));
-  update(items);
-  cleanup.push(() => { act(() => root.unmount()); container.remove(); });
-  const input = () => container.querySelector<HTMLInputElement>("input")!;
+  const view = renderTestUi(<AgentApprovalQueue pendingInvocations={items} onConfirmTool={onConfirmTool} />);
+  const update = (pendingInvocations: McpToolPendingInvocation[]) => view.rerender(
+    <AgentApprovalQueue pendingInvocations={pendingInvocations} onConfirmTool={onConfirmTool} />,
+  );
+  cleanup.push(view.unmount);
+  const input = () => view.container.querySelector<HTMLInputElement>("input")!;
   return {
-    container, update, input,
-    fill(value: string) {
-      act(() => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input(), value);
-        input().dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    },
-    select(index: number) { act(() => container.querySelectorAll<HTMLButtonElement>(".zt-ai-pending-list nav button")[index].click()); },
-    approve: () => container.querySelector<HTMLButtonElement>(".zt-ai-tool-actions button")!,
-    reject: () => container.querySelectorAll<HTMLButtonElement>(".zt-ai-tool-actions button")[1],
+    container: view.container, update, input,
+    fill(value: string) { changeInput(input(), value); },
+    select(index: number) { act(() => view.container.querySelectorAll<HTMLButtonElement>(".zt-ai-pending-list nav button")[index].click()); },
+    approve: () => view.container.querySelector<HTMLButtonElement>(".zt-ai-tool-actions button")!,
+    reject: () => view.container.querySelectorAll<HTMLButtonElement>(".zt-ai-tool-actions button")[1],
   };
 }
 

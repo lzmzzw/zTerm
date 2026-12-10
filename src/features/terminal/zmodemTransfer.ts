@@ -18,6 +18,7 @@ interface TerminalZmodemDataEvent {
   runtimeSessionId: string;
   data: string;
   dataBase64?: string;
+  rawBytes?: Uint8Array;
 }
 
 interface TerminalZmodemLocalFile {
@@ -67,22 +68,26 @@ export function consumeTerminalZmodemData(
   event: TerminalZmodemDataEvent,
   dependencies: ZmodemTransferDependencies,
 ) {
-  if (!event.dataBase64) {
+  if (!event.rawBytes && !event.dataBase64) {
     if (event.data.includes("**\x18B")) reportZmodemDiagnostic("frontend-missing-base64", "", event.runtimeSessionId);
     dependencies.appendOutput(event.runtimeSessionId, event.data);
     return;
   }
 
   let bytes: Uint8Array;
-  try {
-    bytes = decodeBase64Bytes(event.dataBase64);
-  } catch (error) {
-    discardTerminalZmodemController(event.runtimeSessionId);
-    dependencies.appendOutput(
-      event.runtimeSessionId,
-      `\r\nZMODEM 原始输出解码失败：${stringifiedErrorMessage(error)}\r\n`,
-    );
-    return;
+  if (event.rawBytes) {
+    bytes = event.rawBytes;
+  } else {
+    try {
+      bytes = decodeBase64Bytes(event.dataBase64!);
+    } catch (error) {
+      discardTerminalZmodemController(event.runtimeSessionId);
+      dependencies.appendOutput(
+        event.runtimeSessionId,
+        `\r\nZMODEM 原始输出解码失败：${stringifiedErrorMessage(error)}\r\n`,
+      );
+      return;
+    }
   }
   if (!bytes.length) {
     return;

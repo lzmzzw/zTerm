@@ -20,3 +20,13 @@ export function mergeTransferTaskList(current: TransferTask[], incoming: Transfe
     return existing ? newerTransferTask(existing, task) : task;
   });
 }
+
+export function upsertTransferTaskSnapshot(transfers: TransferTask[], task: TransferTask): TransferTask[] {
+  const index = transfers.findIndex((item) => item.id === task.id);
+  if (index < 0) return [task, ...transfers];
+  const next = newerTransferTask(transfers[index], task);
+  if (next === transfers[index]) return transfers;
+  const updated = transfers.slice();
+  updated[index] = next;
+  return updated;
+}

@@ -1,43 +1,9 @@
 // Author: Liz
-import { act, type ReactElement } from "react";
-import { createRoot, type Root } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 
+import { clickElement as click, findButton as button, renderTestUi as render } from "../../test/harness";
 import { ServerMonitorPanel } from "./ServerMonitorPanel";
 import type { ServerInfoSnapshot } from "./serverInfoApi";
-
-function render(ui: ReactElement) {
-  const container = document.createElement("div");
-  document.body.appendChild(container);
-  const root: Root = createRoot(container);
-  act(() => {
-    root.render(ui);
-  });
-  return {
-    container,
-    rerender(ui: ReactElement) {
-      act(() => root.render(ui));
-    },
-    unmount() {
-      act(() => root.unmount());
-      container.remove();
-    },
-  };
-}
-
-function button(container: HTMLElement, label: string) {
-  const match = Array.from(container.querySelectorAll("button")).find(
-    (item) => item.textContent?.trim() === label || item.getAttribute("aria-label") === label,
-  );
-  if (!match) throw new Error(`Button not found: ${label}`);
-  return match as HTMLButtonElement;
-}
-
-async function click(element: HTMLElement) {
-  await act(async () => {
-    element.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-  });
-}
 
 async function chooseSelect(container: HTMLElement, label: string, value: string) {
   const trigger = container.querySelector(`[aria-label="${label}"][role="combobox"]`) as HTMLElement | null;

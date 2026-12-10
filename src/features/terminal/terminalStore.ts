@@ -13,10 +13,12 @@ import {
   consumeTerminalZmodemData,
   releaseTerminalZmodemRuntime,
 } from "./zmodemTransfer";
+import * as terminalOutputFlow from "./terminalOutputFlow";
 import {
   acknowledgeTerminalOutputFlow,
   openTerminalOutputFlow,
   waitForTerminalOutputRender,
+  type DecodedTerminalBinaryFrame,
   type TerminalOutputFlowEvent,
 } from "./terminalOutputFlow";
 import { TerminalReplayBuffer, type TerminalReplayResult } from "./terminalReplay";
@@ -57,6 +59,7 @@ interface TerminalDataEvent {
   runtime_session_id: string;
   data: string;
   data_base64?: string;
+  raw_bytes?: Uint8Array;
   generation?: number | null;
   sequence?: number | null;
 }
@@ -198,6 +201,11 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   bindTerminalEvents() {
     terminalEventSubscribers += 1;
     if (!terminalEventBinding) {
+      if ("setTerminalBinaryFrameHandler" in terminalOutputFlow) {
+        terminalOutputFlow.setTerminalBinaryFrameHandler((runtimeSessionId, frame) => {
+          consumeTerminalBinaryFrame(runtimeSessionId, frame, get);
+        });
+      }
       terminalEventBinding = Promise.all([
         listenTauri<TerminalDataEvent>("terminal:data", (event) => {
           consumeTerminalDataEvent(event.payload, get);
@@ -229,6 +237,9 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
           Object.keys(get().runtimes).map((runtimeSessionId) => ensureTerminalOutputFlow(runtimeSessionId)),
         );
         return () => {
+          if ("setTerminalBinaryFrameHandler" in terminalOutputFlow) {
+            terminalOutputFlow.setTerminalBinaryFrameHandler(null);
+          }
           unlistenData();
           unlistenExit();
           unlistenHistory();
@@ -521,6 +532,7 @@ function consumeTerminalDataEvent(event: TerminalDataEvent, getState: () => Term
         runtimeSessionId,
         data: event.data,
         dataBase64: event.data_base64,
+        rawBytes: event.raw_bytes,
       },
       { appendOutput: getState().appendOutput },
     );
@@ -562,6 +574,23 @@ function consumeTerminalDataEvent(event: TerminalDataEvent, getState: () => Term
     })
     .catch(() => undefined);
   resources.outputAckChain = acknowledge;
+}
+
+function consumeTerminalBinaryFrame(
+  runtimeSessionId: string,
+  frame: DecodedTerminalBinaryFrame,
+  getState: () => TerminalState,
+) {
+  consumeTerminalDataEvent(
+    {
+      runtime_session_id: runtimeSessionId,
+      data: frame.data,
+      raw_bytes: frame.rawBytes,
+      generation: frame.generation,
+      sequence: frame.sequence,
+    },
+    getState,
+  );
 }
 
 function ensureTerminalOutputFlow(
