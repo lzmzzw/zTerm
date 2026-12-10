@@ -109,6 +109,54 @@ pub struct CompositeSshSecretResolver {
 }
 
 impl ExternalLaunchService {
+    fn lock_sessions(&self) -> AppResult<std::sync::MutexGuard<'_, HashMap<String, TransientSshSession>>> {
+        self.inner
+            .sessions
+            .lock()
+            .map_err(|_| AppError::terminal("external session lock was poisoned"))
+    }
+
+    fn lock_pending_launches(
+        &self,
+    ) -> AppResult<std::sync::MutexGuard<'_, VecDeque<ExternalSshLaunchEvent>>> {
+        self.inner
+            .pending_launches
+            .lock()
+            .map_err(|_| AppError::terminal("external launch queue lock was poisoned"))
+    }
+
+    fn lock_pending_local_launches(
+        &self,
+    ) -> AppResult<std::sync::MutexGuard<'_, VecDeque<ExternalLocalLaunchEvent>>> {
+        self.inner
+            .pending_local_launches
+            .lock()
+            .map_err(|_| AppError::terminal("external local launch queue lock was poisoned"))
+    }
+
+    fn enqueue_transient_session(
+        &self,
+        session: SavedSession,
+        password: Option<String>,
+        launch: ExternalSshLaunchEvent,
+    ) -> AppResult<ExternalSshLaunchEvent> {
+        let mut secrets = HashMap::new();
+        if let (Some(credential_ref), Some(password)) = (session.credential_ref.clone(), password) {
+            secrets.insert(credential_ref, password);
+        }
+        let id = session.id.clone();
+        self.lock_sessions()?.insert(
+            id,
+            TransientSshSession {
+                session,
+                secrets,
+                launch: launch.clone(),
+            },
+        );
+        self.lock_pending_launches()?.push_back(launch.clone());
+        Ok(launch)
+    }
+
     pub fn register_local_from_args<I, S>(&self, args: I, cwd: Option<&Path>) -> AppResult<bool>
     where
         I: IntoIterator<Item = S>,
@@ -125,10 +173,7 @@ impl ExternalLaunchService {
         let Some(working_directory) = directory else {
             return Ok(false);
         };
-        self.inner
-            .pending_local_launches
-            .lock()
-            .map_err(|_| AppError::terminal("external local launch queue lock was poisoned"))?
+        self.lock_pending_local_launches()?
             .push_back(ExternalLocalLaunchEvent {
                 id: Uuid::new_v4().to_string(),
                 working_directory,
@@ -137,80 +182,44 @@ impl ExternalLaunchService {
     }
 
     pub fn take_pending_local_launches(&self) -> AppResult<Vec<ExternalLocalLaunchEvent>> {
-        Ok(self
-            .inner
-            .pending_local_launches
-            .lock()
-            .map_err(|_| AppError::terminal("external local launch queue lock was poisoned"))?
-            .drain(..)
-            .collect())
+        Ok(self.lock_pending_local_launches()?.drain(..).collect())
     }
 
     pub fn register_request(
         &self,
         request: ExternalSshLaunchRequest,
     ) -> AppResult<ExternalSshLaunchEvent> {
-        let host = required_text("主机", &request.host)?;
-        let username = required_text("用户名", &request.username)?;
-        if request.port == 0 {
-            return Err(AppError::validation("端口必须大于 0"));
-        }
+        let (host, username) = validated_endpoint(&request.host, &request.username, request.port)?;
         let remote_path =
             required_text("远程路径", &request.remote_path).unwrap_or_else(|_| "/".to_string());
-        let id = format!("{EXTERNAL_SESSION_PREFIX}{}", Uuid::new_v4());
-        let credential_ref = request
-            .password
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .map(|_| format!("{EXTERNAL_CREDENTIAL_PREFIX}{id}:password"));
-        let auth_mode = if request
+        let (id, credential_ref) = new_external_session_ids(request.password.as_deref());
+        let identity_file = request
             .identity_file
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        {
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let auth_mode = if identity_file.is_some() {
             AuthMode::Key
         } else if credential_ref.is_some() {
             AuthMode::Password
         } else {
             AuthMode::None
         };
-        let now = now_ms();
-        let name = format!("{username}@{host}:{}", request.port);
-        let session = SavedSession {
-            id: id.clone(),
-            name: name.clone(),
-            session_type: SessionType::Ssh,
-            group_id: None,
-            host: host.clone(),
-            port: request.port,
-            username: username.clone(),
+        let mut ssh_options = default_external_ssh_options();
+        ssh_options.identity_file = identity_file;
+        let session = build_transient_session(
+            id.clone(),
+            SessionType::Ssh,
+            &host,
+            request.port,
+            &username,
             auth_mode,
-            credential_ref: credential_ref.clone(),
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            created_at_ms: now,
-            updated_at_ms: now,
-            last_used_at_ms: None,
-            ssh_options: Some(SshOptions {
-                connect_timeout_ms: None,
-                keepalive_interval_ms: Some(30_000),
-                proxy_command: None,
-                identity_file: request
-                    .identity_file
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty()),
-                jump_hosts: Vec::new(),
-                tunnels: Vec::new(),
-                container: Some(default_external_container_options()),
-            }),
-            rdp_options: None,
-            local_options: None,
-            ftp_options: None,
-        };
+            credential_ref,
+            Some(ssh_options),
+            None,
+        );
         let launch = ExternalSshLaunchEvent {
-            id: id.clone(),
-            name,
+            id,
+            name: session.name.clone(),
             host,
             port: request.port,
             channel_policy: external_ssh_channel_policy_for_username(&username),
@@ -219,47 +228,16 @@ impl ExternalLaunchService {
             remote_path,
             file_transfer_protocol: None,
         };
-        let mut secrets = HashMap::new();
-        if let (Some(credential_ref), Some(password)) = (credential_ref, request.password) {
-            secrets.insert(credential_ref, password);
-        }
-
-        self.inner
-            .sessions
-            .lock()
-            .map_err(|_| AppError::terminal("external session lock was poisoned"))?
-            .insert(
-                id,
-                TransientSshSession {
-                    session,
-                    secrets,
-                    launch: launch.clone(),
-                },
-            );
-        self.inner
-            .pending_launches
-            .lock()
-            .map_err(|_| AppError::terminal("external launch queue lock was poisoned"))?
-            .push_back(launch.clone());
-        Ok(launch)
+        self.enqueue_transient_session(session, request.password, launch)
     }
 
     pub fn register_file_transfer_request(
         &self,
         request: ExternalFileTransferLaunchRequest,
     ) -> AppResult<ExternalSshLaunchEvent> {
-        let host = required_text("主机", &request.host)?;
-        let username = required_text("用户名", &request.username)?;
-        if request.port == 0 {
-            return Err(AppError::validation("端口必须大于 0"));
-        }
+        let (host, username) = validated_endpoint(&request.host, &request.username, request.port)?;
         let remote_path = normalized_remote_path(&request.remote_path);
-        let id = format!("{EXTERNAL_SESSION_PREFIX}{}", Uuid::new_v4());
-        let credential_ref = request
-            .password
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .map(|_| format!("{EXTERNAL_CREDENTIAL_PREFIX}{id}:password"));
+        let (id, credential_ref) = new_external_session_ids(request.password.as_deref());
         let anonymous = request.protocol == ExternalFileTransferProtocol::Ftp
             && username.eq_ignore_ascii_case("anonymous")
             && credential_ref.is_none();
@@ -268,41 +246,29 @@ impl ExternalLaunchService {
         } else {
             AuthMode::None
         };
-        let now = now_ms();
-        let name = format!("{username}@{host}:{}", request.port);
         let session_type = match request.protocol {
             ExternalFileTransferProtocol::Ftp => SessionType::Ftp,
             ExternalFileTransferProtocol::Sftp => SessionType::Sftp,
         };
-        let session = SavedSession {
-            id: id.clone(),
-            name: name.clone(),
+        let session = build_transient_session(
+            id.clone(),
             session_type,
-            group_id: None,
-            host: host.clone(),
-            port: request.port,
-            username: username.clone(),
+            &host,
+            request.port,
+            &username,
             auth_mode,
-            credential_ref: credential_ref.clone(),
-            description: None,
-            tags: Vec::new(),
-            sort_order: 0,
-            created_at_ms: now,
-            updated_at_ms: now,
-            last_used_at_ms: None,
-            ssh_options: (session_type == SessionType::Sftp).then(default_external_ssh_options),
-            rdp_options: None,
-            local_options: None,
-            ftp_options: (session_type == SessionType::Ftp).then(|| FtpOptions {
+            credential_ref,
+            (session_type == SessionType::Sftp).then(default_external_ssh_options),
+            (session_type == SessionType::Ftp).then(|| FtpOptions {
                 connect_timeout_ms: None,
                 initial_directory: Some(remote_path.clone()),
                 passive_mode: true,
                 anonymous,
             }),
-        };
+        );
         let launch = ExternalSshLaunchEvent {
-            id: id.clone(),
-            name,
+            id,
+            name: session.name.clone(),
             host,
             port: request.port,
             username,
@@ -311,28 +277,7 @@ impl ExternalLaunchService {
             channel_policy: ExternalSshChannelPolicy::Unknown,
             file_transfer_protocol: Some(request.protocol),
         };
-        let mut secrets = HashMap::new();
-        if let (Some(credential_ref), Some(password)) = (credential_ref, request.password) {
-            secrets.insert(credential_ref, password);
-        }
-        self.inner
-            .sessions
-            .lock()
-            .map_err(|_| AppError::terminal("external session lock was poisoned"))?
-            .insert(
-                id,
-                TransientSshSession {
-                    session,
-                    secrets,
-                    launch: launch.clone(),
-                },
-            );
-        self.inner
-            .pending_launches
-            .lock()
-            .map_err(|_| AppError::terminal("external launch queue lock was poisoned"))?
-            .push_back(launch.clone());
-        Ok(launch)
+        self.enqueue_transient_session(session, request.password, launch)
     }
 
     pub fn register_from_args<I, S>(&self, args: I) -> AppResult<Option<ExternalSshLaunchEvent>>
@@ -340,14 +285,7 @@ impl ExternalLaunchService {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let args = args.into_iter().map(Into::into).collect::<Vec<String>>();
-        if let Some(request) = parse_external_file_transfer_launch_args(args.clone())? {
-            return self.register_file_transfer_request(request).map(Some);
-        }
-        match parse_external_ssh_launch_args(args)? {
-            Some(request) => self.register_request(request).map(Some),
-            None => Ok(None),
-        }
+        self.register_from_forwarded_args(args, None)
     }
 
     pub(crate) fn register_from_forwarded_args<I, S>(
@@ -373,24 +311,14 @@ impl ExternalLaunchService {
         if !is_external_session_id(id) {
             return Ok(None);
         }
-        Ok(self
-            .inner
-            .sessions
-            .lock()
-            .map_err(|_| AppError::terminal("external session lock was poisoned"))?
-            .get(id)
-            .map(|entry| entry.session.clone()))
+        Ok(self.lock_sessions()?.get(id).map(|entry| entry.session.clone()))
     }
 
     pub fn get_ssh_options(&self, id: &str) -> AppResult<SshOptions> {
         if !is_external_session_id(id) {
             return Err(AppError::validation("只能读取临时 SSH 连接配置"));
         }
-        let sessions = self
-            .inner
-            .sessions
-            .lock()
-            .map_err(|_| AppError::terminal("external session lock was poisoned"))?;
+        let sessions = self.lock_sessions()?;
         let entry = sessions
             .get(id)
             .ok_or_else(|| AppError::validation("临时 SSH 连接不存在"))?;
@@ -405,11 +333,7 @@ impl ExternalLaunchService {
         if !is_external_session_id(id) {
             return Err(AppError::validation("只能更新临时 SSH 连接配置"));
         }
-        let mut sessions = self
-            .inner
-            .sessions
-            .lock()
-            .map_err(|_| AppError::terminal("external session lock was poisoned"))?;
+        let mut sessions = self.lock_sessions()?;
         let entry = sessions
             .get_mut(id)
             .ok_or_else(|| AppError::validation("临时 SSH 连接不存在"))?;
@@ -439,12 +363,7 @@ impl ExternalLaunchService {
     }
 
     pub fn take_pending_launches(&self) -> AppResult<Vec<ExternalSshLaunchEvent>> {
-        let mut pending = self
-            .inner
-            .pending_launches
-            .lock()
-            .map_err(|_| AppError::terminal("external launch queue lock was poisoned"))?;
-        Ok(pending.drain(..).collect())
+        Ok(self.lock_pending_launches()?.drain(..).collect())
     }
 
     pub fn composite_secret_resolver(
@@ -469,11 +388,7 @@ impl ExternalLaunchService {
         if !is_external_session_id(id) {
             return Ok(None);
         }
-        let sessions = self
-            .inner
-            .sessions
-            .lock()
-            .map_err(|_| AppError::terminal("external session lock was poisoned"))?;
+        let sessions = self.lock_sessions()?;
         let Some(entry) = sessions.get(id) else {
             return Ok(None);
         };
@@ -488,13 +403,60 @@ impl ExternalLaunchService {
         if !is_external_session_id(id) {
             return Ok(None);
         }
-        Ok(self
-            .inner
-            .sessions
-            .lock()
-            .map_err(|_| AppError::terminal("external session lock was poisoned"))?
-            .get(id)
-            .map(|entry| entry.launch.clone()))
+        Ok(self.lock_sessions()?.get(id).map(|entry| entry.launch.clone()))
+    }
+}
+
+fn validated_endpoint(host: &str, username: &str, port: u16) -> AppResult<(String, String)> {
+    let host = required_text("主机", host)?;
+    let username = required_text("用户名", username)?;
+    if port == 0 {
+        return Err(AppError::validation("端口必须大于 0"));
+    }
+    Ok((host, username))
+}
+
+fn new_external_session_ids(password: Option<&str>) -> (String, Option<String>) {
+    let id = format!("{EXTERNAL_SESSION_PREFIX}{}", Uuid::new_v4());
+    let credential_ref = password
+        .filter(|value| !value.is_empty())
+        .map(|_| format!("{EXTERNAL_CREDENTIAL_PREFIX}{id}:password"));
+    (id, credential_ref)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_transient_session(
+    id: String,
+    session_type: SessionType,
+    host: &str,
+    port: u16,
+    username: &str,
+    auth_mode: AuthMode,
+    credential_ref: Option<String>,
+    ssh_options: Option<SshOptions>,
+    ftp_options: Option<FtpOptions>,
+) -> SavedSession {
+    let now = now_ms();
+    SavedSession {
+        id,
+        name: format!("{username}@{host}:{port}"),
+        session_type,
+        group_id: None,
+        host: host.to_string(),
+        port,
+        username: username.to_string(),
+        auth_mode,
+        credential_ref,
+        description: None,
+        tags: Vec::new(),
+        sort_order: 0,
+        created_at_ms: now,
+        updated_at_ms: now,
+        last_used_at_ms: None,
+        ssh_options,
+        rdp_options: None,
+        local_options: None,
+        ftp_options,
     }
 }
 
@@ -640,6 +602,15 @@ where
     parse_external_ssh_launch_args_inner(args, None)
 }
 
+#[derive(Default)]
+struct ParsedSshTarget {
+    host: Option<String>,
+    port: Option<u16>,
+    username: Option<String>,
+    password: Option<String>,
+    identity_file: Option<String>,
+}
+
 fn parse_external_ssh_launch_args_inner<I, S>(
     args: I,
     parent_command_line: Option<String>,
@@ -649,19 +620,12 @@ where
     S: Into<String>,
 {
     let mut args = args.into_iter().map(Into::into).collect::<Vec<_>>();
-    if args.is_empty() {
+    if args.len() <= 1 {
         return Ok(None);
     }
     args.remove(0);
-    if args.is_empty() {
-        return Ok(None);
-    }
 
-    let mut host: Option<String> = None;
-    let mut port: Option<u16> = None;
-    let mut username: Option<String> = None;
-    let mut password: Option<String> = None;
-    let mut identity_file: Option<String> = None;
+    let mut target = ParsedSshTarget::default();
     let mut auto_open_sftp = true;
     let mut remote_path = "/".to_string();
     let mut explicit_external = false;
@@ -678,27 +642,21 @@ where
                 saw_external_client_option |= arg == "-ssh";
                 index += 1;
             }
-            "--host" => {
-                host = Some(take_value(&args, &mut index, "--host")?);
-            }
+            "--host" => target.host = Some(take_value(&args, &mut index, "--host")?),
             "--port" | "-P" => {
-                let label = arg.clone();
-                port = Some(parse_port(&take_value(&args, &mut index, &label)?)?);
+                target.port = Some(parse_port(&take_value(&args, &mut index, &arg)?)?);
                 saw_external_client_option |= arg == "-P";
             }
             "--user" | "--username" | "-l" => {
-                let label = arg.clone();
-                username = Some(take_value(&args, &mut index, &label)?);
+                target.username = Some(take_value(&args, &mut index, &arg)?);
                 saw_external_client_option |= arg == "-l";
             }
             "--password" | "-pw" => {
-                let label = arg.clone();
-                password = Some(take_value(&args, &mut index, &label)?);
+                target.password = Some(take_value(&args, &mut index, &arg)?);
                 saw_external_client_option |= arg == "-pw";
             }
             "--identity-file" | "-i" => {
-                let label = arg.clone();
-                identity_file = Some(take_value(&args, &mut index, &label)?);
+                target.identity_file = Some(take_value(&args, &mut index, &arg)?);
                 saw_external_client_option |= arg == "-i";
             }
             "--sftp" => {
@@ -708,39 +666,30 @@ where
                     "off" | "false" | "none"
                 );
             }
-            "--remote-path" => {
-                remote_path = take_value(&args, &mut index, "--remote-path")?;
-            }
+            "--remote-path" => remote_path = take_value(&args, &mut index, "--remote-path")?,
             _ if lower_arg == "/ssh2" => {
                 explicit_external = true;
                 saw_external_client_option = true;
                 index += 1;
             }
-            _ if lower_arg == "/l" => {
-                username = Some(take_value(&args, &mut index, &arg)?);
-                saw_external_client_option = true;
-            }
-            _ if lower_arg == "/p" => {
-                port = Some(parse_port(&take_value(&args, &mut index, &arg)?)?);
-                saw_external_client_option = true;
-            }
-            _ if lower_arg == "/password" => {
-                password = Some(take_value(&args, &mut index, &arg)?);
-                saw_external_client_option = true;
-            }
-            _ if lower_arg == "/i" => {
-                identity_file = Some(take_value(&args, &mut index, &arg)?);
+            _ if matches!(lower_arg.as_str(), "/l" | "/p" | "/password" | "/i") => {
+                let value = take_value(&args, &mut index, &arg)?;
+                match lower_arg.as_str() {
+                    "/l" => target.username = Some(value),
+                    "/p" => target.port = Some(parse_port(&value)?),
+                    "/password" => target.password = Some(value),
+                    "/i" => target.identity_file = Some(value),
+                    _ => unreachable!(),
+                }
                 saw_external_client_option = true;
             }
             _ if lower_arg == "/n" || lower_arg == "/titlebar" => {
                 skip_option_value(&args, &mut index);
             }
-            _ if lower_arg == "/t" || lower_arg == "/accepthostkeys" => {
-                index += 1;
-            }
+            _ if lower_arg == "/t" || lower_arg == "/accepthostkeys" => index += 1,
             _ if lower_arg == "-url" => {
                 let value = take_value(&args, &mut index, &arg)?;
-                apply_target(&value, &mut host, &mut port, &mut username, &mut password)?;
+                apply_target(&value, &mut target)?;
                 saw_external_client_option = true;
             }
             _ if lower_arg == "-newwin" => {
@@ -749,7 +698,7 @@ where
                     .get(index + 1)
                     .filter(|value| !looks_like_option(value))
                 {
-                    apply_target(value, &mut host, &mut port, &mut username, &mut password)?;
+                    apply_target(value, &mut target)?;
                     index += 2;
                 } else {
                     index += 1;
@@ -765,53 +714,29 @@ where
                 } else {
                     (first_value.clone(), index + 2)
                 };
-                if apply_nested_ssh_command(
-                    &value,
-                    &mut host,
-                    &mut port,
-                    &mut username,
-                    &mut password,
-                    &mut identity_file,
-                )? {
+                if apply_nested_ssh_command(&value, &mut target)? {
                     saw_external_client_option = true;
                 }
                 index = next_index;
             }
-            value if value.starts_with('-') => {
-                index += 1;
-            }
-            value if value.starts_with('/') => {
-                index += 1;
-            }
+            value if value.starts_with('-') || value.starts_with('/') => index += 1,
             value if value.to_ascii_lowercase().ends_with(".moba") => {
-                apply_moba_file_target(
-                    value,
-                    &mut host,
-                    &mut port,
-                    &mut username,
-                    &mut identity_file,
-                )?;
+                apply_moba_file_target(value, &mut target)?;
                 saw_external_client_option = true;
                 saw_moba_file = true;
                 index += 1;
             }
             value => {
-                apply_target(value, &mut host, &mut port, &mut username, &mut password)?;
+                apply_target(value, &mut target)?;
                 index += 1;
             }
         }
     }
 
-    if saw_moba_file && password.is_none() {
+    if saw_moba_file && target.password.is_none() {
         let parent_command_line = parent_command_line.or_else(discover_parent_command_line);
         if let Some(parent_command_line) = parent_command_line {
-            apply_bhost_multauth_command_line(
-                &parent_command_line,
-                &mut host,
-                &mut port,
-                &mut username,
-                &mut password,
-            )?;
+            apply_bhost_multauth_command_line(&parent_command_line, &mut target)?;
         }
     }
 
@@ -819,14 +744,14 @@ where
         return Ok(None);
     }
 
-    let host = required_text("主机", host.as_deref().unwrap_or_default())?;
-    let username = required_text("用户名", username.as_deref().unwrap_or_default())?;
+    let host = required_text("主机", target.host.as_deref().unwrap_or_default())?;
+    let username = required_text("用户名", target.username.as_deref().unwrap_or_default())?;
     Ok(Some(ExternalSshLaunchRequest {
         host,
-        port: port.unwrap_or(22),
+        port: target.port.unwrap_or(22),
         username,
-        password,
-        identity_file,
+        password: target.password,
+        identity_file: target.identity_file,
         auto_open_sftp,
         remote_path,
     }))
@@ -871,26 +796,13 @@ fn discover_parent_command_line() -> Option<String> {
     None
 }
 
-fn apply_moba_file_target(
-    value: &str,
-    host: &mut Option<String>,
-    port: &mut Option<u16>,
-    username: &mut Option<String>,
-    identity_file: &mut Option<String>,
-) -> AppResult<()> {
-    let path = Path::new(value);
-    let text = fs::read_to_string(path)
+fn apply_moba_file_target(value: &str, target: &mut ParsedSshTarget) -> AppResult<()> {
+    let text = fs::read_to_string(Path::new(value))
         .map_err(|error| AppError::validation(format!("读取 MobaXterm 会话文件失败: {error}")))?;
-    apply_moba_session_text(&text, host, port, username, identity_file)
+    apply_moba_session_text(&text, target)
 }
 
-fn apply_moba_session_text(
-    text: &str,
-    host: &mut Option<String>,
-    port: &mut Option<u16>,
-    username: &mut Option<String>,
-    identity_file: &mut Option<String>,
-) -> AppResult<()> {
+fn apply_moba_session_text(text: &str, target: &mut ParsedSshTarget) -> AppResult<()> {
     for line in text.lines() {
         let Some((session_name, definition)) = line.split_once('=') else {
             continue;
@@ -907,25 +819,25 @@ fn apply_moba_session_text(
         else {
             continue;
         };
-        *host = Some(required_text("主机", parsed_host)?);
+        target.host = Some(required_text("主机", parsed_host)?);
         if let Some(parsed_port) = fields.get(2).filter(|value| !value.trim().is_empty()) {
-            *port = Some(parse_port(parsed_port)?);
+            target.port = Some(parse_port(parsed_port)?);
         }
         if let Some(parsed_username) = fields
             .get(3)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty() && *value != "<none>")
         {
-            *username = Some(parsed_username.to_string());
+            target.username = Some(parsed_username.to_string());
         } else if let Some(derived_username) = derive_moba_username(session_name) {
-            *username = Some(derived_username);
+            target.username = Some(derived_username);
         }
         if let Some(parsed_identity) = fields
             .get(15)
             .map(|value| value.trim())
             .filter(|value| !value.is_empty() && *value != "<none>")
         {
-            *identity_file = Some(parsed_identity.to_string());
+            target.identity_file = Some(parsed_identity.to_string());
         }
         return Ok(());
     }
@@ -940,25 +852,15 @@ fn derive_moba_username(session_name: &str) -> Option<String> {
         .or_else(|| name.split_once('_').map(|(left, _)| left))
         .unwrap_or(name)
         .trim();
-    if candidate.is_empty() {
-        None
-    } else {
-        Some(candidate.to_string())
-    }
+    (!candidate.is_empty()).then(|| candidate.to_string())
 }
 
-fn apply_bhost_multauth_command_line(
-    value: &str,
-    host: &mut Option<String>,
-    port: &mut Option<u16>,
-    username: &mut Option<String>,
-    password: &mut Option<String>,
-) -> AppResult<bool> {
+fn apply_bhost_multauth_command_line(value: &str, target: &mut ParsedSshTarget) -> AppResult<bool> {
     let tokens = split_command_line(value);
-    let Some(program) = tokens.first() else {
-        return Ok(false);
-    };
-    if !program.to_ascii_lowercase().ends_with("bhmultauth.exe") {
+    if !tokens
+        .first()
+        .is_some_and(|program| program.to_ascii_lowercase().ends_with("bhmultauth.exe"))
+    {
         return Ok(false);
     }
     let Some(zterm_index) = tokens
@@ -971,10 +873,10 @@ fn apply_bhost_multauth_command_line(
         return Ok(false);
     }
 
-    *host = Some(required_text("主机", &tokens[zterm_index + 1])?);
-    *port = Some(parse_port(&tokens[zterm_index + 2])?);
-    *username = Some(clean_external_token(&tokens[zterm_index + 3]));
-    *password = Some(clean_external_token(&tokens[zterm_index + 4]));
+    target.host = Some(required_text("主机", &tokens[zterm_index + 1])?);
+    target.port = Some(parse_port(&tokens[zterm_index + 2])?);
+    target.username = Some(clean_external_token(&tokens[zterm_index + 3]));
+    target.password = Some(clean_external_token(&tokens[zterm_index + 4]));
     Ok(true)
 }
 
@@ -988,14 +890,14 @@ fn is_zterm_program_token(value: &str) -> bool {
 }
 
 fn skip_option_value(args: &[String], index: &mut usize) {
-    if args
+    *index += if args
         .get(*index + 1)
         .is_some_and(|value| !looks_like_option(value))
     {
-        *index += 2;
+        2
     } else {
-        *index += 1;
-    }
+        1
+    };
 }
 
 fn looks_like_option(value: &str) -> bool {
@@ -1003,19 +905,12 @@ fn looks_like_option(value: &str) -> bool {
     value.starts_with('-') || (value.starts_with('/') && !value.contains("://"))
 }
 
-fn apply_nested_ssh_command(
-    value: &str,
-    host: &mut Option<String>,
-    port: &mut Option<u16>,
-    username: &mut Option<String>,
-    password: &mut Option<String>,
-    identity_file: &mut Option<String>,
-) -> AppResult<bool> {
+fn apply_nested_ssh_command(value: &str, target: &mut ParsedSshTarget) -> AppResult<bool> {
     let tokens = split_command_line(value);
-    let Some(program) = tokens.first() else {
-        return Ok(false);
-    };
-    if !is_ssh_program_token(program) {
+    if !tokens
+        .first()
+        .is_some_and(|program| is_ssh_program_token(program))
+    {
         return Ok(false);
     }
 
@@ -1023,62 +918,41 @@ fn apply_nested_ssh_command(
     while index < tokens.len() {
         let arg = tokens[index].trim();
         match arg {
-            "-p" => {
-                *port = Some(parse_port(&take_nested_value(&tokens, &mut index, "-p")?)?);
-            }
-            "-l" => {
-                *username = Some(take_nested_value(&tokens, &mut index, "-l")?);
-            }
-            "-i" => {
-                *identity_file = Some(take_nested_value(&tokens, &mut index, "-i")?);
-            }
+            "-p" => target.port = Some(parse_port(&take_value(&tokens, &mut index, "-p")?)?),
+            "-l" => target.username = Some(take_value(&tokens, &mut index, "-l")?),
+            "-i" => target.identity_file = Some(take_value(&tokens, &mut index, "-i")?),
             value if value.starts_with("-p") && value.len() > 2 => {
-                *port = Some(parse_port(value[2..].trim_start_matches('='))?);
+                target.port = Some(parse_port(value[2..].trim_start_matches('='))?);
                 index += 1;
             }
             value if value.starts_with("-l") && value.len() > 2 => {
-                *username = Some(value[2..].trim_start_matches('=').to_string());
+                target.username = Some(value[2..].trim_start_matches('=').to_string());
                 index += 1;
             }
             value if value.starts_with("-i") && value.len() > 2 => {
-                *identity_file = Some(value[2..].trim_start_matches('=').to_string());
+                target.identity_file = Some(value[2..].trim_start_matches('=').to_string());
                 index += 1;
             }
             "-b" | "-c" | "-D" | "-E" | "-e" | "-F" | "-I" | "-J" | "-L" | "-m" | "-O" | "-o"
             | "-Q" | "-R" | "-S" | "-W" | "-w" => {
-                skip_nested_option_value(&tokens, &mut index);
+                index += if tokens
+                    .get(index + 1)
+                    .is_some_and(|value| !value.trim().starts_with('-'))
+                {
+                    2
+                } else {
+                    1
+                };
             }
-            value if value.starts_with('-') => {
-                index += 1;
-            }
+            value if value.starts_with('-') => index += 1,
             value => {
-                apply_target(value, host, port, username, password)?;
+                apply_target(value, target)?;
                 index += 1;
             }
         }
     }
 
     Ok(true)
-}
-
-fn take_nested_value(tokens: &[String], index: &mut usize, label: &str) -> AppResult<String> {
-    let value_index = *index + 1;
-    let Some(value) = tokens.get(value_index) else {
-        return Err(AppError::validation(format!("{label} 缺少参数值")));
-    };
-    *index += 2;
-    Ok(value.clone())
-}
-
-fn skip_nested_option_value(tokens: &[String], index: &mut usize) {
-    if tokens
-        .get(*index + 1)
-        .is_some_and(|value| !value.trim().starts_with('-'))
-    {
-        *index += 2;
-    } else {
-        *index += 1;
-    }
 }
 
 fn split_command_line(value: &str) -> Vec<String> {
@@ -1129,48 +1003,31 @@ fn is_ssh_program_token(value: &str) -> bool {
         || program.ends_with("/ssh.exe")
 }
 
-fn apply_target(
-    value: &str,
-    host: &mut Option<String>,
-    port: &mut Option<u16>,
-    username: &mut Option<String>,
-    password: &mut Option<String>,
-) -> AppResult<()> {
+fn apply_target(value: &str, target: &mut ParsedSshTarget) -> AppResult<()> {
     if value.contains("://") {
-        let url = url::Url::parse(value)
+        let url = Url::parse(value)
             .map_err(|error| AppError::validation(format!("连接 URL 无效: {error}")))?;
         if url.scheme() != "ssh" {
             return Err(AppError::validation("外部启动只支持 ssh:// URL"));
         }
         let url_username = clean_external_token(url.username());
         let url_password = url.password().map(clean_external_token);
-        if url_username.starts_with("b64>>")
-            && url_password.as_deref().is_some_and(|item| !item.is_empty())
-        {
-            if let Some(parsed_host) = url.host_str() {
-                *host = Some(parsed_host.to_string());
-            }
-            if let Some(parsed_port) = url.port() {
-                *port = Some(parsed_port);
-            }
-            *username = Some(url_username);
-            *password = url_password;
-            return Ok(());
-        }
-        if apply_xshell_b64_username(&url_username, host, port, username, password)? {
+        let is_gateway_pair = url_username.starts_with("b64>>")
+            && url_password.as_deref().is_some_and(|item| !item.is_empty());
+        if !is_gateway_pair && apply_xshell_b64_username(&url_username, target)? {
             return Ok(());
         }
         if let Some(parsed_host) = url.host_str() {
-            *host = Some(parsed_host.to_string());
+            target.host = Some(parsed_host.to_string());
         }
         if let Some(parsed_port) = url.port() {
-            *port = Some(parsed_port);
+            target.port = Some(parsed_port);
         }
-        if !url_username.trim().is_empty() {
-            *username = Some(url_username);
+        if is_gateway_pair || !url_username.trim().is_empty() {
+            target.username = Some(url_username);
         }
         if let Some(parsed_password) = url_password {
-            *password = Some(parsed_password);
+            target.password = Some(parsed_password);
         }
         return Ok(());
     }
@@ -1180,29 +1037,22 @@ fn apply_target(
         .map(|(left, right)| (Some(left), right))
         .unwrap_or((None, value));
     if let Some(user) = maybe_user.filter(|item| !item.trim().is_empty()) {
-        *username = Some(user.trim().to_string());
+        target.username = Some(user.trim().to_string());
     }
     let (target_host, target_port) = maybe_host
         .rsplit_once(':')
-        .and_then(|(left, right)| parse_port(right).ok().map(|parsed| (left, parsed)))
-        .map(|(left, parsed)| (left, Some(parsed)))
+        .and_then(|(left, right)| parse_port(right).ok().map(|parsed| (left, Some(parsed))))
         .unwrap_or((maybe_host, None));
     if !target_host.trim().is_empty() {
-        *host = Some(target_host.trim().to_string());
+        target.host = Some(target_host.trim().to_string());
     }
     if let Some(parsed_port) = target_port {
-        *port = Some(parsed_port);
+        target.port = Some(parsed_port);
     }
     Ok(())
 }
 
-fn apply_xshell_b64_username(
-    raw_username: &str,
-    host: &mut Option<String>,
-    port: &mut Option<u16>,
-    username: &mut Option<String>,
-    password: &mut Option<String>,
-) -> AppResult<bool> {
+fn apply_xshell_b64_username(raw_username: &str, target: &mut ParsedSshTarget) -> AppResult<bool> {
     let Some(payload) = raw_username.strip_prefix("b64>>") else {
         return Ok(false);
     };
@@ -1211,17 +1061,11 @@ fn apply_xshell_b64_username(
         .map_err(|_| AppError::validation("Xshell b64 URL 用户名无效"))?;
     let decoded_payload = String::from_utf8(decoded_payload)
         .map_err(|_| AppError::validation("Xshell b64 URL 用户名不是有效 UTF-8"))?;
-    apply_xshell_b64_payload(&decoded_payload, host, port, username, password)?;
+    apply_xshell_b64_payload(&decoded_payload, target)?;
     Ok(true)
 }
 
-fn apply_xshell_b64_payload(
-    value: &str,
-    host: &mut Option<String>,
-    port: &mut Option<u16>,
-    username: &mut Option<String>,
-    password: &mut Option<String>,
-) -> AppResult<()> {
+fn apply_xshell_b64_payload(value: &str, target: &mut ParsedSshTarget) -> AppResult<()> {
     let (before_protocol, protocol) = value
         .rsplit_once(':')
         .ok_or_else(|| AppError::validation("Xshell b64 URL 缺少协议"))?;
@@ -1237,21 +1081,23 @@ fn apply_xshell_b64_payload(
     let (credential_part, target_user) = before_host
         .rsplit_once('@')
         .ok_or_else(|| AppError::validation("Xshell b64 URL 缺少用户名"))?;
-
     let (_, parsed_password) = credential_part
         .split_once(':')
         .ok_or_else(|| AppError::validation("Xshell b64 URL 缺少密码"))?;
-    *host = Some(required_text("主机", parsed_host)?);
-    *port = Some(parse_port(parsed_port)?);
-    *username = Some(required_text("用户名", target_user)?);
+    target.host = Some(required_text("主机", parsed_host)?);
+    target.port = Some(parse_port(parsed_port)?);
+    target.username = Some(required_text("用户名", target_user)?);
     if !parsed_password.is_empty() {
-        *password = Some(parsed_password.to_string());
+        target.password = Some(parsed_password.to_string());
     }
     Ok(())
 }
 
 fn clean_external_token(value: &str) -> String {
-    let mut value = percent_decode(value).trim().to_string();
+    let mut value = percent_decode_str(value)
+        .decode_utf8_lossy()
+        .trim()
+        .to_string();
     loop {
         let trimmed = value.trim();
         let quoted = (trimmed.starts_with('"') && trimmed.ends_with('"'))
@@ -1261,37 +1107,6 @@ fn clean_external_token(value: &str) -> String {
         } else {
             return trimmed.to_string();
         }
-    }
-}
-
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Some(decoded) = hex_byte(bytes[index + 1], bytes[index + 2]) {
-                output.push(decoded);
-                index += 3;
-                continue;
-            }
-        }
-        output.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&output).into_owned()
-}
-
-fn hex_byte(high: u8, low: u8) -> Option<u8> {
-    Some(hex_digit(high)? * 16 + hex_digit(low)?)
-}
-
-fn hex_digit(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
     }
 }
 

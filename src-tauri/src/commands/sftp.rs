@@ -35,12 +35,10 @@ pub async fn sftp_list(
     saved_session_id: String,
     path: String,
 ) -> AppResult<Vec<FileEntry>> {
-    let (session, all_sessions) = ssh_session_context(&state, &saved_session_id)?;
-    let secrets = state
-        .external_launch_service()
-        .composite_secret_resolver(state.credential_service());
-    let service = state.sftp_service();
-    service.list(&session, &all_sessions, &secrets, &path).await
+    let ctx = sftp_command_context(&state, &saved_session_id)?;
+    ctx.service
+        .list(&ctx.session, &ctx.all_sessions, &ctx.secrets, &path)
+        .await
 }
 
 #[tauri::command]
@@ -49,13 +47,9 @@ pub async fn sftp_mkdir(
     saved_session_id: String,
     path: String,
 ) -> AppResult<SftpMkdirResult> {
-    let (session, all_sessions) = ssh_session_context(&state, &saved_session_id)?;
-    let secrets = state
-        .external_launch_service()
-        .composite_secret_resolver(state.credential_service());
-    let service = state.sftp_service();
-    service
-        .create_dir(&session, &all_sessions, &secrets, &path)
+    let ctx = sftp_command_context(&state, &saved_session_id)?;
+    ctx.service
+        .create_dir(&ctx.session, &ctx.all_sessions, &ctx.secrets, &path)
         .await?;
     Ok(SftpMkdirResult { created: true })
 }
@@ -67,13 +61,9 @@ pub async fn sftp_delete(
     path: String,
     recursive: bool,
 ) -> AppResult<SftpDeleteResult> {
-    let (session, all_sessions) = ssh_session_context(&state, &saved_session_id)?;
-    let secrets = state
-        .external_launch_service()
-        .composite_secret_resolver(state.credential_service());
-    let service = state.sftp_service();
-    service
-        .delete(&session, &all_sessions, &secrets, &path, recursive)
+    let ctx = sftp_command_context(&state, &saved_session_id)?;
+    ctx.service
+        .delete(&ctx.session, &ctx.all_sessions, &ctx.secrets, &path, recursive)
         .await?;
     Ok(SftpDeleteResult { deleted: true })
 }
@@ -85,13 +75,9 @@ pub async fn sftp_rename(
     from: String,
     to: String,
 ) -> AppResult<SftpRenameResult> {
-    let (session, all_sessions) = ssh_session_context(&state, &saved_session_id)?;
-    let secrets = state
-        .external_launch_service()
-        .composite_secret_resolver(state.credential_service());
-    let service = state.sftp_service();
-    service
-        .rename(&session, &all_sessions, &secrets, &from, &to)
+    let ctx = sftp_command_context(&state, &saved_session_id)?;
+    ctx.service
+        .rename(&ctx.session, &ctx.all_sessions, &ctx.secrets, &from, &to)
         .await?;
     Ok(SftpRenameResult { renamed: true })
 }
@@ -109,7 +95,7 @@ pub async fn sftp_upload(
     group_id: Option<String>,
     group_name: Option<String>,
 ) -> AppResult<TransferTask> {
-    let (session, all_sessions) = ssh_session_context(&state, &saved_session_id)?;
+    let ctx = sftp_command_context(&state, &saved_session_id)?;
     let queue = state.transfer_queue();
     let total_bytes = local_path_total_bytes(&local_path).await?;
     let conflict_policy = conflict_policy.unwrap_or(TransferConflictPolicy::Overwrite);
@@ -124,17 +110,7 @@ pub async fn sftp_upload(
         group_id.as_deref(),
         group_name.as_deref(),
     )?;
-    spawn_transfer(
-        app,
-        state.sftp_service(),
-        queue,
-        session,
-        all_sessions,
-        state
-            .external_launch_service()
-            .composite_secret_resolver(state.credential_service()),
-        task.clone(),
-    );
+    spawn_transfer(app, ctx, queue, task.clone());
     Ok(task)
 }
 
@@ -151,7 +127,7 @@ pub async fn sftp_download(
     group_id: Option<String>,
     group_name: Option<String>,
 ) -> AppResult<TransferTask> {
-    let (session, all_sessions) = ssh_session_context(&state, &saved_session_id)?;
+    let ctx = sftp_command_context(&state, &saved_session_id)?;
     let queue = state.transfer_queue();
     let conflict_policy = conflict_policy.unwrap_or(TransferConflictPolicy::Overwrite);
     let task = queue.enqueue_grouped(
@@ -165,17 +141,7 @@ pub async fn sftp_download(
         group_id.as_deref(),
         group_name.as_deref(),
     )?;
-    spawn_transfer(
-        app,
-        state.sftp_service(),
-        queue,
-        session,
-        all_sessions,
-        state
-            .external_launch_service()
-            .composite_secret_resolver(state.credential_service()),
-        task.clone(),
-    );
+    spawn_transfer(app, ctx, queue, task.clone());
     Ok(task)
 }
 
@@ -190,13 +156,9 @@ pub async fn sftp_check_transfer_conflicts(
     saved_session_id: String,
     items: Vec<TransferConflictCheckItem>,
 ) -> AppResult<Vec<TransferConflict>> {
-    let (session, all_sessions) = ssh_session_context(&state, &saved_session_id)?;
-    let secrets = state
-        .external_launch_service()
-        .composite_secret_resolver(state.credential_service());
-    let service = state.sftp_service();
-    service
-        .check_transfer_conflicts(&session, &all_sessions, &secrets, items)
+    let ctx = sftp_command_context(&state, &saved_session_id)?;
+    ctx.service
+        .check_transfer_conflicts(&ctx.session, &ctx.all_sessions, &ctx.secrets, items)
         .await
 }
 
@@ -233,27 +195,21 @@ pub async fn file_transfer_list_endpoint(
     match endpoint.kind {
         TransferEndpointKind::Local => list_local_directory(&endpoint.path).await,
         TransferEndpointKind::SavedSession => {
-            let session = session_for_endpoint(&state, &endpoint)?;
-            if session.session_type == SessionType::Ftp {
+            let ctx = sftp_command_context_for_endpoint(&state, &endpoint)?;
+            if ctx.session.session_type == SessionType::Ftp {
                 let secret = state
                     .external_launch_service()
-                    .secret_for_external_session(&session.id)?;
+                    .secret_for_external_session(&ctx.session.id)?;
                 return ftp_service::list(
-                    &session,
+                    &ctx.session,
                     &state.credential_service(),
                     secret.as_deref(),
                     &endpoint.path,
                 )
                 .await;
             }
-            let storage = state.storage();
-            let all_sessions = list_sessions(storage.as_ref())?.sessions;
-            let secrets = state
-                .external_launch_service()
-                .composite_secret_resolver(state.credential_service());
-            state
-                .sftp_service()
-                .list(&session, &all_sessions, &secrets, &endpoint.path)
+            ctx.service
+                .list(&ctx.session, &ctx.all_sessions, &ctx.secrets, &endpoint.path)
                 .await
         }
     }
@@ -268,13 +224,13 @@ pub async fn file_transfer_rename_endpoint(
     match endpoint.kind {
         TransferEndpointKind::Local => rename_local_path(&endpoint.path, &to).await?,
         TransferEndpointKind::SavedSession => {
-            let session = session_for_endpoint(&state, &endpoint)?;
-            if session.session_type == SessionType::Ftp {
+            let ctx = sftp_command_context_for_endpoint(&state, &endpoint)?;
+            if ctx.session.session_type == SessionType::Ftp {
                 let secret = state
                     .external_launch_service()
-                    .secret_for_external_session(&session.id)?;
+                    .secret_for_external_session(&ctx.session.id)?;
                 ftp_service::rename(
-                    &session,
+                    &ctx.session,
                     &state.credential_service(),
                     secret.as_deref(),
                     &endpoint.path,
@@ -283,14 +239,8 @@ pub async fn file_transfer_rename_endpoint(
                 .await?;
                 return Ok(SftpRenameResult { renamed: true });
             }
-            let storage = state.storage();
-            let all_sessions = list_sessions(storage.as_ref())?.sessions;
-            let secrets = state
-                .external_launch_service()
-                .composite_secret_resolver(state.credential_service());
-            state
-                .sftp_service()
-                .rename(&session, &all_sessions, &secrets, &endpoint.path, &to)
+            ctx.service
+                .rename(&ctx.session, &ctx.all_sessions, &ctx.secrets, &endpoint.path, &to)
                 .await?;
         }
     }
@@ -306,13 +256,13 @@ pub async fn file_transfer_delete_endpoint(
     match endpoint.kind {
         TransferEndpointKind::Local => delete_local_path(&endpoint.path, recursive).await?,
         TransferEndpointKind::SavedSession => {
-            let session = session_for_endpoint(&state, &endpoint)?;
-            if session.session_type == SessionType::Ftp {
+            let ctx = sftp_command_context_for_endpoint(&state, &endpoint)?;
+            if ctx.session.session_type == SessionType::Ftp {
                 let secret = state
                     .external_launch_service()
-                    .secret_for_external_session(&session.id)?;
+                    .secret_for_external_session(&ctx.session.id)?;
                 ftp_service::delete(
-                    &session,
+                    &ctx.session,
                     &state.credential_service(),
                     secret.as_deref(),
                     &endpoint.path,
@@ -321,14 +271,14 @@ pub async fn file_transfer_delete_endpoint(
                 .await?;
                 return Ok(SftpDeleteResult { deleted: true });
             }
-            let storage = state.storage();
-            let all_sessions = list_sessions(storage.as_ref())?.sessions;
-            let secrets = state
-                .external_launch_service()
-                .composite_secret_resolver(state.credential_service());
-            state
-                .sftp_service()
-                .delete(&session, &all_sessions, &secrets, &endpoint.path, recursive)
+            ctx.service
+                .delete(
+                    &ctx.session,
+                    &ctx.all_sessions,
+                    &ctx.secrets,
+                    &endpoint.path,
+                    recursive,
+                )
                 .await?;
         }
     }
@@ -594,19 +544,8 @@ pub fn transfer_retry(
             task.clone(),
         );
     } else {
-        let (session, all_sessions) = ssh_session_context(&state, &task.saved_session_id)?;
-        let secrets = state
-            .external_launch_service()
-            .composite_secret_resolver(state.credential_service());
-        spawn_transfer(
-            app,
-            state.sftp_service(),
-            queue,
-            session,
-            all_sessions,
-            secrets,
-            task.clone(),
-        );
+        let ctx = sftp_command_context(&state, &task.saved_session_id)?;
+        spawn_transfer(app, ctx, queue, task.clone());
     }
     Ok(task)
 }
@@ -639,28 +578,25 @@ pub fn transfer_clear_all(state: State<'_, AppState>) -> AppResult<usize> {
 
 fn spawn_transfer(
     app: AppHandle,
-    service: SftpService,
+    ctx: SftpCommandContext,
     queue: TransferQueue,
-    session: crate::models::session::SavedSession,
-    all_sessions: Vec<crate::models::session::SavedSession>,
-    credential_service: CompositeSshSecretResolver,
     task: TransferTask,
 ) {
     let task_for_run = task.clone();
-    let session_for_run = session.clone();
+    let session_for_run = ctx.session.clone();
     let _ = spawn_managed_transfer(
         Some(app),
         queue,
         task,
-        vec![session],
+        vec![ctx.session],
         move |control, mut progress| async move {
             match task_for_run.direction {
                 TransferDirection::Upload => {
-                    service
+                    ctx.service
                         .upload_path(
                             &session_for_run,
-                            &all_sessions,
-                            &credential_service,
+                            &ctx.all_sessions,
+                            &ctx.secrets,
                             &task_for_run.local_path,
                             &task_for_run.remote_path,
                             task_for_run.kind,
@@ -671,11 +607,11 @@ fn spawn_transfer(
                         .await
                 }
                 TransferDirection::Download => {
-                    service
+                    ctx.service
                         .download_path(
                             &session_for_run,
-                            &all_sessions,
-                            &credential_service,
+                            &ctx.all_sessions,
+                            &ctx.secrets,
                             &task_for_run.remote_path,
                             &task_for_run.local_path,
                             task_for_run.kind,
@@ -864,6 +800,41 @@ fn optional_session_for_endpoint(
             ssh_session_context(state, saved_session_id).map(|(session, _)| Some(session))
         }
     }
+}
+
+struct SftpCommandContext {
+    session: crate::models::session::SavedSession,
+    all_sessions: Vec<crate::models::session::SavedSession>,
+    secrets: CompositeSshSecretResolver,
+    service: SftpService,
+}
+
+fn sftp_command_context(
+    state: &State<'_, AppState>,
+    saved_session_id: &str,
+) -> AppResult<SftpCommandContext> {
+    let (session, all_sessions) = ssh_session_context(state, saved_session_id)?;
+    let secrets = state
+        .external_launch_service()
+        .composite_secret_resolver(state.credential_service());
+    let service = state.sftp_service();
+    Ok(SftpCommandContext {
+        session,
+        all_sessions,
+        secrets,
+        service,
+    })
+}
+
+fn sftp_command_context_for_endpoint(
+    state: &State<'_, AppState>,
+    endpoint: &TransferEndpoint,
+) -> AppResult<SftpCommandContext> {
+    let saved_session_id = endpoint
+        .saved_session_id
+        .as_deref()
+        .ok_or_else(|| crate::error::AppError::validation("远程端点必须选择已保存会话"))?;
+    sftp_command_context(state, saved_session_id)
 }
 
 fn ssh_session_context(

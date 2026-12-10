@@ -56,6 +56,7 @@ pub struct TerminalDataEvent {
     pub generation: u64,
     pub sequence: u64,
     pub data: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub data_base64: String,
 }
 

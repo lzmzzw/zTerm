@@ -1,6 +1,6 @@
 // Author: Liz
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::atomic::{AtomicU32, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -361,8 +361,13 @@ pub fn list_session_command_groups(
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        for group in &mut groups {
-            group.items = list_command_group_items(connection, &group.id)?;
+        if !groups.is_empty() {
+            let mut items_by_group = list_command_group_items_batch(connection, &groups)?;
+            for group in &mut groups {
+                if let Some(items) = items_by_group.remove(&group.id) {
+                    group.items = items;
+                }
+            }
         }
 
         Ok(groups)
@@ -602,23 +607,36 @@ fn map_command_group_item(row: &Row<'_>) -> rusqlite::Result<SessionCommandGroup
     })
 }
 
-fn list_command_group_items(
+fn list_command_group_items_batch(
     connection: &rusqlite::Connection,
-    group_id: &str,
-) -> AppResult<Vec<SessionCommandGroupItem>> {
-    let mut statement = connection.prepare(
-        "
-        select id, group_id, command, sort_order, created_at_ms, updated_at_ms
-        from session_command_group_items
-        where group_id = ?1
-        order by sort_order, id
-        ",
-    )?;
-    let result = statement
-        .query_map([group_id], map_command_group_item)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(Into::into);
-    result
+    groups: &[SessionCommandGroup],
+) -> AppResult<HashMap<String, Vec<SessionCommandGroupItem>>> {
+    let mut items_by_group: HashMap<String, Vec<SessionCommandGroupItem>> =
+        HashMap::with_capacity(groups.len());
+    for chunk in groups.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "
+            select id, group_id, command, sort_order, created_at_ms, updated_at_ms
+            from session_command_group_items
+            where group_id in ({placeholders})
+            order by group_id, sort_order, id
+            "
+        );
+        let params = chunk
+            .iter()
+            .map(|group| Value::Text(group.id.clone()))
+            .collect::<Vec<_>>();
+        let mut statement = connection.prepare(&sql)?;
+        for row in statement.query_map(params_from_iter(params), map_command_group_item)? {
+            let item = row?;
+            items_by_group
+                .entry(item.group_id.clone())
+                .or_default()
+                .push(item);
+        }
+    }
+    Ok(items_by_group)
 }
 
 fn normalize_group_commands(commands: Vec<String>) -> AppResult<Vec<String>> {

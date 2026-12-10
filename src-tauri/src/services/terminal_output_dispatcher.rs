@@ -17,8 +17,9 @@ use crate::{
 };
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
-const FLUSH_DATA_THRESHOLD_BYTES: usize = 32 * 1024;
+const FLUSH_DATA_THRESHOLD_BYTES: usize = 64 * 1024;
 const OUTPUT_QUEUE_CAPACITY: usize = 256;
+const RAW_BINARY_LATCH_DURATION: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct TerminalOutputDispatcher {
@@ -49,7 +50,12 @@ impl TerminalOutputDispatcher {
         let Some(sender) = &self.sender else {
             return true;
         };
-        let Some(flow) = self.flow.reserve(runtime_session_id, raw_bytes.len()) else {
+        let byte_len = if raw_bytes.is_empty() {
+            data.len()
+        } else {
+            raw_bytes.len()
+        };
+        let Some(flow) = self.flow.reserve(runtime_session_id, byte_len) else {
             return false;
         };
         sender
@@ -82,6 +88,11 @@ impl TerminalOutputDispatcher {
 
     pub fn remove_runtime(&self, runtime_session_id: &str) {
         self.flow.remove(runtime_session_id);
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(TerminalOutputMessage::RemoveRuntime {
+                runtime_session_id: runtime_session_id.to_string(),
+            });
+        }
     }
 
     pub fn stop_reason(&self, runtime_session_id: &str) -> Option<String> {
@@ -111,6 +122,9 @@ enum TerminalOutputMessage {
     FlushRuntime {
         runtime_session_id: String,
         ack: mpsc::Sender<()>,
+    },
+    RemoveRuntime {
+        runtime_session_id: String,
     },
 }
 
@@ -154,6 +168,9 @@ fn run_dispatcher_events(
                 }
                 let _ = ack.send(());
             }
+            Ok(TerminalOutputMessage::RemoveRuntime { runtime_session_id }) => {
+                batcher.remove_runtime(&runtime_session_id);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 for event in batcher.flush_all() {
                     emit(event);
@@ -172,6 +189,7 @@ fn run_dispatcher_events(
 #[derive(Default)]
 struct TerminalOutputBatcher {
     pending: HashMap<String, PendingTerminalOutput>,
+    raw_binary_until: HashMap<String, Instant>,
 }
 
 #[derive(Default)]
@@ -207,7 +225,9 @@ impl TerminalOutputBatcher {
         pending.raw_bytes.extend(raw_bytes);
         pending.generation = flow.generation;
         pending.sequence = flow.sequence;
-        if pending.raw_bytes.len() >= FLUSH_DATA_THRESHOLD_BYTES {
+        if pending.raw_bytes.len() >= FLUSH_DATA_THRESHOLD_BYTES
+            || pending.data.len() >= FLUSH_DATA_THRESHOLD_BYTES
+        {
             if let Some(event) = self.flush_runtime(&runtime_session_id) {
                 flushed.push(event);
             }
@@ -215,17 +235,57 @@ impl TerminalOutputBatcher {
         flushed
     }
 
+    fn remove_runtime(&mut self, runtime_session_id: &str) {
+        self.pending.remove(runtime_session_id);
+        self.raw_binary_until.remove(runtime_session_id);
+    }
+
     fn flush_runtime(&mut self, runtime_session_id: &str) -> Option<TerminalDataEvent> {
         let pending = self.pending.remove(runtime_session_id)?;
         if pending.data.is_empty() && pending.raw_bytes.is_empty() {
             return None;
         }
+        let (data, data_base64) = if pending.raw_bytes.is_empty() {
+            (pending.data, String::new())
+        } else {
+            let now = Instant::now();
+            let has_zdle = pending.raw_bytes.contains(&0x18);
+            if has_zdle {
+                self.raw_binary_until.insert(
+                    runtime_session_id.to_string(),
+                    now + RAW_BINARY_LATCH_DURATION,
+                );
+            }
+            let latched = match self.raw_binary_until.get(runtime_session_id) {
+                Some(&until) if now < until => true,
+                Some(_) => {
+                    self.raw_binary_until.remove(runtime_session_id);
+                    false
+                }
+                None => false,
+            };
+            let needs_raw = latched || has_zdle || pending.raw_bytes.last() == Some(&0x2a);
+            if needs_raw {
+                (
+                    String::new(),
+                    general_purpose::STANDARD.encode(pending.raw_bytes),
+                )
+            } else {
+                match String::from_utf8(pending.raw_bytes) {
+                    Ok(utf8) => (utf8, String::new()),
+                    Err(error) => (
+                        String::new(),
+                        general_purpose::STANDARD.encode(error.into_bytes()),
+                    ),
+                }
+            }
+        };
         Some(TerminalDataEvent {
             runtime_session_id: runtime_session_id.to_string(),
             generation: pending.generation,
             sequence: pending.sequence,
-            data: pending.data,
-            data_base64: general_purpose::STANDARD.encode(pending.raw_bytes),
+            data,
+            data_base64,
         })
     }
 
@@ -360,8 +420,112 @@ mod tests {
             .expect("runtime output should flush");
         assert_eq!(event.runtime_session_id, "runtime-1");
         assert_eq!((event.generation, event.sequence), (1, 2));
-        assert_eq!(event.data, "ab");
+        assert_eq!(event.data, "");
         assert_eq!(event.data_base64, "YWL/");
+    }
+
+    #[test]
+    fn pure_utf8_chunks_without_zmodem_markers_emit_only_text_payload() {
+        let mut batcher = TerminalOutputBatcher::default();
+        assert!(batcher
+            .push(
+                "utf8".to_string(),
+                String::new(),
+                "hello 中文🚀\r\n".as_bytes().to_vec(),
+                flow(1),
+            )
+            .is_empty());
+
+        let event = batcher
+            .flush_runtime("utf8")
+            .expect("UTF-8 batch should flush");
+        assert_eq!(event.data, "hello 中文🚀\r\n");
+        assert!(event.data_base64.is_empty());
+        let json = serde_json::to_string(&event).expect("event should serialize");
+        assert!(
+            !json.contains("data_base64"),
+            "empty data_base64 must be omitted from IPC JSON"
+        );
+    }
+
+    #[test]
+    fn zmodem_trailing_star_and_invalid_utf8_emit_base64_only_and_latch_raw_mode() {
+        use base64::{engine::general_purpose, Engine as _};
+
+        let mut batcher = TerminalOutputBatcher::default();
+
+        // Trailing '*' (0x2a) could be the start of a ZMODEM header split across reads.
+        batcher.push("star".to_string(), String::new(), b"prompt*".to_vec(), flow(1));
+        let star_event = batcher
+            .flush_runtime("star")
+            .expect("trailing star should flush");
+        assert_eq!(star_event.data, "");
+        assert_eq!(
+            star_event.data_base64,
+            general_purpose::STANDARD.encode(b"prompt*")
+        );
+
+        // Split/invalid UTF-8 falls back cleanly to base64-only without corrupting bytes.
+        batcher.push(
+            "split".to_string(),
+            String::new(),
+            vec![0xe4, 0xb8],
+            flow(1),
+        );
+        let split_event = batcher
+            .flush_runtime("split")
+            .expect("split UTF-8 should flush");
+        assert_eq!(split_event.data, "");
+        assert_eq!(
+            split_event.data_base64,
+            general_purpose::STANDARD.encode([0xe4, 0xb8])
+        );
+
+        // 0x18 (ZDLE / ZMODEM) emits base64-only and latches raw mode for follow-up packets.
+        batcher.push(
+            "zmodem".to_string(),
+            String::new(),
+            b"rz\r**\x18B00000000000000\r\n".to_vec(),
+            flow(1),
+        );
+        let first = batcher
+            .flush_runtime("zmodem")
+            .expect("ZMODEM header should flush");
+        assert_eq!(first.data, "");
+        assert_eq!(
+            first.data_base64,
+            general_purpose::STANDARD.encode(b"rz\r**\x18B00000000000000\r\n")
+        );
+
+        // Follow-up pure-ASCII ZMODEM packet must still stay base64-only while latched.
+        batcher.push(
+            "zmodem".to_string(),
+            String::new(),
+            b"follow-up-packet".to_vec(),
+            flow(2),
+        );
+        let followup = batcher
+            .flush_runtime("zmodem")
+            .expect("follow-up packet should flush");
+        assert_eq!(followup.data, "");
+        assert_eq!(
+            followup.data_base64,
+            general_purpose::STANDARD.encode(b"follow-up-packet")
+        );
+
+        // Removing the runtime clears the raw-binary latch.
+        batcher.remove_runtime("zmodem");
+        batcher.push(
+            "zmodem".to_string(),
+            String::new(),
+            b"normal-text".to_vec(),
+            flow(3),
+        );
+        let after_remove = batcher
+            .flush_runtime("zmodem")
+            .expect("text after remove should flush");
+        assert_eq!(after_remove.data, "normal-text");
+        assert!(after_remove.data_base64.is_empty());
     }
 
     #[test]

@@ -65,6 +65,7 @@ const SFTP_MAX_INFLIGHT_REQUESTS: usize = 64;
 const SFTP_CACHE_IDLE_TTL: Duration = Duration::from_secs(90);
 const SFTP_CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 const SFTP_CACHE_MAX_ENTRIES: usize = 8;
+const SFTP_FRESH_SESSION_PROBE_SKIP: Duration = Duration::from_secs(10);
 const SFTP_LIST_MAX_ATTEMPTS: usize = 3;
 const SFTP_COMPLETION_LIST_MAX_ENTRIES: usize = 5_000;
 const SFTP_LIST_RETRY_DELAY: Duration = Duration::from_millis(150);
@@ -522,16 +523,24 @@ impl SftpService {
             .cached_sftp_session_for_transfer(session, all_sessions, secrets, control.as_ref())
             .await?;
         let sftp = lease.entry.sftp.lock().await;
+        let mut pooled_publisher = lease.entry.publisher.lock().await;
         let result = async {
             let mut transferred = 0_u64;
             transfer_checkpoint(control.as_ref()).await?;
-            let (publisher, _publisher_connection) = connect_transfer_publisher(
-                &lease.entry._connection,
-                session,
-                all_sessions,
-                secrets,
-            )
-            .await?;
+            if pooled_publisher.is_none() {
+                *pooled_publisher = Some(
+                    connect_transfer_publisher(
+                        &lease.entry._connection,
+                        session,
+                        all_sessions,
+                        secrets,
+                    )
+                    .await?,
+                );
+            }
+            let (publisher, _publisher_connection) = pooled_publisher
+                .as_ref()
+                .expect("pooled SFTP publisher must be initialized");
 
             if metadata.is_dir() {
                 let total_bytes =
@@ -614,6 +623,7 @@ impl SftpService {
             Ok(())
         }
         .await;
+        drop(pooled_publisher);
         drop(sftp);
         if result.is_ok() {
             lease.entry.touch();
@@ -1013,6 +1023,7 @@ impl SftpService {
                         key,
                         entry,
                         eviction_epoch,
+                        needs_liveness_probe: false,
                     });
                 }
 
@@ -1024,17 +1035,21 @@ impl SftpService {
                     key,
                     entry,
                     eviction_epoch,
+                    needs_liveness_probe: false,
                 })
             }
             SftpCacheLane::BulkTransfer => {
                 let (idle_entry, eviction_epoch) = self.cache.take_idle_bulk(&key);
                 if let Some(entry) = idle_entry {
                     entry._connection.verify_host_keys()?;
+                    let needs_liveness_probe =
+                        !should_skip_sftp_liveness_probe(entry.last_used(), Instant::now());
                     entry.touch();
                     return Ok(CachedSftpLease {
                         key,
                         entry,
                         eviction_epoch,
+                        needs_liveness_probe,
                     });
                 }
 
@@ -1044,6 +1059,7 @@ impl SftpService {
                     key,
                     entry,
                     eviction_epoch,
+                    needs_liveness_probe: false,
                 })
             }
         }
@@ -1078,6 +1094,11 @@ impl SftpService {
                 Err(error) => return Err(error),
             };
 
+            if !lease.needs_liveness_probe {
+                lease.entry.touch();
+                return Ok(lease);
+            }
+
             let probe_result = {
                 let sftp = lease.entry.sftp.lock().await;
                 sftp.try_exists("/")
@@ -1086,6 +1107,7 @@ impl SftpService {
             };
             match probe_result {
                 Ok(_) => {
+                    *lease.entry.publisher.lock().await = None;
                     lease.entry.touch();
                     return Ok(lease);
                 }
@@ -1365,6 +1387,11 @@ struct CachedSftpLease {
     entry: Arc<CachedSftpSession>,
     key: SftpCacheKey,
     eviction_epoch: u64,
+    needs_liveness_probe: bool,
+}
+
+fn should_skip_sftp_liveness_probe(last_used: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_used) < SFTP_FRESH_SESSION_PROBE_SKIP
 }
 
 struct CachedSftpSession {
@@ -1372,6 +1399,7 @@ struct CachedSftpSession {
     last_used: Mutex<Instant>,
     metadata: SftpSessionMetadata,
     sftp: AsyncMutex<RusshSftpSession>,
+    publisher: AsyncMutex<Option<(RemotePublisher, PublisherConnectionGuard)>>,
 }
 
 impl CachedSftpSession {
@@ -1381,6 +1409,7 @@ impl CachedSftpSession {
             last_used: Mutex::new(Instant::now()),
             metadata,
             sftp: AsyncMutex::new(connection.sftp),
+            publisher: AsyncMutex::new(None),
         }
     }
 
@@ -2395,6 +2424,23 @@ mod tests {
         assert_eq!(server.stat_calls.load(Ordering::SeqCst), 4);
         assert_eq!(server.mkdir_calls.load(Ordering::SeqCst), 4);
         sftp.close().await.unwrap();
+    }
+
+    #[test]
+    fn sftp_fresh_session_skips_liveness_probe_within_ten_seconds() {
+        let used_at = std::time::Instant::now();
+        assert!(super::should_skip_sftp_liveness_probe(
+            used_at,
+            used_at + Duration::from_secs(9)
+        ));
+        assert!(!super::should_skip_sftp_liveness_probe(
+            used_at,
+            used_at + Duration::from_secs(10)
+        ));
+        assert!(!super::should_skip_sftp_liveness_probe(
+            used_at,
+            used_at + Duration::from_secs(30)
+        ));
     }
 }
 

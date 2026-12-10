@@ -670,11 +670,9 @@ fn save_zmodem_file_sync(
 #[derive(Default)]
 struct TerminalReaderOutput {
     snapshot_decoder: TerminalUtf8Decoder,
-    visible_decoder: TerminalUtf8Decoder,
 }
 
 struct TerminalReaderChunk {
-    text: String,
     bytes: Vec<u8>,
     history_changed: bool,
 }
@@ -698,7 +696,6 @@ impl TerminalReaderOutput {
             .visible_output_bytes_after_suppression(runtime_session_id, &filtered)
             .unwrap_or(filtered);
         TerminalReaderChunk {
-            text: self.visible_decoder.decode(&visible),
             bytes: visible,
             history_changed,
         }
@@ -709,8 +706,6 @@ impl TerminalReaderOutput {
         if !tail.is_empty() {
             let _ = manager.record_output(runtime_session_id, &tail);
         }
-        // 原始字节已发送，前端独立拥有其流式解码状态。不得为 EOF 合成协议字节。
-        let _ = self.visible_decoder.finish();
     }
 }
 
@@ -841,7 +836,7 @@ pub(crate) fn spawn_terminal_reader(
                                 );
                             }
                         }
-                        if !output_dispatcher.push(&runtime_session_id, chunk.text, chunk.bytes) {
+                        if !output_dispatcher.push(&runtime_session_id, String::new(), chunk.bytes) {
                             output_stop_message =
                                 output_dispatcher.stop_reason(&runtime_session_id);
                             break;
@@ -1289,14 +1284,14 @@ mod tests {
         let (history, manager) = reader_output_fixture();
         let mut output = super::TerminalReaderOutput::default();
         let input = "提示> 中文🚀\r\n";
-        let mut text = String::new();
+        let mut streamed = Vec::new();
         for byte in input.as_bytes() {
             let chunk = output.consume("utf8", &[*byte], &history, &manager);
             assert_eq!(chunk.bytes, vec![*byte]);
-            text.push_str(&chunk.text);
+            streamed.extend_from_slice(&chunk.bytes);
         }
         output.finish_snapshot("utf8", &manager);
-        assert_eq!(text, input);
+        assert_eq!(String::from_utf8(streamed).unwrap(), input);
         assert_eq!(
             manager.output_tail("utf8", 1024).unwrap().as_deref(),
             Some(input)
@@ -1307,7 +1302,6 @@ mod tests {
         let raw = b"**\x18B\xff\xe4";
         let chunk = output.consume("utf8", raw, &history, &manager);
         assert_eq!(chunk.bytes, raw);
-        assert_eq!(chunk.text, "**\x18B\u{fffd}");
         output.finish_snapshot("utf8", &manager);
         let expected = format!("{input}{}", String::from_utf8_lossy(raw));
         assert_eq!(manager.output_tail("utf8", 1024).unwrap(), Some(expected));
@@ -1382,10 +1376,8 @@ mod tests {
         assert!(first.bytes.is_empty());
         let second = output.consume("probe", b"D:0\r\n\xe4", &history, &manager);
         assert_eq!(second.bytes, vec![0xe4]);
-        assert!(second.text.is_empty());
         let third = output.consume("probe", b"\xb8\xad\xff", &history, &manager);
         assert_eq!(third.bytes, vec![0xb8, 0xad, 0xff]);
-        assert_eq!(third.text, "中\u{fffd}");
         output.finish_snapshot("probe", &manager);
         assert_eq!(
             manager.output_tail("probe", 1024).unwrap().as_deref(),

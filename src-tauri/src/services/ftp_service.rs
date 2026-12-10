@@ -1,7 +1,10 @@
 // Author: Liz
 use std::{
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use suppaftp::{list::File, tokio::AsyncFtpStream, types::FileType as FtpTransferType, Mode};
@@ -27,6 +30,106 @@ use crate::{
 };
 
 const BUFFER_SIZE: usize = 64 * 1024;
+const FTP_POOL_MAX_IDLE_PER_KEY: usize = 2;
+const FTP_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FtpPoolKey {
+    host: String,
+    port: u16,
+    username: String,
+    tls_mode: &'static str,
+    passive_mode: bool,
+    credential_ref: Option<String>,
+    updated_at_ms: i64,
+    transient_secret_hash: Option<u64>,
+}
+
+type FtpPoolMap = HashMap<FtpPoolKey, Vec<(AsyncFtpStream, Instant)>>;
+
+fn ftp_pool() -> &'static Mutex<FtpPoolMap> {
+    static POOL: OnceLock<Mutex<FtpPoolMap>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ftp_pool_key(session: &SavedSession, transient_secret: Option<&str>) -> FtpPoolKey {
+    let options = session.ftp_options.as_ref();
+    let anonymous = options.map(|o| o.anonymous).unwrap_or(false);
+    let passive_mode = options.map(|o| o.passive_mode).unwrap_or(true);
+    let username = if anonymous {
+        "anonymous".to_string()
+    } else {
+        session.username.trim().to_string()
+    };
+    let transient_secret_hash = if anonymous {
+        None
+    } else {
+        transient_secret.map(|secret| {
+            let mut hasher = DefaultHasher::new();
+            secret.hash(&mut hasher);
+            hasher.finish()
+        })
+    };
+    FtpPoolKey {
+        host: session.host.trim().to_string(),
+        port: session.port,
+        username,
+        tls_mode: "plain",
+        passive_mode,
+        credential_ref: if anonymous {
+            None
+        } else {
+            session.credential_ref.clone()
+        },
+        updated_at_ms: session.updated_at_ms,
+        transient_secret_hash,
+    }
+}
+
+fn pop_idle_connection(key: &FtpPoolKey) -> Option<AsyncFtpStream> {
+    let mut pool = ftp_pool().lock().ok()?;
+    let now = Instant::now();
+    let entries = pool.get_mut(key)?;
+    entries.retain(|(_, returned_at)| now.duration_since(*returned_at) <= FTP_POOL_IDLE_TTL);
+    let stream = entries.pop().map(|(stream, _)| stream);
+    if entries.is_empty() {
+        pool.remove(key);
+    }
+    stream
+}
+
+fn return_idle_connection(key: FtpPoolKey, stream: AsyncFtpStream) {
+    let Ok(mut pool) = ftp_pool().lock() else {
+        return;
+    };
+    let now = Instant::now();
+    pool.retain(|_, entries| {
+        entries.retain(|(_, returned_at)| now.duration_since(*returned_at) <= FTP_POOL_IDLE_TTL);
+        !entries.is_empty()
+    });
+    let entries = pool.entry(key).or_default();
+    if entries.len() < FTP_POOL_MAX_IDLE_PER_KEY {
+        entries.push((stream, now));
+    }
+}
+
+async fn checkout_connection(
+    session: &SavedSession,
+    credentials: &CredentialService,
+    transient_secret: Option<&str>,
+) -> AppResult<(FtpPoolKey, AsyncFtpStream)> {
+    if session.session_type != SessionType::Ftp {
+        return Err(AppError::unsupported("FTP 服务只支持 FTP 会话"));
+    }
+    let key = ftp_pool_key(session, transient_secret);
+    while let Some(mut stream) = pop_idle_connection(&key) {
+        if stream.noop().await.is_ok() {
+            return Ok((key, stream));
+        }
+    }
+    let stream = connect(session, credentials, transient_secret).await?;
+    Ok((key, stream))
+}
 
 pub async fn test_connection(
     session: &SavedSession,
@@ -45,9 +148,10 @@ pub async fn list(
     transient_secret: Option<&str>,
     path: &str,
 ) -> AppResult<Vec<FileEntry>> {
-    let mut ftp = connect(session, credentials, transient_secret).await?;
+    let remote_path = required_remote_path(path)?;
+    let (key, mut ftp) = checkout_connection(session, credentials, transient_secret).await?;
     let lines = ftp
-        .list(Some(required_remote_path(path)?))
+        .list(Some(remote_path))
         .await
         .map_err(ftp_error)?;
     let mut entries = lines
@@ -82,7 +186,7 @@ pub async fn list(
             .cmp(&right.kind)
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
     });
-    let _ = ftp.quit().await;
+    return_idle_connection(key, ftp);
     Ok(entries)
 }
 
@@ -92,9 +196,9 @@ pub async fn exists(
     transient_secret: Option<&str>,
     path: &str,
 ) -> AppResult<bool> {
-    let mut ftp = connect(session, credentials, transient_secret).await?;
-    let exists = ftp.size(path).await.is_ok() || ftp.cwd(path).await.is_ok();
-    let _ = ftp.quit().await;
+    let (key, mut ftp) = checkout_connection(session, credentials, transient_secret).await?;
+    let exists = remote_exists(&mut ftp, path).await;
+    return_idle_connection(key, ftp);
     Ok(exists)
 }
 
@@ -105,11 +209,11 @@ pub async fn rename(
     from: &str,
     to: &str,
 ) -> AppResult<()> {
-    let mut ftp = connect(session, credentials, transient_secret).await?;
-    ftp.rename(required_remote_path(from)?, required_remote_path(to)?)
-        .await
-        .map_err(ftp_error)?;
-    let _ = ftp.quit().await;
+    let from = required_remote_path(from)?;
+    let to = required_remote_path(to)?;
+    let (key, mut ftp) = checkout_connection(session, credentials, transient_secret).await?;
+    ftp.rename(from, to).await.map_err(ftp_error)?;
+    return_idle_connection(key, ftp);
     Ok(())
 }
 
@@ -120,8 +224,8 @@ pub async fn delete(
     path: &str,
     recursive: bool,
 ) -> AppResult<()> {
-    let path = required_destructive_path(path)?.to_string();
-    let mut ftp = connect(session, credentials, transient_secret).await?;
+    let path = required_destructive_path(path)?;
+    let (key, mut ftp) = checkout_connection(session, credentials, transient_secret).await?;
     if is_directory(&mut ftp, &path).await {
         if recursive {
             remove_directory_recursive(&mut ftp, &path).await?;
@@ -131,7 +235,7 @@ pub async fn delete(
     } else {
         ftp.rm(&path).await.map_err(ftp_error)?;
     }
-    let _ = ftp.quit().await;
+    return_idle_connection(key, ftp);
     Ok(())
 }
 
@@ -152,17 +256,18 @@ where
 {
     let local_path = PathBuf::from(local_path);
     let metadata = fs::metadata(&local_path).await?;
-    let mut ftp = connect(session, credentials, transient_secret).await?;
+    let (key, mut ftp) = checkout_connection(session, credentials, transient_secret).await?;
+    let mut created_dirs = HashSet::new();
     let mut transferred = 0_u64;
     checkpoint(control.as_ref()).await?;
     if metadata.is_dir() || kind == Some(TransferKind::Directory) {
         let Some(remote_root) =
             remote_directory_conflict_path(&mut ftp, remote_path, conflict_policy).await?
         else {
-            let _ = ftp.quit().await;
+            return_idle_connection(key, ftp);
             return Ok(());
         };
-        ensure_directory(&mut ftp, &remote_root).await?;
+        ensure_directory(&mut ftp, &remote_root, &mut created_dirs).await?;
         let mut stack = vec![(local_path, remote_root)];
         while let Some((local_dir, remote_dir)) = stack.pop() {
             let mut children = fs::read_dir(local_dir).await?;
@@ -171,7 +276,7 @@ where
                 let remote_child =
                     join_remote_path(&remote_dir, &child.file_name().to_string_lossy());
                 if child.file_type().await?.is_dir() {
-                    ensure_directory(&mut ftp, &remote_child).await?;
+                    ensure_directory(&mut ftp, &remote_child, &mut created_dirs).await?;
                     stack.push((child.path(), remote_child));
                 } else {
                     transferred = upload_file(
@@ -181,6 +286,7 @@ where
                         conflict_policy,
                         transferred,
                         control.as_ref(),
+                        &mut created_dirs,
                         &mut on_progress,
                     )
                     .await?;
@@ -195,6 +301,7 @@ where
             conflict_policy,
             transferred,
             control.as_ref(),
+            &mut created_dirs,
             &mut on_progress,
         )
         .await?;
@@ -203,7 +310,7 @@ where
         transferred_bytes: transferred,
         total_bytes: None,
     })?;
-    let _ = ftp.quit().await;
+    return_idle_connection(key, ftp);
     Ok(())
 }
 
@@ -222,14 +329,14 @@ pub async fn download_path<F>(
 where
     F: FnMut(TransferProgressUpdate) -> AppResult<()>,
 {
-    let mut ftp = connect(session, credentials, transient_secret).await?;
+    let (key, mut ftp) = checkout_connection(session, credentials, transient_secret).await?;
     let local_path = PathBuf::from(local_path);
     let directory =
         kind == Some(TransferKind::Directory) || is_directory(&mut ftp, remote_path).await;
     let mut transferred = 0_u64;
     if directory {
         let Some(local_root) = local_directory_conflict_path(&local_path, conflict_policy)? else {
-            let _ = ftp.quit().await;
+            return_idle_connection(key, ftp);
             return Ok(());
         };
         fs::create_dir_all(&local_root).await?;
@@ -277,7 +384,7 @@ where
         transferred_bytes: transferred,
         total_bytes: None,
     })?;
-    let _ = ftp.quit().await;
+    return_idle_connection(key, ftp);
     Ok(())
 }
 
@@ -337,6 +444,7 @@ async fn connect(
     Ok(ftp)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_file<F>(
     ftp: &mut AsyncFtpStream,
     local: &Path,
@@ -344,6 +452,7 @@ async fn upload_file<F>(
     policy: TransferConflictPolicy,
     mut transferred: u64,
     control: Option<&TransferRunControl>,
+    created_dirs: &mut HashSet<String>,
     on_progress: &mut F,
 ) -> AppResult<u64>
 where
@@ -351,7 +460,7 @@ where
 {
     if let Some((parent, _)) = remote.rsplit_once('/') {
         if !parent.is_empty() {
-            ensure_directory(ftp, parent).await?;
+            ensure_directory(ftp, parent, created_dirs).await?;
         }
     }
     let Some(remote) = conflict_path(ftp, remote, policy).await? else {
@@ -472,11 +581,22 @@ async fn conflict_path(
     }
 }
 
-async fn ensure_directory(ftp: &mut AsyncFtpStream, path: &str) -> AppResult<()> {
+async fn ensure_directory(
+    ftp: &mut AsyncFtpStream,
+    path: &str,
+    created_dirs: &mut HashSet<String>,
+) -> AppResult<()> {
+    let normalized = normalize_remote_posix_path(path);
+    if created_dirs.contains(&normalized) {
+        return Ok(());
+    }
     let mut current = String::new();
-    for segment in path.split('/').filter(|value| !value.is_empty()) {
+    for segment in normalized.split('/').filter(|value| !value.is_empty()) {
         current.push('/');
         current.push_str(segment);
+        if created_dirs.contains(&current) {
+            continue;
+        }
         if !is_directory(ftp, &current).await {
             if let Err(error) = ftp.mkdir(&current).await {
                 if !is_directory(ftp, &current).await {
@@ -484,6 +604,7 @@ async fn ensure_directory(ftp: &mut AsyncFtpStream, path: &str) -> AppResult<()>
                 }
             }
         }
+        created_dirs.insert(current.clone());
     }
     Ok(())
 }
@@ -880,5 +1001,198 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn ftp_pool_reuses_idle_connections_and_caches_uploaded_directories() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let control_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("control listener should bind");
+        let control_port = control_listener
+            .local_addr()
+            .expect("control address")
+            .port();
+        let data_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("data listener should bind");
+        let data_port = data_listener.local_addr().expect("data address").port();
+
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let noop_count = Arc::new(AtomicUsize::new(0));
+        let mkd_commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cwd_commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stored_files = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let server_accepted = Arc::clone(&accepted_connections);
+        let server_noop = Arc::clone(&noop_count);
+        let server_mkd = Arc::clone(&mkd_commands);
+        let server_cwd = Arc::clone(&cwd_commands);
+        let server_stored = Arc::clone(&stored_files);
+
+        let server = tokio::spawn(async move {
+            let mut created = HashSet::<String>::from(["/".to_string()]);
+            loop {
+                let Ok((stream, _)) = control_listener.accept().await else {
+                    break;
+                };
+                server_accepted.fetch_add(1, Ordering::SeqCst);
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                if writer.write_all(b"220 Pool FTP ready\r\n").await.is_err() {
+                    continue;
+                }
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.starts_with("USER ") {
+                        let _ = writer.write_all(b"331 Password required\r\n").await;
+                    } else if line.starts_with("PASS ") {
+                        let _ = writer.write_all(b"230 Logged in\r\n").await;
+                    } else if line == "TYPE I" {
+                        let _ = writer.write_all(b"200 Binary mode\r\n").await;
+                    } else if line == "NOOP" {
+                        server_noop.fetch_add(1, Ordering::SeqCst);
+                        let _ = writer.write_all(b"200 OK\r\n").await;
+                    } else if line == "PWD" {
+                        let _ = writer
+                            .write_all(b"257 \"/\" is current directory\r\n")
+                            .await;
+                    } else if let Some(dir) = line.strip_prefix("CWD ") {
+                        server_cwd.lock().unwrap().push(dir.to_string());
+                        if created.contains(dir) {
+                            let _ = writer.write_all(b"250 Directory changed\r\n").await;
+                        } else {
+                            let _ = writer.write_all(b"550 No such directory\r\n").await;
+                        }
+                    } else if let Some(dir) = line.strip_prefix("MKD ") {
+                        server_mkd.lock().unwrap().push(dir.to_string());
+                        created.insert(dir.to_string());
+                        let _ = writer
+                            .write_all(format!("257 \"{dir}\" created\r\n").as_bytes())
+                            .await;
+                    } else if line.starts_with("SIZE ") {
+                        let _ = writer.write_all(b"550 Not found\r\n").await;
+                    } else if line == "PASV" {
+                        let p1 = data_port / 256;
+                        let p2 = data_port % 256;
+                        let _ = writer
+                            .write_all(
+                                format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n")
+                                    .as_bytes(),
+                            )
+                            .await;
+                    } else if let Some(path) = line.strip_prefix("STOR ") {
+                        server_stored.lock().unwrap().push(path.to_string());
+                        let _ = writer
+                            .write_all(b"150 Opening data connection\r\n")
+                            .await;
+                        if let Ok((mut data_stream, _)) = data_listener.accept().await {
+                            let mut sink = Vec::new();
+                            let _ = data_stream.read_to_end(&mut sink).await;
+                        }
+                        let _ = writer.write_all(b"226 Transfer complete\r\n").await;
+                    } else if line == "QUIT" {
+                        let _ = writer.write_all(b"221 Bye\r\n").await;
+                        break;
+                    } else {
+                        let _ = writer.write_all(b"500 Unexpected\r\n").await;
+                    }
+                }
+            }
+        });
+
+        let local_root =
+            std::env::temp_dir().join(format!("zterm-ftp-pool-{}", uuid::Uuid::new_v4()));
+        let nested = local_root.join("sub");
+        fs::create_dir_all(&nested).await.unwrap();
+        fs::write(nested.join("a.txt"), b"alpha").await.unwrap();
+        fs::write(nested.join("b.txt"), b"beta").await.unwrap();
+        fs::write(nested.join("c.txt"), b"gamma").await.unwrap();
+
+        let credentials = CredentialService::new(Arc::new(
+            SqliteStore::open_in_memory().expect("store should open"),
+        ));
+        let session = SavedSession {
+            id: "ftp-pool-test".to_string(),
+            name: "FTP Pool Test".to_string(),
+            session_type: SessionType::Ftp,
+            group_id: None,
+            host: "127.0.0.1".to_string(),
+            port: control_port,
+            username: "".to_string(),
+            auth_mode: crate::models::session::AuthMode::None,
+            credential_ref: None,
+            description: None,
+            tags: Vec::new(),
+            sort_order: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_used_at_ms: None,
+            ssh_options: None,
+            rdp_options: None,
+            local_options: None,
+            ftp_options: Some(FtpOptions {
+                connect_timeout_ms: Some(2_000),
+                initial_directory: Some("/".to_string()),
+                passive_mode: true,
+                anonymous: true,
+            }),
+        };
+
+        // First call opens and pools the FTP connection.
+        assert!(!exists(&session, &credentials, None, "/missing")
+            .await
+            .expect("exists should succeed"));
+        assert_eq!(accepted_connections.load(Ordering::SeqCst), 1);
+        assert_eq!(noop_count.load(Ordering::SeqCst), 0);
+
+        // Second call (directory upload) must reuse the pooled connection via NOOP.
+        upload_path(
+            &session,
+            &credentials,
+            None,
+            &local_root.to_string_lossy(),
+            "/deploy/release",
+            Some(TransferKind::Directory),
+            TransferConflictPolicy::Overwrite,
+            None,
+            |_| Ok(()),
+        )
+        .await
+        .expect("directory upload should succeed");
+
+        assert_eq!(
+            accepted_connections.load(Ordering::SeqCst),
+            1,
+            "second FTP operation must reuse pooled connection"
+        );
+        assert_eq!(
+            noop_count.load(Ordering::SeqCst),
+            1,
+            "pooled checkout must validate with NOOP"
+        );
+        assert_eq!(stored_files.lock().unwrap().len(), 3);
+        // Each ancestor segment (/deploy, /deploy/release, /deploy/release/sub) created once.
+        let mkds = mkd_commands.lock().unwrap().clone();
+        assert_eq!(
+            mkds,
+            vec!["/deploy", "/deploy/release", "/deploy/release/sub"]
+        );
+        // Ensure per-file upload_file did NOT re-probe /deploy/release/sub 3 extra times!
+        let sub_cwds = cwd_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|dir| dir.as_str() == "/deploy/release/sub")
+            .count();
+        assert_eq!(
+            sub_cwds, 1,
+            "directory creation cache must avoid repeated CWD probes per uploaded file"
+        );
+
+        // Clean up pooled connection for this ephemeral port.
+        let _ = pop_idle_connection(&ftp_pool_key(&session, None));
+        server.abort();
+        let _ = fs::remove_dir_all(&local_root).await;
     }
 }

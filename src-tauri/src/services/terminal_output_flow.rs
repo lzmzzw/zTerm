@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_UNACKNOWLEDGED_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_UNACKNOWLEDGED_OUTPUT_BYTES: usize = 1024 * 1024;
 const CONSUMER_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
