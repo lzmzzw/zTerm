@@ -4,23 +4,40 @@ use tauri::State;
 use crate::{
     error::AppResult,
     models::terminal::{TerminalAccepted, TerminalOutputFlowLease},
+    services::{
+        terminal_manager::TerminalManager, terminal_output_dispatcher::TerminalOutputDispatcher,
+    },
     state::AppState,
     validation::required_text,
 };
+
+pub(crate) fn open_output_flow_for_runtime(
+    manager: &TerminalManager,
+    dispatcher: &TerminalOutputDispatcher,
+    runtime_session_id: &str,
+) -> AppResult<TerminalOutputFlowLease> {
+    let runtime_session_id = required_text("终端运行时", runtime_session_id)?;
+    manager.runtime_info(&runtime_session_id)?;
+    let lease = dispatcher.open_runtime(&runtime_session_id);
+    if let Err(error) = manager.runtime_info(&runtime_session_id) {
+        dispatcher.close_runtime(&runtime_session_id, Some(lease.generation));
+        return Err(error);
+    }
+    Ok(TerminalOutputFlowLease {
+        generation: lease.generation,
+    })
+}
 
 #[tauri::command]
 pub fn terminal_output_flow_open(
     state: State<'_, AppState>,
     runtime_session_id: String,
 ) -> AppResult<TerminalOutputFlowLease> {
-    let runtime_session_id = required_text("终端运行时", &runtime_session_id)?;
-    state.terminal_manager().runtime_info(&runtime_session_id)?;
-    let lease = state
-        .terminal_output_dispatcher()
-        .open_runtime(&runtime_session_id);
-    Ok(TerminalOutputFlowLease {
-        generation: lease.generation,
-    })
+    open_output_flow_for_runtime(
+        state.terminal_manager().as_ref(),
+        &state.terminal_output_dispatcher(),
+        &runtime_session_id,
+    )
 }
 
 #[tauri::command]
@@ -50,4 +67,35 @@ pub fn terminal_output_flow_close(
         .terminal_output_dispatcher()
         .close_runtime(&runtime_session_id, generation);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_output_flow_rejects_missing_runtime_without_leaking_dispatcher_state() {
+        let manager = TerminalManager::default();
+        let dispatcher = TerminalOutputDispatcher::new(None);
+        assert!(open_output_flow_for_runtime(&manager, &dispatcher, "missing-runtime").is_err());
+        assert!(!dispatcher.acknowledge_runtime("missing-runtime", 1, 0));
+    }
+
+    #[test]
+    fn open_output_flow_succeeds_for_live_runtime_and_fails_after_close() {
+        let manager = TerminalManager::default();
+        let dispatcher = TerminalOutputDispatcher::new(None);
+        let info = manager
+            .open_rdp_placeholder("s1".into(), "pane-1".into(), "RDP".into())
+            .expect("placeholder should open");
+        let lease = open_output_flow_for_runtime(&manager, &dispatcher, &info.runtime_session_id)
+            .expect("live runtime should open flow");
+        assert!(lease.generation >= 1);
+        manager
+            .close(&info.runtime_session_id)
+            .expect("runtime should close");
+        assert!(
+            open_output_flow_for_runtime(&manager, &dispatcher, &info.runtime_session_id).is_err()
+        );
+    }
 }

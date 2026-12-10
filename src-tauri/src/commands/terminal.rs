@@ -420,7 +420,9 @@ pub fn terminal_write(
             "received",
         );
     }
-    let accepted = state.terminal_manager().write(&runtime_session_id, &data)?;
+    let manager = state.terminal_manager();
+    let awaiting_sensitive = manager.is_awaiting_sensitive_input(&runtime_session_id);
+    let accepted = manager.write(&runtime_session_id, &data)?;
     if data == "\x03" {
         crate::services::zmodem_diagnostics::record_session(
             &app,
@@ -429,9 +431,12 @@ pub fn terminal_write(
             "accepted",
         );
     }
-    state
-        .command_history_service()
-        .capture_input(&runtime_session_id, &data)?;
+    let history = state.command_history_service();
+    if awaiting_sensitive || manager.is_awaiting_sensitive_input(&runtime_session_id) {
+        history.clear_input_buffer(&runtime_session_id);
+    } else {
+        history.capture_input(&runtime_session_id, &data)?;
+    }
     Ok(accepted)
 }
 

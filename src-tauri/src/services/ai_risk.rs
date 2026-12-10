@@ -34,21 +34,265 @@ pub fn classify_command(command: &str) -> CommandRisk {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ShellToken {
+    text: String,
+    unquoted_redirect_at: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct ShellCommand {
+    tokens: Vec<ShellToken>,
+    piped_to_next: bool,
+}
+
 fn classify_script(script: &str, depth: usize) -> RiskLevel {
     if depth >= 8 {
         return RiskLevel::High;
     }
     let (commands, expansions) = shell_commands(script);
-    commands
+    let mut max_risk = commands
         .iter()
-        .map(|words| classify_words(words, depth))
+        .map(|command| classify_tokens(&command.tokens, depth))
         .chain(
             expansions
                 .iter()
                 .map(|script| classify_script(script, depth + 1)),
         )
         .max_by_key(risk_rank)
-        .unwrap_or(RiskLevel::Medium)
+        .unwrap_or(RiskLevel::Medium);
+
+    for window in commands.windows(2) {
+        if window[0].piped_to_next {
+            let source = effective_command_name(&window[0].tokens);
+            let sink = effective_command_name(&window[1].tokens);
+            if matches!(source.as_deref(), Some("curl" | "wget"))
+                && matches!(
+                    sink.as_deref(),
+                    Some(
+                        "sh" | "bash"
+                            | "zsh"
+                            | "dash"
+                            | "ksh"
+                            | "python"
+                            | "python3"
+                            | "python2"
+                            | "perl"
+                    )
+                )
+            {
+                max_risk = max_risk_level(max_risk, RiskLevel::High);
+            }
+        }
+    }
+    max_risk
+}
+
+fn max_risk_level(left: RiskLevel, right: RiskLevel) -> RiskLevel {
+    if risk_rank(&left) >= risk_rank(&right) {
+        left
+    } else {
+        right
+    }
+}
+
+fn output_redirect_risk(tokens: &[ShellToken]) -> Option<RiskLevel> {
+    let mut floor: Option<RiskLevel> = None;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if let Some(op_index) = token.unquoted_redirect_at {
+            let tail = &token.text[op_index..];
+            // Detect any output redirection operator: >, >>, >|, <>, 1>, &>, 2>, etc.
+            if tail.contains('>') {
+                let after_gt = tail
+                    .find('>')
+                    .map(|pos| &tail[pos..])
+                    .unwrap_or(tail)
+                    .trim_start_matches(['>', '|', '&']);
+                let target = if !after_gt.is_empty() {
+                    Some(after_gt)
+                } else {
+                    tokens.get(index + 1).map(|next| next.text.as_str())
+                };
+                let level = if target.is_some_and(is_sensitive_redirect_target) {
+                    RiskLevel::High
+                } else {
+                    RiskLevel::Medium
+                };
+                floor = Some(match floor {
+                    Some(existing) => max_risk_level(existing, level),
+                    None => level,
+                });
+            }
+        }
+        index += 1;
+    }
+    floor
+}
+
+fn normalize_posix_path_for_risk(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return trimmed.to_string();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in trimmed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn is_sensitive_redirect_target(target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() || target.starts_with('&') {
+        return false;
+    }
+    let normalized = normalize_posix_path_for_risk(target);
+    if matches!(
+        normalized.as_str(),
+        "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/fd/1" | "/dev/fd/2"
+    ) {
+        return false;
+    }
+    [
+        "/etc", "/boot", "/dev", "/sys", "/proc", "/root", "/usr", "/bin", "/sbin",
+    ]
+    .iter()
+    .any(|prefix| {
+        normalized == *prefix
+            || normalized
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn is_critical_rm_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if matches!(trimmed, "/" | "/*" | "/.") {
+        return true;
+    }
+    let normalized = normalize_posix_path_for_risk(trimmed);
+    if normalized == "/" {
+        return true;
+    }
+    ["/etc", "/boot", "/bin", "/sbin", "/usr"]
+        .iter()
+        .any(|prefix| {
+            normalized == *prefix
+                || normalized
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+}
+
+fn effective_command_name(tokens: &[ShellToken]) -> Option<String> {
+    let mut slice = tokens;
+    while let Some(token) = slice.first() {
+        let word = token.text.as_str();
+        let name = command_name(word);
+        if token.unquoted_redirect_at.is_some()
+            && word
+                .find(['<', '>'])
+                .is_some_and(|index| {
+                    word[..index]
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || c == '&')
+                })
+        {
+            let op_index = word.find(['<', '>']).unwrap_or(0);
+            let target = word[op_index..].trim_start_matches(['<', '>', '|', '&']);
+            slice = &slice[if target.is_empty() {
+                slice.len().min(2)
+            } else {
+                1
+            }..];
+        } else if name == "timeout" {
+            slice = &slice[1..];
+            let texts: Vec<String> = slice.iter().map(|t| t.text.clone()).collect();
+            let index = positional_index(&texts, &["-k", "--kill-after", "-s", "--signal"]);
+            slice = &slice[(index + 1).min(slice.len())..];
+        } else if matches!(
+            name,
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time"
+        ) || word.split_once('=').is_some_and(|(lhs, _)| {
+            !lhs.is_empty() && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }) {
+            slice = &slice[1..];
+        } else if matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") {
+            slice = &slice[1..];
+            while let Some(option) = slice.first().filter(|token| token.text.starts_with('-')) {
+                let takes_value = matches!(
+                    option.text.as_str(),
+                    "-u" | "-g"
+                        | "-h"
+                        | "-p"
+                        | "-C"
+                        | "-T"
+                        | "--user"
+                        | "--group"
+                        | "--host"
+                        | "--chdir"
+                );
+                slice = &slice[1..];
+                if takes_value && !slice.is_empty() {
+                    slice = &slice[1..];
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    slice
+        .first()
+        .map(|token| command_name(&token.text).to_ascii_lowercase())
+}
+
+fn classify_tokens(tokens: &[ShellToken], depth: usize) -> RiskLevel {
+    if depth >= 8 {
+        return RiskLevel::High;
+    }
+    let redirect_floor = output_redirect_risk(tokens);
+    let mut stripped_words = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if let Some(op_index) = token.unquoted_redirect_at {
+            let prefix = &token.text[..op_index];
+            let is_standalone_redirect =
+                prefix.chars().all(|c| c.is_ascii_digit() || c == '&');
+            let target_in_token = token.text[op_index..].trim_start_matches(['<', '>', '|', '&']);
+            if is_standalone_redirect {
+                index += if target_in_token.is_empty() { 2 } else { 1 };
+                continue;
+            }
+            // Attached redirect like `echo hi>/etc/passwd`: keep the non-redirect prefix word.
+            stripped_words.push(prefix.to_string());
+            if target_in_token.is_empty() {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        stripped_words.push(token.text.clone());
+        index += 1;
+    }
+    let base = classify_words(&stripped_words, depth);
+    match redirect_floor {
+        Some(floor) => max_risk_level(base, floor),
+        None => base,
+    }
 }
 
 fn classify_words(words: &[String], depth: usize) -> RiskLevel {
@@ -80,8 +324,9 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
         }) {
             words = &words[1..];
         } else if matches!(name, "sudo" | "env" | "command" | "exec" | "nohup") {
+            let wrapper = name;
             words = &words[1..];
-            if name == "command"
+            if wrapper == "command"
                 && words
                     .first()
                     .is_some_and(|word| matches!(word.as_str(), "-v" | "-V"))
@@ -89,6 +334,28 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
                 return RiskLevel::Medium;
             }
             while let Some(option) = words.first().filter(|word| word.starts_with('-')) {
+                if wrapper == "env" {
+                    if option == "-S" || option == "--split-string" {
+                        words = &words[1..];
+                        if let Some(payload) = words.first() {
+                            return classify_script(payload, depth + 1);
+                        }
+                        return RiskLevel::Medium;
+                    }
+                    if let Some(payload) = option.strip_prefix("--split-string=") {
+                        return classify_script(payload, depth + 1);
+                    }
+                    if let Some(payload) = option
+                        .strip_prefix("-S")
+                        .filter(|rest| !rest.is_empty())
+                    {
+                        return classify_script(payload, depth + 1);
+                    }
+                }
+                if option == "--" {
+                    words = &words[1..];
+                    break;
+                }
                 let takes_value = matches!(
                     option.as_str(),
                     "-u" | "-g"
@@ -193,6 +460,9 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
         }
     }
     if name == "find" {
+        if has(&["-delete"]) {
+            return RiskLevel::High;
+        }
         if let Some(index) = args
             .iter()
             .position(|arg| matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
@@ -230,9 +500,18 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
     if matches!(name.as_str(), "sh" | "bash" | "dash" | "zsh" | "ksh") {
         if let Some(index) = args
             .iter()
-            .position(|arg| arg.starts_with('-') && arg[1..].contains('c'))
+            .take_while(|arg| arg.as_str() != "--")
+            .position(|arg| {
+                arg == "-c"
+                    || (!arg.starts_with("--") && arg.starts_with('-') && arg[1..].contains('c'))
+            })
         {
-            if let Some(script) = args.get(index + 1) {
+            let script_index = if args.get(index + 1).map(String::as_str) == Some("--") {
+                index + 2
+            } else {
+                index + 1
+            };
+            if let Some(script) = args.get(script_index) {
                 return classify_script(script, depth + 1);
             }
         }
@@ -246,23 +525,35 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
             && args.iter().any(|arg| {
                 matches!(
                     arg.as_str(),
-                    "if=/dev/zero" | "if=/dev/random" | "if=/dev/urandom"
-                )
+                    "if=/dev/zero" | "if=/dev/random" | "if=/dev/urandom" | "if=/dev/null"
+                ) || arg.starts_with("of=/dev/")
             }))
     {
         return RiskLevel::Critical;
     }
-    if name == "rm"
-        && (has(&["--recursive"])
+    if name == "rm" {
+        let recursive = has(&["--recursive"])
             || args.iter().any(|arg| {
                 arg.starts_with('-') && !arg.starts_with("--") && arg.contains(['r', 'R'])
-            }))
-    {
-        return if has(&["/", "/*", "/."]) {
-            RiskLevel::Critical
-        } else {
-            RiskLevel::High
-        };
+            });
+        let targets_root = args
+            .iter()
+            .filter(|arg| !arg.starts_with('-'))
+            .any(|arg| matches!(arg.as_str(), "/" | "/*" | "/.") || normalize_posix_path_for_risk(arg) == "/");
+        if recursive {
+            return if targets_root {
+                RiskLevel::Critical
+            } else {
+                RiskLevel::High
+            };
+        }
+        if args
+            .iter()
+            .filter(|arg| !arg.starts_with('-'))
+            .any(|arg| is_critical_rm_target(arg))
+        {
+            return RiskLevel::High;
+        }
     }
     if matches!(name.as_str(), "rd" | "rmdir")
         && args.iter().any(|arg| arg.eq_ignore_ascii_case("/s"))
@@ -272,7 +563,17 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
     if matches!(
         name.as_str(),
         "userdel" | "deluser" | "shutdown" | "reboot" | "poweroff" | "halt"
-    ) || (name == "chmod" && has(&["-R", "--recursive"]) && has(&["777"]))
+    ) || (name == "chmod"
+        && (has(&["-R", "--recursive"])
+            || args.iter().any(|arg| {
+                arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('R')
+            }))
+        && args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "777" | "0777" | "a+rwx" | "ugo+rwx" | "a=rwx" | "ugo=rwx"
+            )
+        }))
         || (name == "systemctl"
             && matches!(
                 action,
@@ -353,7 +654,33 @@ fn classify_words(words: &[String], depth: usize) -> RiskLevel {
     {
         return RiskLevel::High;
     }
-    if matches!(name.as_str(), "pwd" | "ls" | "whoami" | "hostname" | "date") {
+    if name == "date" {
+        let mutates_clock = args.iter().any(|arg| {
+            arg == "-s"
+                || arg == "--set"
+                || arg.starts_with("--set=")
+                || (!arg.starts_with("--") && arg.starts_with('-') && arg[1..].contains('s'))
+        });
+        return if mutates_clock {
+            RiskLevel::Medium
+        } else {
+            RiskLevel::Low
+        };
+    }
+    if name == "hostname" {
+        let mutates_hostname = args.iter().any(|arg| {
+            !arg.starts_with('-')
+                || arg == "-F"
+                || arg == "--file"
+                || arg.starts_with("--file=")
+        });
+        return if mutates_hostname {
+            RiskLevel::Medium
+        } else {
+            RiskLevel::Low
+        };
+    }
+    if matches!(name.as_str(), "pwd" | "ls" | "whoami") {
         RiskLevel::Low
     } else {
         RiskLevel::Medium
@@ -385,12 +712,13 @@ fn risk_rank(level: &RiskLevel) -> u8 {
 
 // A risk heuristic, not a shell sandbox. Keep quoted data/comments out of command
 // matching, but assess executable substitutions and shell -c/eval contents separately.
-fn shell_commands(script: &str) -> (Vec<Vec<String>>, Vec<String>) {
+fn shell_commands(script: &str) -> (Vec<ShellCommand>, Vec<String>) {
     let chars: Vec<char> = script.chars().collect();
     let mut commands = Vec::new();
     let mut expansions = Vec::new();
-    let mut words = Vec::new();
+    let mut tokens = Vec::new();
     let mut word = String::new();
+    let mut unquoted_redirect_at: Option<usize> = None;
     let mut quote = None;
     let mut index = 0;
     while index < chars.len() {
@@ -425,14 +753,46 @@ fn shell_commands(script: &str) -> (Vec<Vec<String>>, Vec<String>) {
                 index += 1;
             }
             continue;
+        } else if c == '&' && chars.get(index + 1) == Some(&'>') {
+            if !word.is_empty() && unquoted_redirect_at.is_none() {
+                tokens.push(ShellToken {
+                    text: std::mem::take(&mut word),
+                    unquoted_redirect_at: None,
+                });
+            }
+            unquoted_redirect_at.get_or_insert(word.len());
+            word.push('&');
+            word.push('>');
+            index += 2;
+            continue;
+        } else if c == '>' && chars.get(index + 1) == Some(&'|') {
+            unquoted_redirect_at.get_or_insert(word.len());
+            word.push('>');
+            word.push('|');
+            index += 2;
+            continue;
+        } else if matches!(c, '<' | '>') {
+            unquoted_redirect_at.get_or_insert(word.len());
+            word.push(c);
         } else if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}') {
             if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
+                tokens.push(ShellToken {
+                    text: std::mem::take(&mut word),
+                    unquoted_redirect_at: unquoted_redirect_at.take(),
+                });
+            }
+            let is_logical_or = c == '|' && chars.get(index + 1) == Some(&'|');
+            let is_pipe = c == '|' && !is_logical_or;
+            if is_logical_or {
+                index += 1;
             }
             if matches!(c, '\n' | '\r' | ';' | '|' | '&' | '(' | ')' | '{' | '}')
-                && !words.is_empty()
+                && !tokens.is_empty()
             {
-                commands.push(std::mem::take(&mut words));
+                commands.push(ShellCommand {
+                    tokens: std::mem::take(&mut tokens),
+                    piped_to_next: is_pipe,
+                });
             }
         } else {
             word.push(c);
@@ -440,10 +800,16 @@ fn shell_commands(script: &str) -> (Vec<Vec<String>>, Vec<String>) {
         index += 1;
     }
     if !word.is_empty() {
-        words.push(word);
+        tokens.push(ShellToken {
+            text: word,
+            unquoted_redirect_at,
+        });
     }
-    if !words.is_empty() {
-        commands.push(words);
+    if !tokens.is_empty() {
+        commands.push(ShellCommand {
+            tokens,
+            piped_to_next: false,
+        });
     }
     (commands, expansions)
 }

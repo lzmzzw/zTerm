@@ -12,7 +12,15 @@ pub fn redact_sensitive(input: &str) -> String {
     let bearer_redacted = redact_bearer_tokens(&token_redacted);
     redact_assignment_values(
         &bearer_redacted,
-        &["password", "passwd", "api_key", "apikey", "token", "secret"],
+        &[
+            "password",
+            "passwd",
+            "passphrase",
+            "api_key",
+            "apikey",
+            "token",
+            "secret",
+        ],
     )
 }
 
@@ -23,10 +31,10 @@ fn redact_private_key_blocks(input: &str) -> String {
         output.push_str(&rest[..begin]);
         let after_begin = &rest[begin..];
         if let Some(end) = after_begin.find("-----END") {
-            let after_end_marker = &after_begin[end..];
-            if let Some(close) = after_end_marker.find("-----") {
+            let after_end_prefix = &after_begin[end + "-----END".len()..];
+            if let Some(close) = after_end_prefix.find("-----") {
                 output.push_str("<redacted-secret>");
-                rest = &after_end_marker[close + 5..];
+                rest = &after_end_prefix[close + 5..];
                 continue;
             }
         }
@@ -118,6 +126,10 @@ fn redact_key_assignment(input: &str, key: &str) -> String {
         let key_start = index + relative;
         let key_end = key_start + key.len();
         let mut cursor = key_end;
+        // Allow optional closing quote immediately after the key (e.g. JSON `"password": "secret"`).
+        if input[cursor..].starts_with('"') || input[cursor..].starts_with('\'') {
+            cursor += 1;
+        }
         while input[cursor..].starts_with(' ') {
             cursor += 1;
         }
@@ -130,8 +142,35 @@ fn redact_key_assignment(input: &str, key: &str) -> String {
         while input[cursor..].starts_with(' ') {
             cursor += 1;
         }
+        if let Some(quote) = input[cursor..]
+            .chars()
+            .next()
+            .filter(|ch| matches!(ch, '"' | '\''))
+        {
+            let value_start = cursor + quote.len_utf8();
+            let mut value_end = input.len();
+            let mut escaped = false;
+            for (offset, ch) in input[value_start..].char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == quote {
+                    value_end = value_start + offset;
+                    break;
+                }
+            }
+            output.push_str(&input[index..value_start]);
+            output.push_str("<redacted-secret>");
+            index = value_end;
+            continue;
+        }
         let value_end = input[cursor..]
-            .find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | ',' | '"' | '\''))
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | ',' | '"' | '\'' | '}' | ']'))
             .map(|offset| cursor + offset)
             .unwrap_or(input.len());
         output.push_str(&input[index..cursor]);

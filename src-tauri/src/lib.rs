@@ -9,7 +9,7 @@ static EARLY_SECOND_INSTANCE_ARGS: Mutex<Vec<(Vec<String>, String)>> = Mutex::ne
 
 pub mod commands;
 #[cfg(windows)]
-mod desktop_compatibility;
+pub mod desktop_compatibility;
 pub mod error;
 #[cfg(windows)]
 mod explorer_launch;

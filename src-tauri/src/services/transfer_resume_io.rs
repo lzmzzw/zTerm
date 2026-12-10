@@ -16,7 +16,7 @@ use crate::{
 use ring::digest::{Context, SHA256};
 use tokio::io::{AsyncSeekExt, SeekFrom};
 
-const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
+const CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
 
 struct DownloadCheckpointWriter<'a> {
     file: &'a mut fs::File,
@@ -79,67 +79,23 @@ impl AsyncWrite for DownloadCheckpointWriter<'_> {
     }
 }
 
-struct HashWriter {
-    hash: Context,
-    remaining: u64,
-}
-
-impl AsyncWrite for HashWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let used = data.len().min(self.remaining as usize);
-        self.hash.update(&data[..used]);
-        self.remaining -= used as u64;
-        Poll::Ready(Ok(data.len()))
-    }
-    fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
 async fn hash_remote(
     source: &mut SftpFile,
     bytes: u64,
     control: Option<&TransferRunControl>,
 ) -> AppResult<ring::digest::Context> {
-    source.seek(SeekFrom::Start(0)).await?;
-    let mut hasher = HashWriter {
-        hash: ring::digest::Context::new(&SHA256),
-        remaining: bytes,
-    };
-    let activity = Arc::new(Mutex::new(Instant::now()));
-    let mut on_progress = |_| Ok(());
-    let mut writer = TransferProgressWriter::new(
-        &mut hasher,
-        0,
-        control,
-        &mut on_progress,
-        Arc::clone(&activity),
-    );
-    await_transfer_io(
-        async {
-            source
-                .read_to_writer_pipelined(&mut writer, SFTP_MAX_INFLIGHT_REQUESTS)
-                .await
-                .map_err(sftp_error)
-        },
-        control,
-        activity,
-        SFTP_TRANSFER_STALL_TIMEOUT,
-    )
-    .await?;
-    drop(writer);
-    if hasher.remaining != 0 {
-        return Err(AppError::sftp("续传校验长度不足"));
+    if bytes == 0 {
+        return Ok(Context::new(&SHA256));
     }
+    let hash = hash_prefix(source, bytes, control).await?;
     source.seek(SeekFrom::Start(bytes)).await?;
-    Ok(hasher.hash)
+    Ok(hash)
+}
+
+fn remote_source_fingerprint(size: u64, mtime: Option<u32>) -> String {
+    let mut hash = Context::new(&SHA256);
+    hash.update(format!("sftp-fstat:{size}:{mtime:?}").as_bytes());
+    digest_hex(hash)
 }
 
 fn new_manifest(
@@ -251,17 +207,21 @@ where
         policy.as_str(),
     ]);
     let mut existing = load_manifest(context)?;
-    if existing.as_ref().is_some_and(|manifest| {
-        !valid_manifest(manifest, &identity, before.len(), &source_hash)
-            || !owned_remote_partial(&manifest.partial_path, &target)
-    }) {
-        // Never delete or adopt an old path after route/path identity changes.
-        context.clear()?;
-        existing = None;
+    if let Some(manifest) = existing.as_ref() {
+        let owned = owned_remote_partial(&manifest.partial_path, &target);
+        if !valid_manifest(manifest, &identity, before.len(), &source_hash) || !owned {
+            // Only remove an owned sibling partial file before clearing the rejected manifest.
+            if owned {
+                let _ = sftp.remove_file(&manifest.partial_path).await;
+            }
+            context.clear()?;
+            existing = None;
+        }
     }
     let mut adopted = None;
     if let Some(manifest) = existing {
-        let metadata = match sftp.symlink_metadata(&manifest.partial_path).await {
+        let partial_path = manifest.partial_path.clone();
+        let metadata = match sftp.symlink_metadata(&partial_path).await {
             Ok(metadata) => Some(metadata),
             Err(russh_sftp::client::error::Error::Status(status))
                 if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
@@ -278,13 +238,14 @@ where
         }) {
             let _ = metadata;
             let mut partial = sftp
-                .open_with_flags(&manifest.partial_path, OpenFlags::READ | OpenFlags::WRITE)
+                .open_with_flags(&partial_path, OpenFlags::READ | OpenFlags::WRITE)
                 .await
                 .map_err(sftp_error)?;
             let partial_hash =
                 digest_hex(hash_remote(&mut partial, manifest.confirmed_offset, control).await?);
-            let source_prefix =
-                digest_hex(hash_prefix(&mut source, manifest.confirmed_offset, control).await?);
+            let source_prefix_ctx =
+                hash_prefix(&mut source, manifest.confirmed_offset, control).await?;
+            let source_prefix = digest_hex(source_prefix_ctx.clone());
             if partial_hash == manifest.prefix_sha256 && source_prefix == manifest.prefix_sha256 {
                 partial
                     .set_metadata(FileAttributes {
@@ -296,14 +257,17 @@ where
                 partial
                     .seek(SeekFrom::Start(manifest.confirmed_offset))
                     .await?;
-                adopted = Some((manifest, partial));
+                adopted = Some((manifest, partial, source_prefix_ctx));
             }
         }
         if adopted.is_none() {
+            if owned_remote_partial(&partial_path, &target) {
+                let _ = sftp.remove_file(&partial_path).await;
+            }
             context.clear()?;
         }
     }
-    let (mut manifest, mut partial) = match adopted {
+    let (mut manifest, mut partial, mut hash) = match adopted {
         Some(value) => value,
         None => {
             let (path, file) = remote_partial(sftp, &target).await?;
@@ -313,12 +277,14 @@ where
                 let _ = sftp.remove_file(&manifest.partial_path).await;
                 return Err(error);
             }
-            (manifest, file)
+            (manifest, file, Context::new(&SHA256))
         }
     };
     let result = async {
         preserve_remote_overwrite_metadata(sftp, &manifest.partial_path, &target, policy).await?;
-        let mut hash = hash_prefix(&mut source, manifest.confirmed_offset, control).await?;
+        source
+            .seek(SeekFrom::Start(manifest.confirmed_offset))
+            .await?;
         let mut offset = manifest.confirmed_offset;
         on_progress(progress_update(offset, Some(before.len())))?;
         let mut buffer = vec![0; TRANSFER_BUFFER_SIZE];
@@ -355,12 +321,6 @@ where
             on_progress(progress_update(offset, Some(before.len())))?;
         }
         if offset != before.len() || digest_hex(hash) != manifest.source_sha256 {
-            return Err(hash_changed());
-        }
-        let mut current_source = fs::File::open(&local_path).await?;
-        if digest_hex(hash_prefix(&mut current_source, before.len(), control).await?)
-            != manifest.source_sha256
-        {
             return Err(hash_changed());
         }
         validate_local_source(&before, &source.metadata().await?, offset)?;
@@ -440,7 +400,7 @@ where
         on_progress(progress_update(size, Some(size)))?;
         return Ok(size);
     }
-    let source_hash = digest_hex(hash_remote(&mut source, size, control).await?);
+    let source_fingerprint = remote_source_fingerprint(size, before.mtime);
     let identity = binding(&[
         "download",
         route,
@@ -449,16 +409,20 @@ where
         policy.as_str(),
     ]);
     let mut existing = load_manifest(context)?;
-    if existing.as_ref().is_some_and(|manifest| {
-        !valid_manifest(manifest, &identity, size, &source_hash)
-            || !owned_local_partial(Path::new(&manifest.partial_path), &target)
-    }) {
-        context.clear()?;
-        existing = None;
+    if let Some(manifest) = existing.as_ref() {
+        let owned = owned_local_partial(Path::new(&manifest.partial_path), &target);
+        if !valid_manifest(manifest, &identity, size, &source_fingerprint) || !owned {
+            if owned {
+                let _ = fs::remove_file(&manifest.partial_path).await;
+            }
+            context.clear()?;
+            existing = None;
+        }
     }
     let mut adopted = None;
     if let Some(manifest) = existing {
-        let path = Path::new(&manifest.partial_path);
+        let partial_path = manifest.partial_path.clone();
+        let path = Path::new(&partial_path);
         let metadata = match fs::symlink_metadata(path).await {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -474,23 +438,24 @@ where
                 .write(true)
                 .open(path)
                 .await?;
-            let partial_hash =
-                digest_hex(hash_prefix(&mut partial, manifest.confirmed_offset, control).await?);
-            let source_prefix =
-                digest_hex(hash_remote(&mut source, manifest.confirmed_offset, control).await?);
-            if partial_hash == manifest.prefix_sha256 && source_prefix == manifest.prefix_sha256 {
+            let partial_prefix_ctx =
+                hash_prefix(&mut partial, manifest.confirmed_offset, control).await?;
+            if digest_hex(partial_prefix_ctx.clone()) == manifest.prefix_sha256 {
                 partial.set_len(manifest.confirmed_offset).await?;
                 partial
                     .seek(SeekFrom::Start(manifest.confirmed_offset))
                     .await?;
-                adopted = Some((manifest, partial));
+                adopted = Some((manifest, partial, partial_prefix_ctx));
             }
         }
         if adopted.is_none() {
+            if owned_local_partial(Path::new(&partial_path), &target) {
+                let _ = fs::remove_file(&partial_path).await;
+            }
             context.clear()?;
         }
     }
-    let (mut manifest, mut partial) = match adopted {
+    let (mut manifest, mut partial, initial_hash) = match adopted {
         Some(value) => value,
         None => {
             let (path, file) = local_partial(&target).await?;
@@ -498,14 +463,14 @@ where
                 identity,
                 path.to_string_lossy().into_owned(),
                 size,
-                source_hash,
+                source_fingerprint,
             );
             if let Err(error) = context.save(&manifest) {
                 drop(file);
                 let _ = fs::remove_file(&path).await;
                 return Err(error);
             }
-            (manifest, file)
+            (manifest, file, Context::new(&SHA256))
         }
     };
     let result = async {
@@ -515,7 +480,6 @@ where
         on_progress(progress_update(manifest.confirmed_offset, Some(size)))?;
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         let initial_offset = manifest.confirmed_offset;
-        let initial_hash = hash_prefix(&mut partial, initial_offset, control).await?;
         let mut checkpoint_writer = DownloadCheckpointWriter {
             file: &mut partial,
             context,
@@ -544,6 +508,11 @@ where
         .await;
         let offset = writer.transferred_bytes();
         drop(writer);
+        let DownloadCheckpointWriter {
+            offset: streamed_offset,
+            hash: streamed_hash,
+            ..
+        } = checkpoint_writer;
         if let Err(error) = transfer {
             // Only bytes flushed locally can become a recoverable checkpoint.
             if recoverable_io_error(&error)
@@ -551,9 +520,11 @@ where
             {
                 partial.flush().await?;
                 partial.sync_all().await?;
-                if offset <= size && partial.metadata().await?.len() >= offset {
-                    manifest.prefix_sha256 =
-                        digest_hex(hash_prefix(&mut partial, offset, control).await?);
+                if streamed_offset == offset
+                    && offset <= size
+                    && partial.metadata().await?.len() >= offset
+                {
+                    manifest.prefix_sha256 = digest_hex(streamed_hash);
                     manifest.confirmed_offset = offset;
                     context.save(&manifest)?;
                 }
@@ -562,15 +533,7 @@ where
         }
         partial.flush().await?;
         partial.sync_all().await?;
-        if offset != size
-            || digest_hex(hash_prefix(&mut partial, size, control).await?) != manifest.source_sha256
-        {
-            return Err(hash_changed());
-        }
-        let mut current_source = sftp.open(&remote_path).await.map_err(sftp_error)?;
-        if digest_hex(hash_remote(&mut current_source, size, control).await?)
-            != manifest.source_sha256
-        {
+        if offset != size || streamed_offset != size {
             return Err(hash_changed());
         }
         validate_remote_source(

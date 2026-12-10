@@ -5,7 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -603,20 +603,7 @@ async fn handle_json_rpc(
             "serverInfo": { "name": "zTerm Headless", "version": env!("CARGO_PKG_VERSION") },
             "instructions": "这是 zTerm 的外部 Headless Profile。服务器命令通过独立 SSH 执行并返回结构化结果，不打开、不读取也不写入任何终端滚动屏。审批按目标 SSH 连接的实时模式执行：每次批准逐项确认，高效审批仅确认高风险或不可逆操作，完全自动由外部 AI 决定操作和审批需要，zTerm 不追加风险审批；缺少本地认证输入时仍需在 zTerm 输入。需要确认或输入时原 tools/call 会等待 zTerm 的结果，不要重新提交原操作。若收到 pending，请只用 approval.wait 继续等待同一 invocation_id。"
         }),
-        "tools/list" => {
-            let tools = mcp_tool_catalog()
-                .into_iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.id,
-                        "title": tool.title,
-                        "description": tool.description,
-                        "inputSchema": tool.input_schema
-                    })
-                })
-                .collect::<Vec<_>>();
-            json!({ "tools": tools })
-        }
+        "tools/list" => cached_mcp_tools_list_result().clone(),
         "tools/call" => {
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
             let name = params
@@ -625,7 +612,7 @@ async fn handle_json_rpc(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| AppError::validation("MCP tools/call 缺少 name"))?;
-            if !mcp_tool_catalog().iter().any(|tool| tool.id == name) {
+            if !cached_mcp_tool_catalog().iter().any(|tool| tool.id == name) {
                 return Ok(json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -678,7 +665,35 @@ async fn handle_json_rpc(
     Ok(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
 
+static MCP_TOOL_CATALOG_CACHE: OnceLock<Vec<McpToolDefinition>> = OnceLock::new();
+static MCP_TOOLS_LIST_JSON_CACHE: OnceLock<Value> = OnceLock::new();
+
+fn cached_mcp_tool_catalog() -> &'static [McpToolDefinition] {
+    MCP_TOOL_CATALOG_CACHE.get_or_init(build_mcp_tool_catalog)
+}
+
+fn cached_mcp_tools_list_result() -> &'static Value {
+    MCP_TOOLS_LIST_JSON_CACHE.get_or_init(|| {
+        let tools = cached_mcp_tool_catalog()
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.id,
+                    "title": tool.title,
+                    "description": tool.description,
+                    "inputSchema": tool.input_schema
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({ "tools": tools })
+    })
+}
+
 pub fn mcp_tool_catalog() -> Vec<McpToolDefinition> {
+    cached_mcp_tool_catalog().to_vec()
+}
+
+fn build_mcp_tool_catalog() -> Vec<McpToolDefinition> {
     vec![
         mcp_tool(
             "approval.wait",
@@ -992,18 +1007,46 @@ fn mcp_pending_result(
     })
 }
 
-fn mcp_tool_approval_mode(
+fn approval_mode_strictness(mode: AiApprovalMode) -> u8 {
+    match mode {
+        AiApprovalMode::FullAccess => 0,
+        AiApprovalMode::Safe => 1,
+        AiApprovalMode::RequestApproval => 2,
+    }
+}
+
+fn strictest_approval_mode(left: AiApprovalMode, right: AiApprovalMode) -> AiApprovalMode {
+    if approval_mode_strictness(left) >= approval_mode_strictness(right) {
+        left
+    } else {
+        right
+    }
+}
+
+pub(crate) fn mcp_tool_approval_mode(
     store: &SqliteStore,
     tools: &AiToolService,
     arguments: &Value,
 ) -> AppResult<AiApprovalMode> {
-    if let Some(saved_session_id) = arguments
-        .get("saved_session_id")
+    let mut session_ids = Vec::new();
+    for key in ["saved_session_id", "reuse_auth_from_session_id"] {
+        if let Some(session_id) = arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            session_ids.push(session_id.to_string());
+        }
+    }
+    if let Some(draft_id) = arguments
+        .get("draft")
+        .and_then(|draft| draft.get("id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        return get_ai_connection_approval_mode(store, saved_session_id);
+        session_ids.push(draft_id.to_string());
     }
     if let Some(runtime_session_id) = arguments
         .get("runtime_session_id")
@@ -1012,10 +1055,18 @@ fn mcp_tool_approval_mode(
         .filter(|value| !value.is_empty())
     {
         if let Some(saved_session_id) = tools.saved_session_id_for_runtime(runtime_session_id)? {
-            return get_ai_connection_approval_mode(store, &saved_session_id);
+            session_ids.push(saved_session_id);
         }
     }
-    Ok(AiApprovalMode::Safe)
+    let mut strictest: Option<AiApprovalMode> = None;
+    for session_id in session_ids {
+        let mode = get_ai_connection_approval_mode(store, &session_id)?;
+        strictest = Some(match strictest {
+            Some(current) => strictest_approval_mode(current, mode),
+            None => mode,
+        });
+    }
+    Ok(strictest.unwrap_or(AiApprovalMode::Safe))
 }
 
 fn mcp_audit_result(audit: AiToolAuditRecord, structured_content: Option<Value>) -> Value {

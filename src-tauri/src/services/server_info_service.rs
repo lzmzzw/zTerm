@@ -3,11 +3,11 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     future::Future,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use sysinfo::{Disks, Networks, System};
+use sysinfo::{Disks, Networks, ProcessesToUpdate, System};
 
 use crate::{
     error::{AppError, AppResult},
@@ -316,12 +316,50 @@ fn merge_collection(
     }
 }
 
-pub fn collect_local_snapshot() -> ServerInfoSnapshot {
-    let mut system = System::new_all();
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    system.refresh_cpu_usage();
+struct LocalSystemSampler {
+    system: System,
+    disks: Disks,
+    networks: Networks,
+    initialized: bool,
+}
 
-    let disks = Disks::new_with_refreshed_list();
+impl LocalSystemSampler {
+    fn new() -> Self {
+        Self {
+            system: System::new_all(),
+            disks: Disks::new_with_refreshed_list(),
+            networks: Networks::new_with_refreshed_list(),
+            initialized: false,
+        }
+    }
+
+    fn refresh(&mut self) {
+        if !self.initialized {
+            // Prime CPU deltas once on first sample; subsequent polls refresh incrementally without sleeping.
+            self.system.refresh_cpu_usage();
+            self.initialized = true;
+            return;
+        }
+        self.system.refresh_cpu_usage();
+        self.system.refresh_memory();
+        self.system.refresh_processes(ProcessesToUpdate::All, true);
+        self.disks.refresh(true);
+        self.networks.refresh(true);
+    }
+}
+
+static LOCAL_SYSTEM_SAMPLER: OnceLock<Mutex<LocalSystemSampler>> = OnceLock::new();
+
+pub fn collect_local_snapshot() -> ServerInfoSnapshot {
+    let sampler_lock = LOCAL_SYSTEM_SAMPLER.get_or_init(|| Mutex::new(LocalSystemSampler::new()));
+    let mut sampler = sampler_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    sampler.refresh();
+    let system = &sampler.system;
+    let disks = &sampler.disks;
+    let networks = &sampler.networks;
+
     let disk_items = disks
         .list()
         .iter()
@@ -339,7 +377,6 @@ pub fn collect_local_snapshot() -> ServerInfoSnapshot {
         .collect::<Vec<_>>();
     let primary_disk = disk_items.first();
 
-    let networks = Networks::new_with_refreshed_list();
     let network_interfaces = networks
         .iter()
         .map(|(name, data)| ServerNetworkInterfaceInfo {
@@ -684,11 +721,30 @@ if [ -r /proc/meminfo ]; then
 fi
 if [ "$zterm_refresh_slow" = 1 ]; then
 zterm_slow_complete=1
-if disk_root="$(df -Pk / 2>/dev/null)"; then
-  printf '%s\n' "$disk_root" | awk 'NR==2 { printf "disk_total_bytes=%.0f\n", $2*1024; printf "disk_used_bytes=%.0f\n", $3*1024; printf "disk_available_bytes=%.0f\n", $4*1024; printf "disk_mount=%s\n", $6 }'
-else zterm_slow_complete=0; fi
 if disk_all="$(df -Pk 2>/dev/null)"; then
-  printf '%s\n' "$disk_all" | awk 'NR > 1 { if ($1 == "tmpfs" || $1 == "devtmpfs") next; printf "disk_%d_filesystem=%s\n", idx, $1; printf "disk_%d_total_bytes=%.0f\n", idx, $2*1024; printf "disk_%d_used_bytes=%.0f\n", idx, $3*1024; printf "disk_%d_available_bytes=%.0f\n", idx, $4*1024; printf "disk_%d_mount=%s\n", idx, $6; idx++ }'
+  printf '%s\n' "$disk_all" | awk '
+    NR > 1 {
+      if ($6 == "/") {
+        root_total=$2*1024; root_used=$3*1024; root_avail=$4*1024; root_mount=$6; has_root=1;
+      }
+      if ($1 == "tmpfs" || $1 == "devtmpfs") next;
+      if (!has_first) {
+        first_total=$2*1024; first_used=$3*1024; first_avail=$4*1024; first_mount=$6; has_first=1;
+      }
+      printf "disk_%d_filesystem=%s\n", idx, $1;
+      printf "disk_%d_total_bytes=%.0f\n", idx, $2*1024;
+      printf "disk_%d_used_bytes=%.0f\n", idx, $3*1024;
+      printf "disk_%d_available_bytes=%.0f\n", idx, $4*1024;
+      printf "disk_%d_mount=%s\n", idx, $6;
+      idx++;
+    }
+    END {
+      if (has_root) {
+        printf "disk_total_bytes=%.0f\ndisk_used_bytes=%.0f\ndisk_available_bytes=%.0f\ndisk_mount=%s\n", root_total, root_used, root_avail, root_mount;
+      } else if (has_first) {
+        printf "disk_total_bytes=%.0f\ndisk_used_bytes=%.0f\ndisk_available_bytes=%.0f\ndisk_mount=%s\n", first_total, first_used, first_avail, first_mount;
+      }
+    }'
 else zterm_slow_complete=0; fi
 fi
 if [ -r /proc/net/dev ]; then
@@ -696,12 +752,10 @@ if [ -r /proc/net/dev ]; then
 fi
 if [ "$zterm_refresh_slow" = 1 ]; then
 if command -v ps >/dev/null 2>&1; then
-  if process_counts="$(ps -eo stat= 2>/dev/null)"; then
-    printf '%s\n' "$process_counts" | awk 'NF { count++; if ($1 ~ /^R/) running++ } END { if (count > 0) printf "process_count=%d\nrunning_process_count=%d\n", count, running }'
-  else zterm_slow_complete=0; fi
-  if process_top="$(ps -eo pid=,comm=,pcpu=,pmem=,rss= 2>/dev/null)"; then
-    if process_sorted="$(printf '%s\n' "$process_top" | sort -k3 -nr 2>/dev/null)"; then
-      printf '%s\n' "$process_sorted" | awk 'NF >= 5 { printf "process_%d_pid=%s\nprocess_%d_name=%s\nprocess_%d_cpu_usage_percent=%s\nprocess_%d_memory_percent=%s\nprocess_%d_memory_bytes=%.0f\n", idx, $1, idx, $2, idx, $3, idx, $4, idx, $5*1024; idx++; if (idx >= 5) exit }'
+  if process_all="$(ps -eo stat=,pid=,comm=,pcpu=,pmem=,rss= 2>/dev/null)"; then
+    printf '%s\n' "$process_all" | awk 'NF >= 6 { count++; if ($1 ~ /^R/) running++ } END { if (count > 0) printf "process_count=%d\nrunning_process_count=%d\n", count, running }'
+    if process_sorted="$(printf '%s\n' "$process_all" | sort -k4 -nr 2>/dev/null)"; then
+      printf '%s\n' "$process_sorted" | awk 'NF >= 6 { printf "process_%d_pid=%s\nprocess_%d_name=%s\nprocess_%d_cpu_usage_percent=%s\nprocess_%d_memory_percent=%s\nprocess_%d_memory_bytes=%.0f\n", idx, $2, idx, $3, idx, $4, idx, $5, idx, $6*1024; idx++; if (idx >= 5) exit }'
     else zterm_slow_complete=0; fi
   else zterm_slow_complete=0; fi
 fi

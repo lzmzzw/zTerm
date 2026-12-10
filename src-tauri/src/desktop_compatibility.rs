@@ -29,7 +29,7 @@ pub fn apply_webview2_compatibility(context: &mut Context<tauri::Wry>) {
     main_window.additional_browser_args = Some(args);
 }
 
-fn browser_args_for_webview2_version(
+pub fn browser_args_for_webview2_version(
     runtime_version: &str,
     existing_args: Option<&str>,
 ) -> Option<String> {

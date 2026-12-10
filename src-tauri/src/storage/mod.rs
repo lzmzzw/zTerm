@@ -3,6 +3,7 @@ pub mod ai;
 pub mod credentials;
 pub mod file_transfer_view_state;
 pub mod history;
+pub(crate) mod kv;
 pub mod migrations;
 pub mod sessions;
 pub mod settings;

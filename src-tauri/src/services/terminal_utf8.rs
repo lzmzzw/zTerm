@@ -12,12 +12,16 @@ pub(crate) fn find_bytes(bytes: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// 文本快照的流式解码状态。原始终端字节不经过此缓冲，避免二进制协议等待补齐字符。
 #[derive(Default)]
-pub(crate) struct TerminalUtf8Decoder {
+pub struct TerminalUtf8Decoder {
     pending: Vec<u8>,
 }
 
 impl TerminalUtf8Decoder {
-    pub(crate) fn decode(&mut self, bytes: &[u8]) -> String {
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn decode(&mut self, bytes: &[u8]) -> String {
         if self.pending.is_empty() {
             return self.decode_complete_prefix(bytes);
         }
@@ -56,7 +60,7 @@ impl TerminalUtf8Decoder {
     }
 
     /// EOF 或读取失败时仅将未闭合的文本前缀记作一个替换字符，重复调用为空。
-    pub(crate) fn finish(&mut self) -> String {
+    pub fn finish(&mut self) -> String {
         if self.pending.is_empty() {
             return String::new();
         }

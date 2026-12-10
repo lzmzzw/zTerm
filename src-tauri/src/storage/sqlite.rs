@@ -71,6 +71,9 @@ fn configure_connection(connection: &Connection) -> AppResult<()> {
         pragma busy_timeout = 5000;
         pragma journal_mode = wal;
         pragma synchronous = normal;
+        pragma cache_size = -32000;
+        pragma temp_store = memory;
+        pragma mmap_size = 268435456;
         ",
     )?;
     Ok(())

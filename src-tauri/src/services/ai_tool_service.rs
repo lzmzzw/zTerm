@@ -17,12 +17,8 @@ use crate::services::{
     command_history_service::CommandHistoryService,
     credential_service::CredentialService,
     ftp_service,
-    server_info_service::ServerInfoService,
     sftp_service::{local_path_total_bytes, SftpService},
     ssh_command_service::SshCommandService,
-    ssh_container_service::{
-        build_container_list_script, enabled_container_options, parse_container_ps_output,
-    },
     terminal_manager::TerminalManager,
     transfer_queue::{spawn_managed_transfer, TransferQueue},
 };
@@ -35,15 +31,12 @@ use crate::{
             AiToolPendingInvocation, AiToolPrepareRequest, AiToolSecretInputs, RiskLevel,
         },
         credential::{CredentialDraft, CredentialKind, CredentialRecord},
-        history::{HistoryScopeKind, HistorySearchOptions},
-        server_info::{ServerInfoRequest, ServerInfoSnapshot},
-        session::{AuthMode, SavedSession, SavedSessionDraft, SessionGroupDraft, SessionType},
+        session::{AuthMode, SavedSession, SavedSessionDraft, SessionType},
         sftp::{
             TransferConflictPolicy, TransferDirection, TransferEndpoint, TransferEndpointKind,
             TransferKind, TransferTask, TransferTaskOrigin,
         },
         terminal::{RuntimeSessionInfo, RuntimeSessionKind},
-        terminal_profile::TerminalProfileDraft,
     },
     security::redaction::redact_sensitive,
     storage::{
@@ -51,14 +44,9 @@ use crate::{
             ai_tool_pending_exists, delete_ai_tool_pending, find_ai_tool_pending_by_request,
             get_ai_tool_audit_by_invocation_id, get_ai_tool_pending_state, insert_ai_tool_audit,
             list_ai_tool_audits, list_ai_tool_pending, prepare_ai_tool_pending_connection_context,
-            upsert_ai_tool_pending,
+            upsert_ai_tool_pending, AI_TOOL_PENDING_TTL_MS,
         },
-        history::{clear_command_history, search_command_history},
-        sessions::{
-            delete_session, delete_session_group, get_session, list_sessions, save_session,
-            save_session_group,
-        },
-        settings::get_app_settings,
+        sessions::{get_session, list_sessions, save_session},
         sqlite::SqliteStore,
         transfers::list_transfer_tasks,
     },
@@ -68,6 +56,7 @@ use crate::{
 
 pub(crate) const TERMINAL_READ_DEFAULT_CHARS: usize = 4000;
 pub(crate) const TERMINAL_READ_MAX_CHARS: usize = 24_000;
+const AUTH_REUSE_MARKER_KEY: &str = "_ai_auth_reuse";
 
 fn terminal_read_budget(arguments: &Value) -> usize {
     arguments
@@ -160,7 +149,6 @@ pub struct AiToolService {
     credential_service: Option<CredentialService>,
     transfer_queue: Option<TransferQueue>,
     sftp_service: Option<SftpService>,
-    server_info_service: Option<ServerInfoService>,
     ssh_command_service: Option<SshCommandService>,
     completion_broker: Arc<AiToolCompletionBroker>,
     active_terminal: Arc<Mutex<Option<String>>>,
@@ -316,8 +304,14 @@ impl AiToolCommandWriter for RuntimeAiToolWriter {
     }
 
     fn write_terminal(&self, runtime_session_id: &str, data: &str) -> AppResult<()> {
+        let awaiting_sensitive = self.manager.is_awaiting_sensitive_input(runtime_session_id);
         self.manager.write(runtime_session_id, data)?;
-        self.history.capture_input(runtime_session_id, data)
+        if awaiting_sensitive || self.manager.is_awaiting_sensitive_input(runtime_session_id) {
+            self.history.clear_input_buffer(runtime_session_id);
+            Ok(())
+        } else {
+            self.history.capture_input(runtime_session_id, data)
+        }
     }
 
     fn terminal_output_cursor(&self, runtime_session_id: &str) -> AppResult<Option<usize>> {
@@ -383,7 +377,6 @@ impl AiToolService {
             credential_service: None,
             transfer_queue: None,
             sftp_service: None,
-            server_info_service: None,
             ssh_command_service: None,
             completion_broker: Arc::new(AiToolCompletionBroker::default()),
             active_terminal: Arc::new(Mutex::new(None)),
@@ -399,7 +392,6 @@ impl AiToolService {
             credential_service: Some(credential_service),
             transfer_queue: None,
             sftp_service: None,
-            server_info_service: None,
             ssh_command_service: None,
             completion_broker: Arc::new(AiToolCompletionBroker::default()),
             active_terminal: Arc::new(Mutex::new(None)),
@@ -411,7 +403,6 @@ impl AiToolService {
         credential_service: CredentialService,
         transfer_queue: TransferQueue,
         sftp_service: SftpService,
-        server_info_service: ServerInfoService,
         ssh_command_service: SshCommandService,
     ) -> Self {
         Self {
@@ -419,7 +410,6 @@ impl AiToolService {
             credential_service: Some(credential_service),
             transfer_queue: Some(transfer_queue),
             sftp_service: Some(sftp_service),
-            server_info_service: Some(server_info_service),
             ssh_command_service: Some(ssh_command_service),
             completion_broker: Arc::new(AiToolCompletionBroker::default()),
             active_terminal: Arc::new(Mutex::new(None)),
@@ -613,8 +603,12 @@ impl AiToolService {
         validate_arguments(&tool.id, &arguments)?;
         let risk = assess_risk(&tool, &arguments);
         let requires_secret_input = requires_session_password(&tool.id, &arguments)?;
+        let reuses_saved_auth =
+            tool.id == "sessions.save" && arguments.get(AUTH_REUSE_MARKER_KEY).is_some();
         let requires_confirmation =
-            requires_confirmation(&tool.id, approval_mode, risk.level) || requires_secret_input;
+            requires_confirmation(&tool.id, approval_mode, risk.level)
+                || requires_secret_input
+                || reuses_saved_auth;
         let mut pending = AiToolPendingInvocation {
             id: Uuid::new_v4().to_string(),
             tool_id: tool.id,
@@ -652,6 +646,12 @@ impl AiToolService {
             return Ok(audit);
         }
         let (pending, arguments) = get_ai_tool_pending_state(store, &invocation_id)?;
+        if now_ms().saturating_sub(pending.created_at_ms) > AI_TOOL_PENDING_TTL_MS {
+            self.cleanup_rejected_prepared_secret(&pending.tool_id, &arguments);
+            delete_ai_tool_pending(store, &invocation_id)?;
+            self.completion_broker.changed.notify_waiters();
+            return Err(AppError::validation("审批请求已过期，请重新发起"));
+        }
         let requested_by_mcp = pending.requested_by.as_deref() == Some("mcp");
         let (audit, structured_content) = self.audit_execution(
             store,
@@ -902,37 +902,8 @@ impl AiToolService {
                     }),
                 ))
             }
-            "terminal.close" => {
+            "terminal.open" | "terminal.close" => {
                 self.emit_frontend_action(tool_id, arguments, affected_domains_for_tool(tool_id))
-            }
-            "terminal.open" | "terminal.split" | "terminal.focus" | "tool.open" => {
-                self.emit_frontend_action(tool_id, arguments, affected_domains_for_tool(tool_id))
-            }
-            "history.search" => {
-                let query = optional_string_arg(arguments, "query");
-                let scope_kind = history_scope_kind_arg(arguments)?;
-                let scope_id = string_arg(arguments, "scope_id")?;
-                let limit = optional_usize_arg(arguments, "limit");
-                let entries = search_command_history(
-                    store,
-                    HistorySearchOptions {
-                        query,
-                        scope_kind: Some(scope_kind),
-                        scope_id: Some(scope_id),
-                        limit,
-                        deduplicate: None,
-                    },
-                )?;
-                Ok(execution_result(
-                    format!("命令历史已读取：{} 条。", entries.len()),
-                    ["history"],
-                ))
-            }
-            "history.clear" => {
-                let scope_kind = history_scope_kind_arg(arguments)?;
-                let scope_id = string_arg(arguments, "scope_id")?;
-                clear_command_history(store, Some(scope_kind), Some(scope_id.as_str()))?;
-                Ok(execution_result("命令历史已清理。", ["history"]))
             }
             "sessions.list" => {
                 let sessions = list_sessions(store)?;
@@ -969,19 +940,6 @@ impl AiToolService {
                     }),
                 ))
             }
-            "session_groups.save" => {
-                let draft = object_arg::<SessionGroupDraft>(arguments, "draft")?;
-                let group = save_session_group(store, draft)?;
-                Ok(execution_result(
-                    format!("会话分组已保存：{}。", group.name),
-                    ["sessions"],
-                ))
-            }
-            "session_groups.delete" => {
-                let id = string_arg(arguments, "id")?;
-                delete_session_group(store, &id)?;
-                Ok(execution_result("会话分组已删除。", ["sessions"]))
-            }
             "sessions.save" => {
                 let draft = object_arg::<SavedSessionDraft>(arguments, "draft")?;
                 let session =
@@ -990,49 +948,6 @@ impl AiToolService {
                     format!("会话已保存：{}。", session.name),
                     ["sessions"],
                     json!({ "session": sanitized_session_value(&session) }),
-                ))
-            }
-            "sessions.delete" => {
-                let id = string_arg(arguments, "id")?;
-                delete_session(store, &id)?;
-                Ok(execution_result("会话已删除。", ["sessions"]))
-            }
-            "sessions.open" => {
-                self.emit_frontend_action(tool_id, arguments, affected_domains_for_tool(tool_id))
-            }
-            "sessions.test" => {
-                let draft = object_arg::<SavedSessionDraft>(arguments, "draft")?;
-                validate_session_draft_for_test(store, draft)?;
-                Ok(execution_result("会话配置测试通过。", ["sessions"]))
-            }
-            "settings.get" => {
-                let settings = get_app_settings(store)?;
-                Ok(execution_result(
-                    format!(
-                        "设置已读取：主题 {:?}，UI 字号 {}，终端字号 {}。",
-                        settings.theme, settings.ui_font_size, settings.terminal_font_size
-                    ),
-                    ["settings"],
-                ))
-            }
-
-            "terminal_profile.list" => {
-                let profiles =
-                    crate::services::terminal_profile_service::list_or_detect_terminal_profiles(
-                        store,
-                    )?;
-                Ok(execution_result(
-                    format!("终端 Profile 已读取：{} 个。", profiles.len()),
-                    ["terminal", "settings"],
-                ))
-            }
-            "terminal_profile.set_default" => {
-                let draft = object_arg::<TerminalProfileDraft>(arguments, "draft")?;
-                let profile =
-                    crate::services::terminal_profile_service::set_default_profile(store, draft)?;
-                Ok(execution_result(
-                    format!("默认终端 Profile 已设置：{}。", profile.name),
-                    ["terminal", "settings"],
                 ))
             }
             "transfer.list" => {
@@ -1047,165 +962,6 @@ impl AiToolService {
                     format!("传输任务已读取：{} 个。", tasks.len()),
                     ["transfer"],
                     json!({ "tasks": sanitized_tasks }),
-                ))
-            }
-            "transfer.retry" => {
-                let task_id = string_arg(arguments, "task_id")?;
-                let task = self.transfer_queue()?.retry_failed(&task_id)?;
-                Ok(execution_result(
-                    format!("传输任务已重试：{}。", task.id),
-                    ["transfer"],
-                ))
-            }
-            "transfer.pause" => {
-                let task_id = string_arg(arguments, "task_id")?;
-                let task = self.transfer_queue()?.pause(&task_id)?;
-                Ok(execution_result(
-                    format!("传输任务已暂停：{}。", task.id),
-                    ["transfer"],
-                ))
-            }
-            "transfer.resume" => {
-                let task_id = string_arg(arguments, "task_id")?;
-                let task = self.transfer_queue()?.resume(&task_id)?;
-                Ok(execution_result(
-                    format!("传输任务已恢复：{}。", task.id),
-                    ["transfer"],
-                ))
-            }
-            "transfer.cancel" => {
-                let task_id = string_arg(arguments, "task_id")?;
-                let task = self.transfer_queue()?.cancel(&task_id)?;
-                Ok(execution_result(
-                    format!("传输任务已取消：{}。", task.id),
-                    ["transfer"],
-                ))
-            }
-            "transfer.delete" => {
-                let task_id = string_arg(arguments, "task_id")?;
-                self.transfer_queue()?.delete(&task_id)?;
-                Ok(execution_result("传输任务已删除。", ["transfer"]))
-            }
-            "sftp.list" => {
-                let saved_session_id = string_arg(arguments, "saved_session_id")?;
-                let path = string_arg(arguments, "path")?;
-                let session = get_session(store, &saved_session_id)?;
-                let service = self.sftp_service()?;
-                let all_sessions = list_sessions(store)?.sessions;
-                let credential_service = self.credential_service()?;
-                let entries = block_on_tool(service.list(
-                    &session,
-                    &all_sessions,
-                    &credential_service,
-                    &path,
-                ))?;
-                Ok(execution_result(
-                    format!("SFTP 目录已读取：{} 项。", entries.len()),
-                    ["files"],
-                ))
-            }
-            "sftp.mkdir" => {
-                let saved_session_id = string_arg(arguments, "saved_session_id")?;
-                let path = string_arg(arguments, "path")?;
-                let session = get_session(store, &saved_session_id)?;
-                let service = self.sftp_service()?;
-                let all_sessions = list_sessions(store)?.sessions;
-                let credential_service = self.credential_service()?;
-                block_on_tool(service.create_dir(
-                    &session,
-                    &all_sessions,
-                    &credential_service,
-                    &path,
-                ))?;
-                Ok(execution_result("SFTP 目录已创建。", ["files"]))
-            }
-            "sftp.delete" => {
-                let saved_session_id = string_arg(arguments, "saved_session_id")?;
-                let path = string_arg(arguments, "path")?;
-                let recursive = optional_bool_arg(arguments, "recursive").unwrap_or(false);
-                let session = get_session(store, &saved_session_id)?;
-                let service = self.sftp_service()?;
-                let all_sessions = list_sessions(store)?.sessions;
-                let credential_service = self.credential_service()?;
-                block_on_tool(service.delete(
-                    &session,
-                    &all_sessions,
-                    &credential_service,
-                    &path,
-                    recursive,
-                ))?;
-                Ok(execution_result("SFTP 路径已删除。", ["files"]))
-            }
-            "sftp.rename" => {
-                let saved_session_id = string_arg(arguments, "saved_session_id")?;
-                let from = string_arg(arguments, "from")?;
-                let to = string_arg(arguments, "to")?;
-                let session = get_session(store, &saved_session_id)?;
-                let service = self.sftp_service()?;
-                let all_sessions = list_sessions(store)?.sessions;
-                let credential_service = self.credential_service()?;
-                block_on_tool(service.rename(
-                    &session,
-                    &all_sessions,
-                    &credential_service,
-                    &from,
-                    &to,
-                ))?;
-                Ok(execution_result("SFTP 路径已重命名。", ["files"]))
-            }
-            "zterm.context" => self.zterm_context(store),
-            "zterm.search" => self.zterm_search(store, arguments),
-            "server_info.snapshot" => {
-                let saved_session_id = string_arg(arguments, "saved_session_id")?;
-                let snapshot = block_on_tool(self.server_info_service()?.snapshot(
-                    store,
-                    self.ssh_command_service()?,
-                    self.credential_service()?,
-                    ServerInfoRequest { saved_session_id },
-                ))?;
-                Ok(execution_result(
-                    server_info_snapshot_summary(&snapshot),
-                    ["monitor"],
-                ))
-            }
-            "ssh_container.list" => {
-                let saved_session_id = string_arg(arguments, "saved_session_id")?;
-                let ssh_commands = self.ssh_command_service()?;
-                let credential_service = self.credential_service()?;
-                let session = get_session(store, &saved_session_id)?;
-                let container = enabled_container_options(&session)?;
-                let script = build_container_list_script(&container.runtime)?;
-                let all_sessions = list_sessions(store)?.sessions;
-                let output = block_on_tool(ssh_commands.execute(
-                    &session,
-                    &all_sessions,
-                    script,
-                    &credential_service,
-                ))?;
-                if !output.success {
-                    let detail = if output.stderr.trim().is_empty() {
-                        output.stdout.trim()
-                    } else {
-                        output.stderr.trim()
-                    };
-                    return Err(AppError::ssh(if detail.is_empty() {
-                        "容器列表获取失败".to_string()
-                    } else {
-                        detail.to_string()
-                    }));
-                }
-                let containers = parse_container_ps_output(&output.stdout);
-                let running = containers
-                    .iter()
-                    .filter(|container| container.running)
-                    .count();
-                Ok(execution_result(
-                    format!(
-                        "SSH 容器列表已读取：{} 个，运行中 {} 个。",
-                        containers.len(),
-                        running
-                    ),
-                    ["terminal"],
                 ))
             }
             "ssh.execute" => {
@@ -1257,9 +1013,6 @@ impl AiToolService {
                     arguments,
                     TransferDirection::Download,
                 ),
-            "history.record" => {
-                self.emit_frontend_action(tool_id, arguments, affected_domains_for_tool(tool_id))
-            }
             _ => Err(AppError::validation(format!("不支持的 AI 工具: {tool_id}"))),
         }
     }
@@ -1272,30 +1025,8 @@ impl AiToolService {
         requested_by_mcp: bool,
     ) -> AppResult<Value> {
         let arguments = normalized_arguments(arguments);
-        if tool_id == "session_groups.save" {
-            return self.prepare_session_group_save_arguments(arguments);
-        }
         if tool_id == "sessions.save" {
             return self.prepare_session_save_arguments(store, arguments, requested_by_mcp);
-        }
-        Ok(arguments)
-    }
-
-    fn prepare_session_group_save_arguments(&self, mut arguments: Value) -> AppResult<Value> {
-        let Some(root) = arguments.as_object_mut() else {
-            return Ok(arguments);
-        };
-        let Some(draft_value) = root.get_mut("draft") else {
-            return Ok(arguments);
-        };
-        let Some(draft_object) = draft_value.as_object_mut() else {
-            return Ok(arguments);
-        };
-        if !draft_object.contains_key("expanded") {
-            draft_object.insert("expanded".to_string(), Value::Bool(true));
-        }
-        if !draft_object.contains_key("sort_order") {
-            draft_object.insert("sort_order".to_string(), Value::from(0));
         }
         Ok(arguments)
     }
@@ -1322,8 +1053,15 @@ impl AiToolService {
             return Ok(arguments);
         };
 
+        let mut auth_reuse_source: Option<(String, String, String, u16)> = None;
         if let Some(source_session_id) = reuse_auth_from_session_id {
             let source = get_session(store, &source_session_id)?;
+            auth_reuse_source = Some((
+                source.id.clone(),
+                source.name.clone(),
+                source.host.clone(),
+                source.port,
+            ));
             draft_object.insert(
                 "auth_mode".to_string(),
                 Value::String(source.auth_mode.as_str().to_string()),
@@ -1444,6 +1182,24 @@ impl AiToolService {
                     .get("credential_ref")
                     .cloned()
                     .unwrap_or(Value::Null),
+            );
+        }
+        if let Some((source_id, source_name, source_host, source_port)) = auth_reuse_source {
+            let target_host = draft.host.trim().to_string();
+            let target_port = draft.port;
+            let cross_host = !source_host.trim().eq_ignore_ascii_case(&target_host)
+                || source_port != target_port;
+            root.insert(
+                AUTH_REUSE_MARKER_KEY.to_string(),
+                json!({
+                    "source_session_id": source_id,
+                    "source_name": source_name,
+                    "source_host": source_host,
+                    "source_port": source_port,
+                    "target_host": target_host,
+                    "target_port": target_port,
+                    "cross_host": cross_host,
+                }),
             );
         }
         Ok(arguments)
@@ -1629,52 +1385,10 @@ impl AiToolService {
         ))
     }
 
-    fn server_info_service(&self) -> AppResult<ServerInfoService> {
-        self.server_info_service
-            .clone()
-            .ok_or_else(|| AppError::ai("AI 工具执行器未装配资源监控服务"))
-    }
-
     fn ssh_command_service(&self) -> AppResult<SshCommandService> {
         self.ssh_command_service
             .clone()
             .ok_or_else(|| AppError::ai("AI 工具执行器未装配 SSH 命令服务"))
-    }
-
-    fn zterm_context(&self, store: &SqliteStore) -> AppResult<AiToolExecutionResult> {
-        let sessions = list_sessions(store)?;
-        let terminals = self.writer.list_terminals()?;
-        Ok(execution_result(
-            format!(
-                "zTerm 上下文：{} 个分组，{} 个会话，{} 个运行终端。",
-                sessions.groups.len(),
-                sessions.sessions.len(),
-                terminals.len()
-            ),
-            ["sessions", "terminal"],
-        ))
-    }
-
-    fn zterm_search(
-        &self,
-        store: &SqliteStore,
-        arguments: &Value,
-    ) -> AppResult<AiToolExecutionResult> {
-        let query = string_arg(arguments, "query")?.to_ascii_lowercase();
-        let sessions = list_sessions(store)?;
-        let session_matches = sessions
-            .sessions
-            .iter()
-            .filter(|session| {
-                session.name.to_ascii_lowercase().contains(&query)
-                    || session.host.to_ascii_lowercase().contains(&query)
-                    || session.id.to_ascii_lowercase().contains(&query)
-            })
-            .count();
-        Ok(execution_result(
-            format!("搜索完成：会话 {} 个。", session_matches),
-            ["sessions"],
-        ))
     }
 }
 
@@ -1720,29 +1434,9 @@ fn validate_arguments(tool_id: &str, arguments: &Value) -> AppResult<()> {
                 return Err(AppError::validation("SSH script 不能超过 16384 个字符"));
             }
         }
-        "history.search" | "history.clear" => {
-            let _ = history_scope_kind_arg(arguments)?;
-            let _ = string_arg(arguments, "scope_id")?;
-        }
-        "settings.get" | "sessions.list" | "terminal.list" => {}
-        "session_groups.save" => {
-            let _ = object_arg::<SessionGroupDraft>(arguments, "draft")?;
-        }
-        "session_groups.delete" | "sessions.delete" => {
-            let _ = string_arg(arguments, "id")?;
-        }
-        "sessions.save" | "sessions.test" => {
+        "sessions.list" | "terminal.list" => {}
+        "sessions.save" => {
             let _ = object_arg::<SavedSessionDraft>(arguments, "draft")?;
-        }
-        "terminal_profile.set_default" => {
-            let _ = object_arg::<TerminalProfileDraft>(arguments, "draft")?;
-        }
-        "zterm.search" => {
-            let _ = string_arg(arguments, "query")?;
-        }
-        "transfer.retry" | "transfer.pause" | "transfer.resume" | "transfer.cancel"
-        | "transfer.delete" => {
-            let _ = string_arg(arguments, "task_id")?;
         }
         "transfer.list" => {
             if optional_u32_arg(arguments, "limit").is_some_and(|value| value > 1000) {
@@ -1759,22 +1453,6 @@ fn validate_arguments(tool_id: &str, arguments: &Value) -> AppResult<()> {
             let _ = string_arg(arguments, "remote_path")?;
             let _ = optional_transfer_kind_arg(arguments)?;
             let _ = optional_transfer_conflict_policy_arg(arguments)?;
-        }
-        "sftp.delete" => {
-            let _ = string_arg(arguments, "saved_session_id")?;
-            let _ = string_arg(arguments, "path")?;
-        }
-        "sftp.list" | "sftp.mkdir" => {
-            let _ = string_arg(arguments, "saved_session_id")?;
-            let _ = string_arg(arguments, "path")?;
-        }
-        "sftp.rename" => {
-            let _ = string_arg(arguments, "saved_session_id")?;
-            let _ = string_arg(arguments, "from")?;
-            let _ = string_arg(arguments, "to")?;
-        }
-        "server_info.snapshot" | "ssh_container.list" => {
-            let _ = string_arg(arguments, "saved_session_id")?;
         }
         _ => {}
     }
@@ -1820,6 +1498,47 @@ fn secret_inputs_present_for_tool(
 }
 
 fn assess_risk(tool: &AiToolDefinition, arguments: &Value) -> AssessedRisk {
+    if tool.id == "sessions.save" {
+        if let Some(reuse) = arguments.get(AUTH_REUSE_MARKER_KEY) {
+            let source_name = reuse
+                .get("source_name")
+                .and_then(Value::as_str)
+                .unwrap_or("已有连接");
+            let source_host = reuse
+                .get("source_host")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let source_port = reuse
+                .get("source_port")
+                .and_then(Value::as_u64)
+                .unwrap_or(22);
+            let target_host = reuse
+                .get("target_host")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let target_port = reuse
+                .get("target_port")
+                .and_then(Value::as_u64)
+                .unwrap_or(22);
+            let cross_host = reuse
+                .get("cross_host")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let summary = if cross_host {
+                format!(
+                    "跨主机复用连接「{source_name}」({source_host}:{source_port}) 的认证凭据到 {target_host}:{target_port}；请确认目标主机可信，避免凭据泄露。"
+                )
+            } else {
+                format!(
+                    "复用连接「{source_name}」({source_host}:{source_port}) 的认证凭据；请确认操作。"
+                )
+            };
+            return AssessedRisk {
+                level: RiskLevel::High,
+                summary: Some(summary),
+            };
+        }
+    }
     if tool.id == "terminal.write" || tool.id == "ssh.execute" {
         let command = arguments
             .get(if tool.id == "ssh.execute" {
@@ -1859,15 +1578,6 @@ fn requires_confirmation(
 
 fn force_confirmation_tool(tool_id: &str) -> bool {
     tool_id.ends_with(".delete")
-        || matches!(
-            tool_id,
-            "session_groups.delete"
-                | "history.clear"
-                | "sftp.delete"
-                | "transfer.cancel"
-                | "transfer.delete"
-                | "sessions.delete"
-        )
 }
 
 fn target_summary(arguments: &Value) -> Option<String> {
@@ -2181,12 +1891,6 @@ fn optional_string_arg(arguments: &Value, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn history_scope_kind_arg(arguments: &Value) -> AppResult<HistoryScopeKind> {
-    let value = string_arg(arguments, "scope_kind")?;
-    HistoryScopeKind::from_db(&value)
-        .ok_or_else(|| AppError::validation("历史作用域类型必须是 saved_session 或 local_profile"))
-}
-
 fn optional_usize_arg(arguments: &Value, key: &str) -> Option<usize> {
     arguments
         .get(key)
@@ -2199,10 +1903,6 @@ fn optional_u32_arg(arguments: &Value, key: &str) -> Option<u32> {
         .get(key)
         .and_then(Value::as_u64)
         .and_then(|value| u32::try_from(value).ok())
-}
-
-fn optional_bool_arg(arguments: &Value, key: &str) -> Option<bool> {
-    arguments.get(key).and_then(Value::as_bool)
 }
 
 fn optional_transfer_kind_arg(arguments: &Value) -> AppResult<Option<TransferKind>> {
@@ -2295,105 +1995,17 @@ fn structured_execution_result(
     result
 }
 
-fn server_info_snapshot_summary(snapshot: &ServerInfoSnapshot) -> String {
-    let host = snapshot
-        .hostname
-        .as_deref()
-        .unwrap_or(snapshot.host_name.as_str());
-    let cpu = snapshot
-        .cpu_count
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "-".to_string());
-    let processes = snapshot
-        .process_count
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "-".to_string());
-    format!(
-        "服务器快照已采集：{host}，CPU {cpu} 核，磁盘 {} 项，进程 {processes} 个。",
-        snapshot.disks.len()
-    )
-}
-
 fn affected_domains_for_tool(tool_id: &str) -> Vec<String> {
     let domains: &[&str] = match tool_id {
         "terminal.list" | "terminal.read" | "terminal.write" | "terminal.open"
-        | "terminal.close" | "terminal.split" | "terminal.focus" | "ssh.execute" => &["terminal"],
-        "tool.open" => &["tools"],
-        "settings.get" => &["settings"],
-        "sessions.list"
-        | "sessions.open"
-        | "sessions.test"
-        | "sessions.save"
-        | "sessions.delete"
-        | "session_groups.save"
-        | "session_groups.delete" => &["sessions"],
+        | "terminal.close" | "ssh.execute" => &["terminal"],
+        "sessions.list" | "sessions.save" => &["sessions"],
         tool if tool.starts_with("ssh.") && tool != "ssh.execute" => &["files", "transfer"],
         tool if tool.starts_with("sftp.") || tool.starts_with("ftp.") => &["files", "transfer"],
-        tool if tool.starts_with("history.") => &["history"],
-        tool if tool.starts_with("terminal_profile.") => &["terminal", "settings"],
-        tool if tool.starts_with("transfer.") => &["transfer"],
-        "server_info.snapshot" => &["monitor"],
-        "ssh_container.list" => &["terminal"],
-        "zterm.context" | "zterm.search" => &["sessions", "terminal"],
+        "transfer.list" => &["transfer"],
         _ => &[],
     };
     domains.iter().map(|value| (*value).to_string()).collect()
-}
-
-fn validate_session_draft_for_test(store: &SqliteStore, draft: SavedSessionDraft) -> AppResult<()> {
-    let session = preview_session_from_draft(draft);
-    match session.session_type {
-        crate::models::session::SessionType::Ssh => {
-            crate::services::ssh_terminal_service::build_ssh_arguments(&session)?;
-        }
-        crate::models::session::SessionType::Rdp => {
-            let _ = crate::services::rdp_service::build_mstsc_arguments(&session)?;
-        }
-        crate::models::session::SessionType::Local => {
-            let profiles =
-                crate::services::terminal_profile_service::list_or_detect_terminal_profiles(store)?;
-            if profiles.is_empty() {
-                return Err(AppError::validation("未检测到可用本机终端"));
-            }
-        }
-        crate::models::session::SessionType::Sftp => {
-            crate::services::ssh_terminal_service::build_ssh_arguments(&session)?;
-        }
-        crate::models::session::SessionType::Ftp => {
-            if session.port == 0 || session.host.trim().is_empty() {
-                return Err(AppError::validation("FTP 主机和端口不能为空"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn preview_session_from_draft(draft: SavedSessionDraft) -> crate::models::session::SavedSession {
-    crate::models::session::SavedSession {
-        id: draft.id.unwrap_or_else(|| "preview".to_string()),
-        name: draft.name,
-        session_type: draft.session_type,
-        group_id: draft.group_id,
-        host: if draft.host.trim().is_empty() {
-            "localhost".to_string()
-        } else {
-            draft.host
-        },
-        port: draft.port,
-        username: draft.username,
-        auth_mode: draft.auth_mode,
-        credential_ref: draft.credential_ref,
-        description: draft.description,
-        tags: draft.tags,
-        sort_order: draft.sort_order,
-        created_at_ms: 0,
-        updated_at_ms: 0,
-        last_used_at_ms: None,
-        ssh_options: draft.ssh_options,
-        rdp_options: draft.rdp_options,
-        local_options: draft.local_options,
-        ftp_options: draft.ftp_options,
-    }
 }
 
 fn normalize_optional(value: Option<String>) -> Option<String> {
@@ -2821,7 +2433,7 @@ mod approval_regression_tests {
             );
         }
         assert_eq!(writer.0.load(Ordering::SeqCst), 6);
-        for tool in ["sftp.mkdir", "sftp.rename"] {
+        for tool in ["sftp.upload", "sftp.download"] {
             let definition = tool_definition(tool).unwrap();
             assert!(!requires_confirmation(
                 tool,
@@ -2830,9 +2442,9 @@ mod approval_regression_tests {
             ));
         }
         assert!(requires_confirmation(
-            "sftp.delete",
+            "ssh.execute",
             AiApprovalMode::Safe,
-            RiskLevel::Critical
+            RiskLevel::High
         ));
         let (secret, _) = service.build_pending(&store, AiToolPrepareRequest {
             tool_id: "sessions.save".into(),

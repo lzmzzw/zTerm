@@ -271,6 +271,14 @@ pub fn delete_session(store: &SqliteStore, id: &str) -> AppResult<DeleteResult> 
         if deleted == 0 {
             return Err(AppError::not_found(format!("session not found: {id}")));
         }
+        transaction.execute(
+            "delete from command_history where scope_kind = 'saved_session' and scope_id = ?1",
+            [&id],
+        )?;
+        transaction.execute(
+            "delete from session_command_groups where scope_kind = 'saved_session' and scope_id = ?1",
+            [&id],
+        )?;
 
         Ok(DeleteResult { deleted: true })
     })

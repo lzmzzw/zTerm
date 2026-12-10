@@ -1,7 +1,7 @@
 // Author: Liz
 //! Loopback-only SSH protocol tests; no real server, user key or credentials.
 use super::*;
-use crate::models::session::{SshContainerOptions, SshOptions};
+use crate::models::session::{SshContainerOptions, SshOptions, SshTunnelKind};
 use russh::{server, Channel, ChannelId};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

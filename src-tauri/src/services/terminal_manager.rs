@@ -785,6 +785,20 @@ impl TerminalManager {
         }
     }
 
+    pub fn is_awaiting_sensitive_input(&self, runtime_session_id: &str) -> bool {
+        if let Ok(runtime) = self.runtime_session(runtime_session_id) {
+            if let RuntimeSession::NativeSsh(native) = runtime.as_ref() {
+                if native.control.is_auth_pending() {
+                    return true;
+                }
+            }
+        }
+        self.output_tail(runtime_session_id, 512)
+            .ok()
+            .flatten()
+            .is_some_and(|tail| output_tail_looks_like_sensitive_prompt(&tail))
+    }
+
     pub fn runtime_count(&self) -> usize {
         self.sessions
             .lock()
@@ -1069,6 +1083,101 @@ impl TerminalManager {
             .insert(info.runtime_session_id.clone(), info.clone());
         Ok(())
     }
+}
+
+pub(crate) fn output_tail_looks_like_sensitive_prompt(tail: &str) -> bool {
+    let stripped = strip_ansi_sequences(tail);
+    if stripped.ends_with('\n') {
+        return false;
+    }
+    let after_newline = stripped.rsplit('\n').next().unwrap_or(&stripped);
+    let current_line = after_newline
+        .rsplit('\r')
+        .find(|segment| !segment.trim().is_empty())
+        .unwrap_or(after_newline)
+        .trim();
+    if current_line.is_empty() {
+        return false;
+    }
+    let lower = current_line.to_ascii_lowercase();
+    let ends_like_prompt =
+        lower.ends_with(':') || lower.ends_with('：') || lower.ends_with('?');
+    if !ends_like_prompt {
+        return false;
+    }
+    [
+        "password",
+        "passwd",
+        "passphrase",
+        "enter pin",
+        "pin:",
+        "passcode",
+        "verification code",
+        "one-time password",
+        "otp",
+        "token",
+        "secret",
+        "密码",
+        "口令",
+        "验证码",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword))
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let mut escaped = false;
+                    for next in chars.by_ref() {
+                        if escaped {
+                            if next == '\\' {
+                                break;
+                            }
+                            escaped = false;
+                            continue;
+                        }
+                        if next == '\u{1b}' {
+                            escaped = true;
+                        } else if next == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+                Some('P' | '_' | '^' | 'X') => {
+                    let mut escaped = false;
+                    for next in chars.by_ref() {
+                        if escaped {
+                            if next == '\\' {
+                                break;
+                            }
+                            escaped = false;
+                        } else if next == '\u{1b}' {
+                            escaped = true;
+                        }
+                    }
+                }
+                Some('O') => {
+                    chars.next();
+                }
+                Some(_) | None => {}
+            }
+            continue;
+        }
+        output.push(ch);
+    }
+    output
 }
 
 fn initial_local_cwd(local_options: Option<&LocalOptions>) -> AppResult<PathBuf> {

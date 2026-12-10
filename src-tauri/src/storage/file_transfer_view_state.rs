@@ -1,31 +1,20 @@
 // Author: Liz
-use rusqlite::{params, OptionalExtension};
-
 use crate::{
     error::{AppError, AppResult},
     models::sftp::{FileTransferViewState, TransferEndpoint, TransferEndpointKind},
-    storage::sqlite::SqliteStore,
-    time::now_ms,
+    storage::{kv::JsonKvRepo, sqlite::SqliteStore},
+};
+
+const FILE_TRANSFER_VIEW_STATE_REPO: JsonKvRepo = JsonKvRepo {
+    table: "file_transfer_view_state",
+    json_column: "state_json",
+    has_created_at: true,
 };
 
 pub fn get_file_transfer_view_state(
     store: &SqliteStore,
 ) -> AppResult<Option<FileTransferViewState>> {
-    store.with_connection(|connection| {
-        let state_json = connection
-            .query_row(
-                "select state_json from file_transfer_view_state where id = 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        state_json
-            .map(|value| {
-                serde_json::from_str::<FileTransferViewState>(&value)
-                    .map_err(|error| AppError::storage(error.to_string()))
-            })
-            .transpose()
-    })
+    FILE_TRANSFER_VIEW_STATE_REPO.load_singleton(store)
 }
 
 pub fn save_file_transfer_view_state(
@@ -34,31 +23,8 @@ pub fn save_file_transfer_view_state(
 ) -> AppResult<FileTransferViewState> {
     validate_endpoint(&state.left)?;
     validate_endpoint(&state.right)?;
-    let now = now_ms();
-    let state_json =
-        serde_json::to_string(&state).map_err(|error| AppError::storage(error.to_string()))?;
-
-    store.write_transaction(|transaction| {
-        let created_at_ms = transaction
-            .query_row(
-                "select created_at_ms from file_transfer_view_state where id = 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(now);
-        transaction.execute(
-            "
-            insert into file_transfer_view_state (id, state_json, created_at_ms, updated_at_ms)
-            values (1, ?1, ?2, ?3)
-            on conflict(id) do update set
-              state_json = excluded.state_json,
-              updated_at_ms = excluded.updated_at_ms
-            ",
-            params![state_json, created_at_ms, now],
-        )?;
-        Ok(state)
-    })
+    FILE_TRANSFER_VIEW_STATE_REPO.save_singleton(store, &state)?;
+    Ok(state)
 }
 
 fn validate_endpoint(endpoint: &TransferEndpoint) -> AppResult<()> {

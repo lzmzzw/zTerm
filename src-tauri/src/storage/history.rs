@@ -1,6 +1,7 @@
 // Author: Liz
 use std::{
     collections::HashSet,
+    sync::atomic::{AtomicU32, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -22,6 +23,8 @@ const DEFAULT_HISTORY_LIMIT: usize = 1000;
 const MAX_HISTORY_LIMIT: usize = 1000;
 const MAX_COMMAND_LENGTH: usize = 4096;
 const STORED_HISTORY_LIMIT_PER_SESSION: i64 = 1000;
+const HISTORY_PRUNE_INTERVAL: u32 = 32;
+static HISTORY_INSERT_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 pub fn insert_command_history(
     store: &SqliteStore,
@@ -71,7 +74,9 @@ pub fn insert_command_history(
                 entry.finished_at_ms
             ],
         )?;
-        prune_history_for_scope(transaction, entry.scope_kind, entry.scope_id.as_deref())?;
+        if HISTORY_INSERT_COUNTER.fetch_add(1, Ordering::Relaxed) % HISTORY_PRUNE_INTERVAL == 0 {
+            prune_history_for_scope(transaction, entry.scope_kind, entry.scope_id.as_deref())?;
+        }
         Ok(entry)
     })
 }
@@ -203,6 +208,7 @@ fn search_deduplicated_command_history(
     store.with_connection(|connection| {
         let filters = history_filters(scope, query);
         let where_clause = filters.where_clause();
+        let scan_limit = limit.saturating_mul(8).clamp(limit, 8_000) as i64;
         let sql = format!(
             "
             select id, scope_kind, scope_id, runtime_session_id, command, cwd, exit_code,
@@ -210,11 +216,14 @@ fn search_deduplicated_command_history(
             from command_history
             {where_clause}
             order by started_at_ms desc, id desc
+            limit ?
             "
         );
+        let mut params = filters.into_params();
+        params.push(Value::Integer(scan_limit));
         let mut statement = connection.prepare(&sql)?;
         let entries = collect_deduplicated_history(
-            statement.query_map(params_from_iter(filters.into_params()), map_entry)?,
+            statement.query_map(params_from_iter(params), map_entry)?,
             limit,
         );
         entries

@@ -22,7 +22,7 @@ use tokio::sync::{mpsc as tokio_mpsc, Notify};
 
 use crate::{
     error::{AppError, AppResult},
-    models::session::{AuthMode, SavedSession, SessionType, SshTunnel, SshTunnelKind},
+    models::session::{AuthMode, SavedSession, SessionType, SshTunnel},
     services::{
         local_pty_service::PtySpawn,
         ssh_command_service::{SshCommandSecretResolver, SystemSshSecretResolver},
@@ -59,6 +59,7 @@ pub struct NativeSshRuntime {
 pub struct NativeSshControl {
     sender: tokio_mpsc::UnboundedSender<NativeSshControlCommand>,
     input_queue: Arc<NativeSshInputQueue>,
+    auth_pending: Arc<AtomicBool>,
 }
 
 impl NativeSshControl {
@@ -71,6 +72,10 @@ impl NativeSshControl {
         let _ = self
             .sender
             .send(NativeSshControlCommand::Resize { cols, rows });
+    }
+
+    pub fn is_auth_pending(&self) -> bool {
+        self.auth_pending.load(Ordering::SeqCst)
     }
 }
 
@@ -294,6 +299,8 @@ fn spawn_native_ssh_runtime(
     let (output_receiver, _output_bridge) = spawn_native_ssh_output_bridge(output_receiver);
     let exit_status = Arc::new(Mutex::new(None));
     let worker_status = Arc::clone(&exit_status);
+    let auth_pending = Arc::new(AtomicBool::new(false));
+    let worker_auth_pending = Arc::clone(&auth_pending);
     let error_sender = output_sender.clone();
 
     thread::spawn(move || {
@@ -311,6 +318,7 @@ fn spawn_native_ssh_runtime(
                     Arc::clone(&worker_input_queue),
                     output_sender,
                     worker_status.clone(),
+                    worker_auth_pending,
                 ))
             });
         worker_input_queue.close();
@@ -333,6 +341,7 @@ fn spawn_native_ssh_runtime(
             control: NativeSshControl {
                 sender: control_sender,
                 input_queue,
+                auth_pending,
             },
             exit_status,
         }),
@@ -344,84 +353,6 @@ fn spawn_native_ssh_runtime(
 enum NativeSshStartup {
     Shell,
     Exec(String),
-}
-
-pub fn build_ssh_arguments(session: &SavedSession) -> AppResult<Vec<String>> {
-    if session.session_type != SessionType::Ssh {
-        return Err(AppError::unsupported(
-            "only SSH sessions can build SSH arguments",
-        ));
-    }
-
-    let mut args = vec![
-        "-tt".to_string(),
-        "-o".to_string(),
-        "BatchMode=no".to_string(),
-        "-o".to_string(),
-        "StrictHostKeyChecking=accept-new".to_string(),
-    ];
-    if session.auth_mode == AuthMode::Password {
-        args.push("-o".to_string());
-        args.push("PreferredAuthentications=password,keyboard-interactive".to_string());
-    } else if session.auth_mode == AuthMode::Key {
-        args.push("-o".to_string());
-        args.push("PreferredAuthentications=publickey".to_string());
-    }
-    if let Some(options) = session.ssh_options.as_ref() {
-        if session.auth_mode == AuthMode::Key {
-            if let Some(identity_file) = options
-                .identity_file
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                args.push("-i".to_string());
-                args.push(identity_file.to_string());
-            }
-        }
-        if let Some(timeout_ms) = options.connect_timeout_ms {
-            args.push("-o".to_string());
-            args.push(format!("ConnectTimeout={}", timeout_ms.div_ceil(1000)));
-        }
-        if let Some(proxy_command) = options
-            .proxy_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            args.push("-o".to_string());
-            args.push(format!("ProxyCommand={proxy_command}"));
-        }
-        let jump_hosts = options
-            .jump_hosts
-            .iter()
-            .map(|host| host.trim())
-            .filter(|host| !host.is_empty())
-            .collect::<Vec<_>>();
-        if !jump_hosts.is_empty() {
-            args.push("-J".to_string());
-            args.push(jump_hosts.join(","));
-        }
-        for tunnel in options.tunnels.iter().filter(|tunnel| tunnel.auto_open) {
-            push_tunnel_args(&mut args, tunnel)?;
-        }
-    }
-    let keepalive_interval = effective_keepalive_interval(session);
-    args.push("-o".to_string());
-    args.push(format!(
-        "ServerAliveInterval={}",
-        keepalive_interval
-            .map(|interval| interval.as_millis().div_ceil(1_000).max(1))
-            .unwrap_or(0)
-    ));
-    if keepalive_interval.is_some() {
-        args.push("-o".to_string());
-        args.push(format!("ServerAliveCountMax={DEFAULT_KEEPALIVE_MAX}"));
-    }
-    args.push("-p".to_string());
-    args.push(session.port.to_string());
-    args.push(ssh_target(session));
-    Ok(args)
 }
 
 fn effective_keepalive_interval(session: &SavedSession) -> Option<Duration> {
@@ -436,16 +367,6 @@ fn effective_keepalive_interval(session: &SavedSession) -> Option<Duration> {
     }
 }
 
-pub fn build_ssh_container_arguments(
-    session: &SavedSession,
-    container_id: &str,
-) -> AppResult<Vec<String>> {
-    let mut args = build_ssh_arguments(session)?;
-    let container = enabled_container_options(session)?;
-    args.push(container_command(container, container_id)?);
-    Ok(args)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_native_ssh_terminal(
     target: NativeSshTarget,
@@ -456,10 +377,10 @@ async fn run_native_ssh_terminal(
     input_queue: Arc<NativeSshInputQueue>,
     output_sender: tokio_mpsc::Sender<Vec<u8>>,
     exit_status: Arc<Mutex<Option<i32>>>,
+    auth_pending: Arc<AtomicBool>,
 ) -> AppResult<()> {
     let (forward_sender, forward_receiver) = tokio_mpsc::channel(256);
     let (auth_sender, auth_receiver) = tokio_mpsc::unbounded_channel();
-    let auth_pending = Arc::new(AtomicBool::new(false));
     let mut interaction = NativeAuthInteraction {
         input: auth_receiver,
         output: output_sender.clone(),
@@ -1497,74 +1418,6 @@ impl Write for NativeSshWriter {
     }
 }
 
-fn ssh_target(session: &SavedSession) -> String {
-    if session.username.trim().is_empty() {
-        session.host.clone()
-    } else {
-        format!("{}@{}", session.username, session.host)
-    }
-}
-
-fn push_tunnel_args(args: &mut Vec<String>, tunnel: &SshTunnel) -> AppResult<()> {
-    match tunnel.kind {
-        SshTunnelKind::Local => {
-            let local_port = tunnel_port("本地端口", tunnel.local_port)?;
-            let remote_host = tunnel_host("远程主机", tunnel.remote_host.as_deref())?;
-            let remote_port = tunnel_port("远程端口", tunnel.remote_port)?;
-            args.push("-L".to_string());
-            args.push(format!(
-                "{}:{local_port}:{remote_host}:{remote_port}",
-                tunnel_bind(tunnel)
-            ));
-        }
-        SshTunnelKind::Remote => {
-            let local_port = tunnel_port("远程绑定端口", tunnel.local_port)?;
-            let remote_host = tunnel_host("目标主机", tunnel.remote_host.as_deref())?;
-            let remote_port = tunnel_port("目标端口", tunnel.remote_port)?;
-            args.push("-R".to_string());
-            args.push(format!(
-                "{}:{local_port}:{remote_host}:{remote_port}",
-                tunnel_bind(tunnel)
-            ));
-        }
-        SshTunnelKind::Dynamic => {
-            let local_port = tunnel_port("动态端口", tunnel.local_port)?;
-            args.push("-D".to_string());
-            args.push(format!("{}:{local_port}", tunnel_bind(tunnel)));
-        }
-        SshTunnelKind::RemoteDynamic => {
-            let local_port = tunnel_port("远端 SOCKS 端口", tunnel.local_port)?;
-            args.push("-R".to_string());
-            args.push(format!("{}:{local_port}", tunnel_bind(tunnel)));
-        }
-    }
-    Ok(())
-}
-
-fn tunnel_bind(tunnel: &SshTunnel) -> String {
-    tunnel
-        .bind_address
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("127.0.0.1")
-        .to_string()
-}
-
-fn tunnel_host(label: &str, value: Option<&str>) -> AppResult<String> {
-    value
-        .map(str::trim)
-        .filter(|host| !host.is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| AppError::validation(format!("SSH 隧道{label}不能为空")))
-}
-
-fn tunnel_port(label: &str, value: Option<u16>) -> AppResult<u16> {
-    value
-        .filter(|port| *port > 0)
-        .ok_or_else(|| AppError::validation(format!("SSH 隧道{label}必须在 1 到 65535 之间")))
-}
-
 fn container_command(
     container: &crate::models::session::SshContainerOptions,
     container_id: &str,
@@ -1606,7 +1459,7 @@ mod tests {
     };
 
     use super::{
-        build_ssh_arguments, effective_keepalive_interval, spawn_native_ssh_output_bridge,
+        effective_keepalive_interval, spawn_native_ssh_output_bridge,
         wait_for_native_ssh_output_slot_or_command, NativeSshCommand, NativeSshControlCommand,
         NativeSshInputQueue, NativeSshOutputWait, NativeSshPendingOutput, NativeSshReader,
         NATIVE_SSH_INPUT_QUEUE_MAX_BYTES, NATIVE_SSH_OUTPUT_CHUNK_BYTES,
@@ -1635,17 +1488,15 @@ mod tests {
             ..missing.ssh_options.expect("options should exist")
         });
         assert_eq!(effective_keepalive_interval(&zero), None);
-        let zero_args = build_ssh_arguments(&zero).expect("zero keepalive should build");
-        assert!(ssh_option_is_set(&zero_args, "ServerAliveInterval=0"));
-        assert!(!ssh_option_is_set(&zero_args, "ServerAliveCountMax=3"));
 
         let configured = ssh_session_with_options(SshOptions {
             keepalive_interval_ms: Some(1_500),
             ..zero.ssh_options.expect("options should exist")
         });
-        let configured_args = build_ssh_arguments(&configured).expect("configured keepalive");
-        assert!(ssh_option_is_set(&configured_args, "ServerAliveInterval=2"));
-        assert!(ssh_option_is_set(&configured_args, "ServerAliveCountMax=3"));
+        assert_eq!(
+            effective_keepalive_interval(&configured),
+            Some(Duration::from_millis(1_500))
+        );
     }
 
     #[test]
@@ -1775,11 +1626,6 @@ mod tests {
 
         drop(reader);
         assert!(sender.send(vec![4]).is_err());
-    }
-
-    fn ssh_option_is_set(args: &[String], expected: &str) -> bool {
-        args.windows(2)
-            .any(|pair| pair[0] == "-o" && pair[1] == expected)
     }
 
     fn ssh_session_with_options(ssh_options: SshOptions) -> SavedSession {

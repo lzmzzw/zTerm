@@ -5,13 +5,13 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant},
 };
 
 use tauri::{AppHandle, Emitter};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use uuid::Uuid;
 
 use super::{sftp_service::TransferProgressUpdate, transfer_resume::TransferResumeContext};
@@ -20,7 +20,7 @@ use crate::{
     error::{AppError, AppResult},
     models::sftp::{
         TransferConflictPolicy, TransferDirection, TransferDoneEvent, TransferEndpoint,
-        TransferKind, TransferStatus, TransferTask, TransferTaskOrigin,
+        TransferEndpointKind, TransferKind, TransferStatus, TransferTask, TransferTaskOrigin,
     },
     security::redaction::redact_sensitive,
     storage::{sqlite::SqliteStore, transfers},
@@ -289,10 +289,87 @@ impl TransferRunControl {
     }
 }
 
+#[derive(Default)]
+struct TargetPublishLocks {
+    locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+}
+
+pub(crate) struct TargetPublishLockGuard {
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl TargetPublishLocks {
+    async fn acquire(
+        &self,
+        key: &str,
+        control: &TransferRunControl,
+    ) -> AppResult<TargetPublishLockGuard> {
+        let mutex = {
+            let mut locks = self
+                .locks
+                .lock()
+                .map_err(|_| AppError::storage("传输目标锁表已损坏"))?;
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(AsyncMutex::new(()));
+                locks.insert(key.to_string(), Arc::downgrade(&created));
+                created
+            }
+        };
+        let lock_fut = mutex.lock_owned();
+        tokio::pin!(lock_fut);
+        loop {
+            let controlled = control.inner.notify.notified();
+            tokio::pin!(controlled);
+            controlled.as_mut().enable();
+            if control.is_cancelled() {
+                return Err(AppError::sftp("传输已取消"));
+            }
+            tokio::select! {
+                biased;
+                guard = &mut lock_fut => {
+                    if control.is_cancelled() {
+                        drop(guard);
+                        return Err(AppError::sftp("传输已取消"));
+                    }
+                    return Ok(TargetPublishLockGuard { _guard: guard });
+                }
+                _ = &mut controlled => {}
+            }
+        }
+    }
+}
+
+fn target_lock_key(task: &TransferTask) -> String {
+    match task.destination_endpoint.kind {
+        TransferEndpointKind::Local => {
+            let normalized = task.destination_endpoint.path.trim().replace('\\', "/");
+            if cfg!(windows) {
+                format!("local:{}", normalized.to_ascii_lowercase())
+            } else {
+                format!("local:{normalized}")
+            }
+        }
+        TransferEndpointKind::SavedSession => {
+            let session = task
+                .destination_endpoint
+                .saved_session_id
+                .as_deref()
+                .unwrap_or(&task.saved_session_id)
+                .trim();
+            let path = task.destination_endpoint.path.trim().trim_end_matches('/');
+            format!("remote:{session}:{path}")
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct TransferQueue {
     controls: Arc<Mutex<HashMap<String, TransferRunControl>>>,
     execution_slots: Arc<TransferExecutionScheduler>,
+    target_locks: Arc<TargetPublishLocks>,
     store: Arc<SqliteStore>,
     transient_tasks: Arc<Mutex<HashMap<String, TransferTask>>>,
 }
@@ -302,9 +379,19 @@ impl TransferQueue {
         Self {
             controls: Arc::new(Mutex::new(HashMap::new())),
             execution_slots: Arc::new(TransferExecutionScheduler::default()),
+            target_locks: Arc::new(TargetPublishLocks::default()),
             store,
             transient_tasks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub(crate) async fn acquire_target_lock(
+        &self,
+        task: &TransferTask,
+        control: &TransferRunControl,
+    ) -> AppResult<TargetPublishLockGuard> {
+        let key = target_lock_key(task);
+        self.target_locks.acquire(&key, control).await
     }
 
     pub fn reconcile_interrupted_tasks(&self) -> AppResult<usize> {
@@ -1101,6 +1188,18 @@ where
     let registration = TransferControlRegistration::new(queue.clone(), task.id.clone());
     tauri::async_runtime::spawn(async move {
         let _registration = registration;
+        let _target_lock = match queue.acquire_target_lock(&task, &control).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                match queue.get(&task.id) {
+                    Ok(current) if current.status == TransferStatus::Cancelled => {
+                        emit_transfer_done(app.as_ref(), &task.id, Ok(current));
+                    }
+                    _ => fail_and_emit_transfer(app.as_ref(), &queue, &task.id, error),
+                }
+                return;
+            }
+        };
         let session_refs = endpoint_sessions.iter().collect::<Vec<_>>();
         let _execution_slot = match queue.acquire_execution_slot(&control, &session_refs).await {
             Ok(slot) => slot,
@@ -1682,5 +1781,92 @@ mod tests {
                 assert!(result.is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn target_publish_lock_serializes_same_destination_and_allows_distinct_or_cancelled() {
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let session = test_session(&store);
+        let queue = TransferQueue::from_storage(store);
+        let same_a = queue
+            .enqueue(
+                &session.id,
+                TransferDirection::Download,
+                "C:/tmp/out.bin",
+                "/remote/a.bin",
+                Some(TransferKind::File),
+                TransferConflictPolicy::Overwrite,
+                10,
+            )
+            .unwrap();
+        let same_b = queue
+            .enqueue(
+                &session.id,
+                TransferDirection::Download,
+                r"c:\tmp\out.bin",
+                "/remote/b.bin",
+                Some(TransferKind::File),
+                TransferConflictPolicy::Overwrite,
+                10,
+            )
+            .unwrap();
+        let other = queue
+            .enqueue(
+                &session.id,
+                TransferDirection::Download,
+                "C:/tmp/other.bin",
+                "/remote/c.bin",
+                Some(TransferKind::File),
+                TransferConflictPolicy::Overwrite,
+                10,
+            )
+            .unwrap();
+
+        let ctrl_a = TransferRunControl::new();
+        let ctrl_b = TransferRunControl::new();
+        let ctrl_other = TransferRunControl::new();
+
+        let guard_a = queue.acquire_target_lock(&same_a, &ctrl_a).await.unwrap();
+        // Distinct target acquires immediately.
+        let _guard_other = tokio::time::timeout(
+            Duration::from_millis(100),
+            queue.acquire_target_lock(&other, &ctrl_other),
+        )
+        .await
+        .expect("distinct target must not block")
+        .unwrap();
+
+        // Same target blocks until guard_a drops.
+        let waiting_b = queue.acquire_target_lock(&same_b, &ctrl_b);
+        tokio::pin!(waiting_b);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut waiting_b)
+                .await
+                .is_err(),
+            "same destination must serialize"
+        );
+        drop(guard_a);
+        let guard_b = tokio::time::timeout(Duration::from_millis(100), &mut waiting_b)
+            .await
+            .expect("second transfer must acquire after first releases")
+            .unwrap();
+
+        // Waiting transfer can be cancelled cleanly.
+        let ctrl_cancel = TransferRunControl::new();
+        let waiting_cancel = queue.acquire_target_lock(&same_a, &ctrl_cancel);
+        tokio::pin!(waiting_cancel);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut waiting_cancel)
+                .await
+                .is_err()
+        );
+        ctrl_cancel.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting_cancel)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        drop(guard_b);
     }
 }

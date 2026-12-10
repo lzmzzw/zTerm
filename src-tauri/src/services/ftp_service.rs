@@ -17,7 +17,11 @@ use crate::{
         sftp::{FileEntry, FileKind, TransferConflictPolicy, TransferKind},
     },
     services::{
-        credential_service::CredentialService, sftp_service::TransferProgressUpdate,
+        credential_service::CredentialService,
+        sftp_service::{
+            local_partial, normalize_remote_posix_path, outcome_unknown, publish_local,
+            safe_join_local_entry, TransferProgressUpdate,
+        },
         transfer_queue::TransferRunControl,
     },
 };
@@ -240,7 +244,7 @@ where
                     continue;
                 };
                 let remote_child = join_remote_path(&remote_dir, entry_name);
-                let local_child = local_dir.join(entry_name);
+                let local_child = safe_join_local_entry(&local_dir, entry_name)?;
                 if file.is_directory() {
                     stack.push((remote_child, local_child));
                 } else {
@@ -390,34 +394,59 @@ async fn download_file<F>(
 where
     F: FnMut(TransferProgressUpdate) -> AppResult<()>,
 {
-    let Some(local) = local_conflict_path(local, policy).await? else {
+    checkpoint(control).await?;
+    if matches!(policy, TransferConflictPolicy::Skip) && fs::try_exists(local).await? {
         return Ok(transferred);
-    };
+    }
     if let Some(parent) = local.parent() {
         fs::create_dir_all(parent).await?;
     }
     let mut source = ftp.retr_as_stream(remote).await.map_err(ftp_error)?;
-    let mut destination = fs::File::create(&local).await?;
-    let mut buffer = vec![0_u8; BUFFER_SIZE];
-    loop {
-        checkpoint(control).await?;
-        let read = source
-            .read(&mut buffer)
-            .await
-            .map_err(|error| AppError::ftp(error.to_string()))?;
-        if read == 0 {
-            break;
+    let (partial, mut destination) = local_partial(local).await?;
+    let stream_result = async {
+        let mut buffer = vec![0_u8; BUFFER_SIZE];
+        loop {
+            checkpoint(control).await?;
+            let read = source
+                .read(&mut buffer)
+                .await
+                .map_err(|error| AppError::ftp(error.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            destination.write_all(&buffer[..read]).await?;
+            transferred += read as u64;
+            on_progress(TransferProgressUpdate {
+                transferred_bytes: transferred,
+                total_bytes: None,
+            })?;
         }
-        destination.write_all(&buffer[..read]).await?;
-        transferred += read as u64;
-        on_progress(TransferProgressUpdate {
-            transferred_bytes: transferred,
-            total_bytes: None,
-        })?;
+        destination.flush().await?;
+        destination.sync_all().await?;
+        Ok::<u64, AppError>(transferred)
     }
-    destination.flush().await?;
-    ftp.finalize_retr_stream(source).await.map_err(ftp_error)?;
-    Ok(transferred)
+    .await;
+    drop(destination);
+    let result = match stream_result {
+        Ok(transferred) => {
+            async {
+                ftp.finalize_retr_stream(source).await.map_err(ftp_error)?;
+                checkpoint(control).await?;
+                let _publish_guard = control.map(TransferRunControl::begin_publish).transpose()?;
+                publish_local(&partial, local, policy).await?;
+                Ok(transferred)
+            }
+            .await
+        }
+        Err(error) => {
+            drop(source);
+            Err(error)
+        }
+    };
+    if result.as_ref().is_err_and(|error| !outcome_unknown(error)) {
+        let _ = fs::remove_file(&partial).await;
+    }
+    result
 }
 
 async fn conflict_path(
@@ -439,28 +468,6 @@ async fn conflict_path(
                 }
             }
             Err(AppError::ftp("无法为 FTP 目标生成可用名称"))
-        }
-    }
-}
-
-async fn local_conflict_path(
-    path: &Path,
-    policy: TransferConflictPolicy,
-) -> AppResult<Option<PathBuf>> {
-    if !path.exists() {
-        return Ok(Some(path.to_path_buf()));
-    }
-    match policy {
-        TransferConflictPolicy::Overwrite => Ok(Some(path.to_path_buf())),
-        TransferConflictPolicy::Skip => Ok(None),
-        TransferConflictPolicy::Rename => {
-            for index in 1..1000 {
-                let candidate = suffixed_local_path(path, index);
-                if !candidate.exists() {
-                    return Ok(Some(candidate));
-                }
-            }
-            Err(AppError::ftp("无法为本地目标生成可用名称"))
         }
     }
 }
@@ -582,12 +589,16 @@ fn required_remote_path(path: &str) -> AppResult<&str> {
         Ok(path)
     }
 }
-fn required_destructive_path(path: &str) -> AppResult<&str> {
+pub fn required_destructive_path(path: &str) -> AppResult<String> {
     let path = required_remote_path(path)?;
-    if path == "/" {
+    if path.contains('\0') {
+        return Err(AppError::validation("FTP 路径不能包含空字符"));
+    }
+    let normalized = normalize_remote_posix_path(path);
+    if matches!(normalized.as_str(), "/" | "" | "." | "..") {
         Err(AppError::validation("不允许修改 FTP 根目录"))
     } else {
-        Ok(path)
+        Ok(normalized)
     }
 }
 fn join_remote_path(parent: &str, name: &str) -> String {
@@ -598,7 +609,7 @@ fn join_remote_path(parent: &str, name: &str) -> String {
     }
 }
 fn safe_entry_name(name: &str) -> Option<&str> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0', ':']) {
         None
     } else {
         Some(name)
@@ -616,17 +627,6 @@ fn split_name(path: &str) -> (&str, &str) {
         Some(index) => path.split_at(index),
         None => (path, ""),
     }
-}
-fn suffixed_local_path(path: &Path, index: usize) -> PathBuf {
-    let stem = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or("file");
-    let extension = path.extension().and_then(|value| value.to_str());
-    let name = extension
-        .map(|ext| format!("{stem} ({index}).{ext}"))
-        .unwrap_or_else(|| format!("{stem} ({index})"));
-    path.with_file_name(name)
 }
 fn ftp_error(error: impl std::fmt::Display) -> AppError {
     AppError::ftp(error.to_string())
@@ -753,5 +753,132 @@ mod tests {
             Some(expected_name.as_str())
         );
         std::fs::remove_dir_all(directory).expect("source directory should clean up");
+    }
+
+    #[tokio::test]
+    async fn ftp_download_stages_via_partial_and_preserves_existing_file_on_mid_stream_error() {
+        let control_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("control listener should bind");
+        let control_port = control_listener
+            .local_addr()
+            .expect("control address")
+            .port();
+        let data_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("data listener should bind");
+        let data_port = data_listener.local_addr().expect("data address").port();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = control_listener
+                .accept()
+                .await
+                .expect("control client should connect");
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            writer
+                .write_all(b"220 Test FTP ready\r\n")
+                .await
+                .expect("welcome");
+            while let Some(line) = lines.next_line().await.expect("command") {
+                if line.starts_with("USER ") {
+                    writer.write_all(b"331 Password required\r\n").await.unwrap();
+                } else if line.starts_with("PASS ") {
+                    writer.write_all(b"230 Logged in\r\n").await.unwrap();
+                } else if line == "TYPE I" {
+                    writer.write_all(b"200 Binary mode\r\n").await.unwrap();
+                } else if line == "PASV" {
+                    let p1 = data_port / 256;
+                    let p2 = data_port % 256;
+                    writer
+                        .write_all(
+                            format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2})\r\n")
+                                .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                } else if line.starts_with("RETR ") {
+                    writer
+                        .write_all(b"150 Opening data connection\r\n")
+                        .await
+                        .unwrap();
+                    let (mut data_stream, _) = data_listener.accept().await.unwrap();
+                    data_stream.write_all(b"partial-corrupted").await.unwrap();
+                    drop(data_stream);
+                    // Simulate mid-transfer server error instead of 226 Transfer complete.
+                    writer
+                        .write_all(b"426 Connection closed; transfer aborted\r\n")
+                        .await
+                        .unwrap();
+                } else if line == "QUIT" {
+                    writer.write_all(b"221 Bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    writer.write_all(b"500 Unexpected\r\n").await.unwrap();
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("zterm-ftp-atomic-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).await.unwrap();
+        let target = dir.join("important.bin");
+        fs::write(&target, b"original-intact-content").await.unwrap();
+
+        let credentials = CredentialService::new(Arc::new(
+            SqliteStore::open_in_memory().expect("store should open"),
+        ));
+        let session = SavedSession {
+            id: "ftp-atomic".to_string(),
+            name: "FTP Atomic".to_string(),
+            session_type: SessionType::Ftp,
+            group_id: None,
+            host: "127.0.0.1".to_string(),
+            port: control_port,
+            username: "".to_string(),
+            auth_mode: crate::models::session::AuthMode::None,
+            credential_ref: None,
+            description: None,
+            tags: Vec::new(),
+            sort_order: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_used_at_ms: None,
+            ssh_options: None,
+            rdp_options: None,
+            local_options: None,
+            ftp_options: Some(FtpOptions {
+                connect_timeout_ms: Some(2_000),
+                initial_directory: Some("/".to_string()),
+                passive_mode: true,
+                anonymous: true,
+            }),
+        };
+
+        let result = download_path(
+            &session,
+            &credentials,
+            None,
+            "/remote.bin",
+            &target.to_string_lossy(),
+            Some(TransferKind::File),
+            TransferConflictPolicy::Overwrite,
+            None,
+            |_| Ok(()),
+        )
+        .await;
+        assert!(result.is_err(), "aborted FTP download must fail");
+        assert_eq!(
+            fs::read(&target).await.unwrap(),
+            b"original-intact-content",
+            "existing local file must not be truncated on FTP mid-stream failure"
+        );
+        let remaining_entries = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(
+            remaining_entries, 1,
+            "partial temp file must be cleaned up after FTP download failure"
+        );
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir).await;
     }
 }

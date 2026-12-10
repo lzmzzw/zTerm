@@ -1,8 +1,11 @@
 use super::*;
 use russh_sftp::protocol::{Attrs, Data, File, Handle, Name, Status, StatusCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 struct SourceServer {
     bytes: Arc<Mutex<Vec<u8>>>,
+    mtime: Arc<Mutex<u32>>,
+    bytes_read: Arc<AtomicU64>,
 }
 impl russh_sftp::server::Handler for SourceServer {
     type Error = StatusCode;
@@ -26,7 +29,7 @@ impl russh_sftp::server::Handler for SourceServer {
             id,
             attrs: FileAttributes {
                 size: Some(self.bytes.lock().unwrap().len() as u64),
-                mtime: Some(1),
+                mtime: Some(*self.mtime.lock().unwrap()),
                 permissions: Some(0o100644),
                 ..Default::default()
             },
@@ -56,10 +59,10 @@ impl russh_sftp::server::Handler for SourceServer {
             return Err(StatusCode::Eof);
         }
         let end = bytes.len().min(offset as usize + len as usize);
-        Ok(Data {
-            id,
-            data: bytes[offset as usize..end].to_vec(),
-        })
+        let chunk = bytes[offset as usize..end].to_vec();
+        self.bytes_read
+            .fetch_add(chunk.len() as u64, Ordering::SeqCst);
+        Ok(Data { id, data: chunk })
     }
     async fn close(&mut self, id: u32, _: String) -> Result<Status, Self::Error> {
         Ok(Status {
@@ -71,9 +74,21 @@ impl russh_sftp::server::Handler for SourceServer {
     }
 }
 
-async fn source_session(bytes: Arc<Mutex<Vec<u8>>>) -> RusshSftpSession {
+async fn source_session(
+    bytes: Arc<Mutex<Vec<u8>>>,
+    mtime: Arc<Mutex<u32>>,
+    bytes_read: Arc<AtomicU64>,
+) -> RusshSftpSession {
     let (client, server) = tokio::io::duplex(262144);
-    russh_sftp::server::run(server, SourceServer { bytes }).await;
+    russh_sftp::server::run(
+        server,
+        SourceServer {
+            bytes,
+            mtime,
+            bytes_read,
+        },
+    )
+    .await;
     RusshSftpSession::new(client).await.unwrap()
 }
 
@@ -101,6 +116,8 @@ async fn trusted_download_resumes_only_matching_prefix_and_truncates_unconfirmed
         fs::write(&target, b"original").await.unwrap();
         let partial = dir.join(format!(".zterm-{}.partial", uuid::Uuid::new_v4()));
         let bytes = Arc::new(Mutex::new(b"trusted file payload".to_vec()));
+        let mtime = Arc::new(Mutex::new(1u32));
+        let bytes_read = Arc::new(AtomicU64::new(0));
         let source = bytes.lock().unwrap().clone();
         let mut manifest = new_manifest(
             binding(&[
@@ -112,7 +129,7 @@ async fn trusted_download_resumes_only_matching_prefix_and_truncates_unconfirmed
             ]),
             partial.to_string_lossy().into_owned(),
             source.len() as u64,
-            digest(&source),
+            remote_source_fingerprint(source.len() as u64, Some(1)),
         );
         manifest.confirmed_offset = 7;
         manifest.prefix_sha256 = digest(&source[..7]);
@@ -131,6 +148,7 @@ async fn trusted_download_resumes_only_matching_prefix_and_truncates_unconfirmed
             }
             "same-size-source-changed" => {
                 bytes.lock().unwrap()[0] = b'X';
+                *mtime.lock().unwrap() = 2;
             }
             "out-of-bounds" => {
                 manifest.confirmed_offset = 9999;
@@ -138,7 +156,12 @@ async fn trusted_download_resumes_only_matching_prefix_and_truncates_unconfirmed
             _ => {}
         }
         context.save(&manifest).unwrap();
-        let sftp = source_session(Arc::clone(&bytes)).await;
+        let sftp = source_session(
+            Arc::clone(&bytes),
+            Arc::clone(&mtime),
+            Arc::clone(&bytes_read),
+        )
+        .await;
         let mut progress = Vec::new();
         download(
             &sftp,
@@ -160,14 +183,30 @@ async fn trusted_download_resumes_only_matching_prefix_and_truncates_unconfirmed
             if scenario == "valid" { 7 } else { 0 },
             "{scenario}"
         );
+        let expected_wire_bytes = if scenario == "valid" {
+            source.len() as u64 - 7
+        } else {
+            source.len() as u64
+        };
+        assert_eq!(
+            bytes_read.load(Ordering::SeqCst),
+            expected_wire_bytes,
+            "download must transfer exactly 1.00x remaining bytes in scenario {scenario}"
+        );
         assert_eq!(
             fs::read(&target).await.unwrap(),
             *bytes.lock().unwrap(),
             "{scenario}"
         );
         assert!(context.load().unwrap().is_none());
-        if scenario == "valid" {
-            assert!(!partial.exists());
+        if matches!(
+            scenario,
+            "valid" | "corrupt" | "route-changed" | "same-size-source-changed" | "out-of-bounds"
+        ) {
+            assert!(
+                !partial.exists(),
+                "owned partial file should be cleaned up in scenario {scenario}"
+            );
         }
         sftp.close().await.unwrap();
         fs::remove_dir_all(dir).await.unwrap();
@@ -175,14 +214,22 @@ async fn trusted_download_resumes_only_matching_prefix_and_truncates_unconfirmed
 }
 
 #[tokio::test]
-async fn resumed_download_rejects_content_change_with_unchanged_length_and_mtime() {
+async fn download_rejects_source_metadata_drift_during_transfer_and_downloads_once() {
     let (_store, context) = crate::storage::transfer_resume::test_context();
     let dir = std::env::temp_dir().join(format!("zterm-resume-mutate-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&dir).await.unwrap();
     let target = dir.join("target.txt");
     fs::write(&target, b"original").await.unwrap();
     let bytes = Arc::new(Mutex::new(b"trusted file payload".to_vec()));
-    let sftp = source_session(Arc::clone(&bytes)).await;
+    let mtime = Arc::new(Mutex::new(1u32));
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let sftp = source_session(
+        Arc::clone(&bytes),
+        Arc::clone(&mtime),
+        Arc::clone(&bytes_read),
+    )
+    .await;
+    let mtime_for_cb = Arc::clone(&mtime);
     let error = download(
         &sftp,
         &context,
@@ -194,18 +241,39 @@ async fn resumed_download_rejects_content_change_with_unchanged_length_and_mtime
         &mut |update| {
             if update.transferred_bytes > 0 {
                 bytes.lock().unwrap()[0] = b'X';
+                *mtime_for_cb.lock().unwrap() = 2;
             }
             Ok(())
         },
     )
     .await
     .unwrap_err();
-    assert!(error.to_string().contains("内容校验失败"));
+    assert!(error.to_string().contains("源文件发生变化"));
+    assert_eq!(bytes_read.load(Ordering::SeqCst), 20);
     assert_eq!(fs::read(&target).await.unwrap(), b"original");
     assert!(context.load().unwrap().is_none());
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     sftp.close().await.unwrap();
     fs::remove_dir_all(dir).await.unwrap();
+}
+
+#[tokio::test]
+async fn hash_remote_reads_at_most_requested_prefix_bytes() {
+    let payload = vec![0x5Au8; 256 * 1024];
+    let bytes = Arc::new(Mutex::new(payload.clone()));
+    let mtime = Arc::new(Mutex::new(1u32));
+    let bytes_read = Arc::new(AtomicU64::new(0));
+    let sftp = source_session(bytes, mtime, Arc::clone(&bytes_read)).await;
+    let mut file = sftp.open("/source").await.unwrap();
+    let prefix_len = 1024u64;
+    let hash = digest_hex(hash_remote(&mut file, prefix_len, None).await.unwrap());
+    assert_eq!(hash, digest(&payload[..prefix_len as usize]));
+    assert!(
+        bytes_read.load(Ordering::SeqCst) <= prefix_len,
+        "hash_remote read {} bytes for prefix_len={prefix_len}",
+        bytes_read.load(Ordering::SeqCst)
+    );
+    sftp.close().await.unwrap();
 }
 
 #[test]

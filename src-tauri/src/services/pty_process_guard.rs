@@ -63,7 +63,7 @@ impl PtyProcessGuard {
     pub fn new(child: Box<dyn Child + Send + Sync>) -> Self {
         #[cfg(windows)]
         let job = child.as_raw_handle().and_then(|handle| {
-            match platform::attach_job(handle) {
+            match attach_kill_on_close_job(handle) {
                 Ok(job) => Some(job),
                 Err(error) => {
                     // Preserve compatibility with restricted/nested job hosts.
@@ -196,10 +196,12 @@ impl Drop for PtyMasterGuard {
 }
 
 #[cfg(windows)]
-mod platform {
+pub(crate) fn attach_kill_on_close_job(
+    process: std::os::windows::io::RawHandle,
+) -> windows::core::Result<std::os::windows::io::OwnedHandle> {
     use std::{
         mem::size_of,
-        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     };
     use windows::{
         core::PCWSTR,
@@ -213,26 +215,24 @@ mod platform {
         },
     };
 
-    pub(super) fn attach_job(process: RawHandle) -> windows::core::Result<OwnedHandle> {
-        // SAFETY: no security attributes/name creates an unnamed, non-inheritable
-        // Job. The successful returned handle has exactly one owner below.
-        let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }?;
-        let job = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: SDK type, aligned buffer, correct byte size, valid owned Job.
-        unsafe {
-            SetInformationJobObject(
-                HANDLE(job.as_raw_handle()),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )?;
-            // The caller owns child for the entire call; no PID lookup/reuse.
-            AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process))?;
-        }
-        Ok(job)
+    // SAFETY: no security attributes/name creates an unnamed, non-inheritable
+    // Job. The successful returned handle has exactly one owner below.
+    let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }?;
+    let job = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: SDK type, aligned buffer, correct byte size, valid owned Job.
+    unsafe {
+        SetInformationJobObject(
+            HANDLE(job.as_raw_handle()),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )?;
+        // The caller owns child for the entire call; no PID lookup/reuse.
+        AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process))?;
     }
+    Ok(job)
 }
 
 #[cfg(test)]

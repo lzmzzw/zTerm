@@ -321,7 +321,9 @@ impl CommandCompletionService {
                 &mut candidates,
             )?;
         }
-        if candidates.len() < request.limit {
+        if candidates.len() < request.limit
+            && (context.history_scope_kind.is_none() || context.history_scope_id.is_none())
+        {
             self.push_history_candidates(
                 store,
                 &request,
@@ -2378,13 +2380,13 @@ mod tests {
                 },
             )
             .expect("prefix completion should suggest");
-        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].replacement_text, "zcustom current");
         assert_eq!(candidates[0].suffix, "current");
         assert_eq!(candidates[0].source_label, "当前会话历史");
-        assert_eq!(candidates[1].replacement_text, "zcustom global");
-        assert_eq!(candidates[1].source_label, "全局历史");
-        assert!(candidates[0].score > candidates[1].score);
+        assert!(!candidates
+            .iter()
+            .any(|candidate| candidate.replacement_text == "zcustom global"));
     }
 
     #[test]

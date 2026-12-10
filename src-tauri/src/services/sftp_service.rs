@@ -24,17 +24,17 @@ use tokio::{
 };
 
 #[path = "transfer_publish.rs"]
-mod transfer_publish;
+pub mod transfer_publish;
 #[path = "transfer_resume_io.rs"]
 mod transfer_resume_io;
 pub use transfer_publish::SFTP_PUBLISH_OUTCOME_UNKNOWN;
+pub(crate) use transfer_publish::{local_partial, outcome_unknown, publish_local};
 use transfer_publish::{
-    local_partial, outcome_unknown, preserve_remote_overwrite_metadata, publish_local,
-    remote_partial, sftp_error, validate_local_source, validate_remote_source, RemotePublisher,
+    preserve_remote_overwrite_metadata, remote_partial, sftp_error, validate_local_source,
+    validate_remote_source, RemotePublisher,
 };
 
-#[cfg(test)]
-use super::sftp_local::validate_destructive_local_path;
+pub use super::sftp_local::validate_destructive_local_path;
 pub use super::sftp_local::{
     classify_local_paths, default_local_directory, delete_local_path, list_local_directory,
     local_path_total_bytes, local_root_directories, rename_local_path,
@@ -666,7 +666,7 @@ impl SftpService {
                     for entry in entries {
                         transfer_checkpoint(control.as_ref()).await?;
                         let remote_entry = entry.path();
-                        let local_entry = local_dir.join(entry.file_name());
+                        let local_entry = safe_join_local_entry(&local_dir, &entry.file_name())?;
                         if entry.metadata().file_type().is_dir() {
                             stack.push((remote_entry, local_entry));
                         } else {
@@ -797,8 +797,10 @@ impl SftpService {
                     .map_err(|error| AppError::sftp(error.to_string()))?;
                 for entry in entries {
                     transfer_checkpoint(control.as_ref()).await?;
+                    let entry_name = entry.file_name();
+                    validate_remote_entry_name(&entry_name)?;
                     let source_entry = entry.path();
-                    let destination_entry = join_remote_path(&destination_dir, &entry.file_name());
+                    let destination_entry = join_remote_path(&destination_dir, &entry_name);
                     if entry.metadata().file_type().is_dir() {
                         ensure_remote_directory(destination_sftp, &destination_entry).await?;
                         stack.push((source_entry, destination_entry));
@@ -1409,6 +1411,81 @@ async fn sleep_transfer_retry_delay(attempt: usize) {
     tokio::time::sleep(SFTP_TRANSFER_CONNECT_RETRY_DELAY.saturating_mul(multiplier)).await;
 }
 
+pub fn safe_join_local_entry(local_dir: &Path, file_name: &str) -> AppResult<PathBuf> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\', '\0', ':'])
+    {
+        return Err(AppError::validation(format!(
+            "非法的目录项名称: {file_name}"
+        )));
+    }
+    let mut components = Path::new(file_name).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => {
+            return Err(AppError::validation(format!(
+                "非法的目录项名称: {file_name}"
+            )));
+        }
+    }
+    let resolved = local_dir.join(file_name);
+    if !resolved.starts_with(local_dir) || resolved.parent() != Some(local_dir) {
+        return Err(AppError::validation(format!(
+            "目录项路径越界: {file_name}"
+        )));
+    }
+    Ok(resolved)
+}
+
+fn validate_remote_entry_name(file_name: &str) -> AppResult<()> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains(['/', '\\', '\0'])
+    {
+        return Err(AppError::validation(format!(
+            "非法的远程目录项名称: {file_name}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_remote_posix_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let is_absolute = trimmed.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in trimmed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = stack.last() {
+                    if *last != ".." {
+                        stack.pop();
+                        continue;
+                    }
+                }
+                if !is_absolute {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if is_absolute {
+        if stack.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    } else if stack.is_empty() {
+        ".".to_string()
+    } else {
+        stack.join("/")
+    }
+}
+
 pub fn validate_delete_request(path: &str, is_directory: bool, recursive: bool) -> AppResult<()> {
     let _ = validate_destructive_remote_path(path)?;
     if is_directory && !recursive {
@@ -1421,10 +1498,14 @@ pub fn validate_delete_request(path: &str, is_directory: bool, recursive: bool) 
 
 pub fn validate_destructive_remote_path(path: &str) -> AppResult<String> {
     let path = required_remote_path(path)?;
-    if path == "/" {
+    if path.contains('\0') {
+        return Err(AppError::validation("远程路径不能包含空字符"));
+    }
+    let normalized = normalize_remote_posix_path(&path);
+    if matches!(normalized.as_str(), "/" | "" | "." | "..") {
         return Err(AppError::validation("不允许对远程根目录执行该操作"));
     }
-    Ok(path)
+    Ok(normalized)
 }
 
 async fn connect_sftp(

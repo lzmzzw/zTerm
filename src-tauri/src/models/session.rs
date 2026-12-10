@@ -164,7 +164,7 @@ pub struct RdpOptions {
     pub fullscreen: bool,
 }
 
-pub(crate) fn effective_rdp_username(
+pub fn effective_rdp_username(
     username: &str,
     options: Option<&RdpOptions>,
 ) -> Option<String> {

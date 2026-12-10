@@ -63,7 +63,7 @@ pub async fn resolve_jump(value: &str) -> AppResult<OpenSshHopConfig> {
         .map_err(|_| AppError::ssh("OpenSSH 本地配置解析超时"))?
 }
 
-fn config_arguments(value: &str) -> AppResult<Vec<String>> {
+pub fn config_arguments(value: &str) -> AppResult<Vec<String>> {
     let value = value.trim();
     if value.is_empty()
         || value

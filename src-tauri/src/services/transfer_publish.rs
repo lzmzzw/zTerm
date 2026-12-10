@@ -17,7 +17,7 @@ use tokio::fs;
 pub const SFTP_PUBLISH_OUTCOME_UNKNOWN: &str = "SFTP_PUBLISH_OUTCOME_UNKNOWN";
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
 
-pub(super) fn outcome_unknown(error: &AppError) -> bool {
+pub(crate) fn outcome_unknown(error: &AppError) -> bool {
     error.to_string().contains(SFTP_PUBLISH_OUTCOME_UNKNOWN)
 }
 
@@ -132,7 +132,7 @@ impl Drop for RemotePublisher {
     }
 }
 
-fn rename_payload(source: &str, target: &str) -> Vec<u8> {
+pub fn rename_payload(source: &str, target: &str) -> Vec<u8> {
     let mut data = Vec::with_capacity(source.len() + target.len() + 8);
     for value in [source, target] {
         data.extend_from_slice(&(value.len() as u32).to_be_bytes());
@@ -161,7 +161,7 @@ pub(super) async fn remote_partial(
     Ok((partial, file))
 }
 
-pub(super) async fn local_partial(target: &Path) -> AppResult<(PathBuf, fs::File)> {
+pub(crate) async fn local_partial(target: &Path) -> AppResult<(PathBuf, fs::File)> {
     let partial = target.with_file_name(format!(".zterm-{}.partial", uuid::Uuid::new_v4()));
     let file = fs::OpenOptions::new()
         .read(true)
@@ -447,7 +447,7 @@ async fn publish_no_replace(partial: &Path, target: &Path) -> std::io::Result<()
     Ok(())
 }
 
-pub(super) async fn publish_local(
+pub(crate) async fn publish_local(
     partial: &Path,
     target: &Path,
     policy: TransferConflictPolicy,
@@ -489,7 +489,7 @@ pub(super) async fn publish_local(
     Err(AppError::sftp("无法生成不冲突的本地文件名称"))
 }
 
-pub(super) fn validate_remote_source(
+pub fn validate_remote_source(
     before: &FileAttributes,
     after: &FileAttributes,
     copied: u64,

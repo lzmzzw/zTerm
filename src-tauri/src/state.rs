@@ -85,7 +85,6 @@ impl AppState {
                 credential_service.clone(),
                 transfer_queue.clone(),
                 sftp_service.clone(),
-                server_info_service.clone(),
                 ssh_command_service.clone(),
             ),
             mcp_service: Arc::new(McpService::default()),

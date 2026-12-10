@@ -18,6 +18,7 @@ use crate::{
 pub const AI_CONNECTION_APPROVAL_POLICIES_TABLE: &str = "ai_connection_approval_policies";
 pub const AI_TOOL_PENDING_TABLE: &str = "ai_tool_pending";
 pub const AI_TOOL_AUDITS_TABLE: &str = "ai_tool_audits";
+pub const AI_TOOL_PENDING_TTL_MS: i64 = 15 * 60 * 1000;
 const PENDING_CONNECTION_OPERATION_KEY: &str = "_ai_connection_operation";
 
 pub fn get_ai_connection_approval_mode(
@@ -147,7 +148,19 @@ pub fn upsert_ai_tool_pending(
     })
 }
 
+pub fn purge_expired_ai_tool_pending(store: &SqliteStore, cutoff_ms: i64) -> AppResult<usize> {
+    store.write_transaction(|transaction| {
+        let deleted = transaction.execute(
+            "delete from ai_tool_pending where created_at_ms < ?1",
+            [cutoff_ms],
+        )?;
+        Ok(deleted)
+    })
+}
+
 pub fn list_ai_tool_pending(store: &SqliteStore) -> AppResult<Vec<AiToolPendingInvocation>> {
+    let cutoff_ms = now_ms().saturating_sub(AI_TOOL_PENDING_TTL_MS);
+    purge_expired_ai_tool_pending(store, cutoff_ms)?;
     store.with_connection(|connection| {
         let mut statement = connection.prepare(
             "
@@ -175,6 +188,8 @@ pub fn find_ai_tool_pending_by_request(
 ) -> AppResult<Option<AiToolPendingInvocation>> {
     let tool_id = required_text("MCP 工具 ID", tool_id)?;
     let requested_by = required_text("MCP 请求主体", requested_by)?;
+    let cutoff_ms = now_ms().saturating_sub(AI_TOOL_PENDING_TTL_MS);
+    purge_expired_ai_tool_pending(store, cutoff_ms)?;
     let arguments_json = serde_json::to_string(arguments)
         .map_err(|error| AppError::storage(format!("serialize tool arguments: {error}")))?;
     let operation_path = format!("$.{PENDING_CONNECTION_OPERATION_KEY}");

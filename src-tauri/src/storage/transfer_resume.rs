@@ -3,7 +3,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{AppError, AppResult},
-    storage::sqlite::SqliteStore,
+    storage::{kv::JsonKvRepo, sqlite::SqliteStore},
+};
+
+const TRANSFER_RESUME_REPO: JsonKvRepo = JsonKvRepo {
+    table: "transfer_resume",
+    json_column: "manifest_json",
+    has_created_at: false,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -31,19 +37,7 @@ pub fn phase(store: &SqliteStore, task_id: &str) -> AppResult<Option<String>> {
 }
 
 pub fn load(store: &SqliteStore, task_id: &str) -> AppResult<Option<TransferResumeManifest>> {
-    store.with_connection(|connection| {
-        let json: Option<String> = connection
-            .query_row(
-                "select manifest_json from transfer_resume where task_id = ?1",
-                [task_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        json.map(|json| {
-            serde_json::from_str(&json).map_err(|_| AppError::storage("传输续传记录损坏"))
-        })
-        .transpose()
-    })
+    TRANSFER_RESUME_REPO.load_by_key(store, "task_id", task_id, "传输续传记录损坏")
 }
 
 pub fn save(

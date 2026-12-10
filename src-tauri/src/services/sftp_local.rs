@@ -145,15 +145,49 @@ pub async fn delete_local_path(path: &str, recursive: bool) -> AppResult<()> {
     Ok(())
 }
 
-pub(super) fn validate_destructive_local_path(path: &str) -> AppResult<PathBuf> {
-    let path = PathBuf::from(required_path(path)?);
+pub fn validate_destructive_local_path(path: &str) -> AppResult<PathBuf> {
+    let raw = required_path(path)?;
+    if raw.contains('\0') {
+        return Err(AppError::validation("本机路径不能包含空字符"));
+    }
+    let path = PathBuf::from(&raw);
     if !path.is_absolute() {
         return Err(AppError::validation("本机文件操作必须使用绝对路径"));
     }
-    if path.parent().is_none() {
+    let normalized = normalize_local_path_lexically(&path);
+    if normalized.parent().is_none() {
         return Err(AppError::validation("不允许对本机根目录执行该操作"));
     }
-    Ok(path)
+    Ok(normalized)
+}
+
+fn normalize_local_path_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut has_root = false;
+    let mut normals: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(value) => prefix = Some(value.as_os_str().to_os_string()),
+            Component::RootDir => has_root = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normals.pop();
+            }
+            Component::Normal(segment) => normals.push(segment.to_os_string()),
+        }
+    }
+    let mut result = PathBuf::new();
+    if let Some(prefix) = prefix {
+        result.push(prefix);
+    }
+    if has_root {
+        result.push(Component::RootDir.as_os_str());
+    }
+    for segment in normals {
+        result.push(segment);
+    }
+    result
 }
 
 fn local_file_kind(file_type: std::fs::FileType) -> FileKind {

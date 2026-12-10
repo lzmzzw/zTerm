@@ -87,8 +87,8 @@ pub fn spawn_target_stream(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        validate_text(host, "SSH 目标主机")?;
-        validate_text(username, "SSH 用户名")?;
+        validate_proxy_substitution_value(host, "SSH 目标主机")?;
+        validate_proxy_substitution_value(username, "SSH 用户名")?;
         validate_text(template, "SSH 代理命令")?;
         validate_port(port)?;
         let expanded = expand_proxy_command(template, host, port, username);
@@ -137,6 +137,22 @@ fn spawn_command(mut command: Command, jump: bool) -> AppResult<ProxyCommandStre
         stdout,
         jump,
     })
+}
+
+pub fn validate_proxy_substitution_value(value: &str, label: &str) -> AppResult<()> {
+    validate_text(value, label)?;
+    if value.chars().any(|ch| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ';' | '&' | '|' | '$' | '`' | '(' | ')' | '<' | '>' | '\'' | '"' | '\\' | '\n' | '\r'
+            )
+    }) {
+        return Err(AppError::validation(format!(
+            "{label}包含非法 Shell 元字符，无法安全用于 ProxyCommand"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_text(value: &str, label: &str) -> AppResult<()> {

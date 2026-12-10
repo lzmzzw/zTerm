@@ -34,6 +34,8 @@ use crate::{
     validation::required_text,
 };
 
+pub use super::ssh_native_proxy::validate_proxy_substitution_value;
+
 const DEFAULT_TIMEOUT_SECONDS: u64 = 15;
 const MIN_TIMEOUT_SECONDS: u64 = 1;
 const MAX_TIMEOUT_SECONDS: u64 = 60;
@@ -1013,17 +1015,25 @@ pub(crate) async fn connect_chain(
     })
 }
 
+fn ssh_client_config(
+    timeout_seconds: u64,
+    keepalive_interval_ms: Option<u64>,
+) -> Arc<client::Config> {
+    Arc::new(client::Config {
+        inactivity_timeout: Some(Duration::from_secs(timeout_seconds)),
+        keepalive_interval: keepalive_interval_ms.map(Duration::from_millis),
+        window_size: 8 * 1024 * 1024,
+        maximum_packet_size: 32_768,
+        ..Default::default()
+    })
+}
+
 async fn connect_hop(
     hop: &SshCommandHop,
     timeout_seconds: u64,
     verified_keys: Arc<Mutex<Vec<VerifiedHostKey>>>,
 ) -> AppResult<client::Handle<SshCommandHandler>> {
-    let config = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(timeout_seconds)),
-        keepalive_interval: hop.keepalive_interval_ms.map(Duration::from_millis),
-        ..Default::default()
-    };
-    let config = Arc::new(config);
+    let config = ssh_client_config(timeout_seconds, hop.keepalive_interval_ms);
     let handler = SshCommandHandler::new(hop, verified_keys);
     if let Some(proxy_command) = hop.proxy_command.as_ref() {
         let stream = start_proxy_command(proxy_command, hop)?;
@@ -1047,13 +1057,9 @@ async fn connect_hop_through(
         .channel_open_direct_tcpip(hop.host.clone(), u32::from(hop.port), "127.0.0.1", 0)
         .await
         .map_err(russh_error)?;
-    let config = client::Config {
-        inactivity_timeout: Some(Duration::from_secs(timeout_seconds)),
-        keepalive_interval: hop.keepalive_interval_ms.map(Duration::from_millis),
-        ..Default::default()
-    };
+    let config = ssh_client_config(timeout_seconds, hop.keepalive_interval_ms);
     client::connect_stream(
-        Arc::new(config),
+        config,
         channel.into_stream(),
         SshCommandHandler::new(hop, verified_keys),
     )
@@ -1237,6 +1243,11 @@ impl Drop for ProxyCommandStream {
 }
 
 fn start_proxy_command(template: &str, hop: &SshCommandHop) -> AppResult<ProxyCommandStream> {
+    crate::services::ssh_native_proxy::validate_proxy_substitution_value(&hop.host, "SSH 目标主机")?;
+    crate::services::ssh_native_proxy::validate_proxy_substitution_value(
+        &hop.username,
+        "SSH 用户名",
+    )?;
     let command_line = expand_proxy_command(template, hop);
     let mut command = shell_command(&command_line);
     command

@@ -1659,10 +1659,10 @@ async fn mcp_session_save_reuses_auth_without_exposing_credential_reference() {
     .expect("source session should save");
     let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
     let response = handle_http_request(
-        store,
-        tools,
+        Arc::clone(&store),
+        tools.clone(),
         "token-1",
-        authed_request(json!({
+        authed_async_request(json!({
             "jsonrpc": "2.0",
             "id": 8,
             "method": "tools/call",
@@ -1684,10 +1684,36 @@ async fn mcp_session_save_reuses_auth_without_exposing_credential_reference() {
     .await
     .expect("sessions.save should handle");
     let body: Value = serde_json::from_slice(&response.body).expect("json body");
-    let saved = &body["result"]["structuredContent"]["result"]["session"];
+    assert_eq!(body["result"]["structuredContent"]["status"], "pending");
+    assert_eq!(body["result"]["structuredContent"]["risk_level"], "high");
+    let invocation_id = body["result"]["structuredContent"]["invocation_id"]
+        .as_str()
+        .expect("invocation id")
+        .to_string();
+    assert!(!String::from_utf8_lossy(&response.body).contains("credential-source"));
+    let audit = tools
+        .confirm(
+            store.as_ref(),
+            AiToolConfirmRequest {
+                invocation_id: invocation_id.clone(),
+                approved: true,
+                audit_context_json: None,
+                secret_inputs: None,
+            },
+        )
+        .expect("confirmed reuse_auth_from_session_id should succeed");
+    assert_eq!(audit.status, AiToolInvocationStatus::Succeeded);
+    let waited = call_mcp_tool_async(
+        &store,
+        &tools,
+        "approval.wait",
+        json!({ "invocation_id": invocation_id }),
+    )
+    .await;
+    let saved = &waited["result"]["session"];
     assert_eq!(saved["has_saved_auth"], true);
     assert!(saved.get("credential_ref").is_none());
-    assert!(!String::from_utf8_lossy(&response.body).contains("credential-source"));
+    assert!(!waited.to_string().contains("credential-source"));
 }
 
 async fn call_mcp_tool_async(
@@ -1946,7 +1972,23 @@ async fn mcp_password_update_keeps_reused_credentials_and_rejection_writes_nothi
     }, "reuse_auth_from_session_id": "source-test"}),
     )
     .await;
-    assert_eq!(reused["status"], "succeeded");
+    assert_eq!(reused["status"], "pending");
+    let reused_id = reused["invocation_id"].as_str().unwrap();
+    assert_eq!(
+        tools
+            .confirm(
+                &store,
+                AiToolConfirmRequest {
+                    invocation_id: reused_id.to_string(),
+                    approved: true,
+                    audit_context_json: None,
+                    secret_inputs: None,
+                }
+            )
+            .unwrap()
+            .status,
+        AiToolInvocationStatus::Succeeded
+    );
     let shared_ref = get_session(&store, "peer-test")
         .unwrap()
         .credential_ref

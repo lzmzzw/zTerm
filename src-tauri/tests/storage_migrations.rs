@@ -119,7 +119,7 @@ fn existing_database_gains_resume_table_without_changing_transfer_schema() {
     let mut connection = Connection::open_in_memory().unwrap();
     run_migrations(&mut connection).unwrap();
     connection
-        .execute_batch("drop table transfer_resume;")
+        .execute_batch("drop table transfer_resume; pragma user_version = 1;")
         .unwrap();
     run_migrations(&mut connection).unwrap();
     assert!(table_exists(&connection, "transfer_resume"));
@@ -640,6 +640,7 @@ fn migrations_remove_workspace_data_and_preserve_unrelated_data() {
     let mut connection = Connection::open_in_memory().unwrap();
     run_migrations(&mut connection).unwrap();
     connection.execute_batch(r#"
+        pragma user_version = 1;
         create table workspaces (id text primary key, name text);
         create table workspace_tabs (id text primary key,
           workspace_id text references workspaces(id), root_json text);

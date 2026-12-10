@@ -10,6 +10,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use crate::{
     error::{AppError, AppResult},
     models::history::{CommandHistoryDraft, HistoryScopeKind},
+    security::redaction::redact_sensitive,
     services::terminal_utf8::find_bytes,
     storage::{history::insert_command_history, sqlite::SqliteStore},
 };
@@ -95,6 +96,16 @@ impl CommandHistoryService {
         }
     }
 
+    pub fn clear_input_buffer(&self, runtime_session_id: &str) {
+        if let Ok(mut runtimes) = self.runtimes.lock() {
+            if let Some(state) = runtimes.get_mut(runtime_session_id) {
+                state.buffer.clear();
+                state.pending_cr = false;
+                state.control_skip = None;
+            }
+        }
+    }
+
     pub fn capture_input(&self, runtime_session_id: &str, data: &str) -> AppResult<()> {
         let mut completed = Vec::new();
         {
@@ -153,26 +164,8 @@ impl CommandHistoryService {
             }
         }
 
-        for mut command in completed {
-            let Some(scope_kind) = command.scope_kind else {
-                continue;
-            };
-            let Some(scope_id) = command.scope_id.take() else {
-                continue;
-            };
-            insert_command_history(
-                self.store.as_ref(),
-                CommandHistoryDraft {
-                    scope_kind: Some(scope_kind),
-                    scope_id: Some(scope_id),
-                    runtime_session_id: runtime_session_id.to_string(),
-                    command: command.command,
-                    cwd: None,
-                    exit_code: None,
-                    started_at_ms: now_ms()?,
-                    finished_at_ms: None,
-                },
-            )?;
+        for command in completed {
+            persist_completed_command(self.store.as_ref(), runtime_session_id, command)?;
         }
 
         Ok(())
@@ -188,7 +181,7 @@ impl CommandHistoryService {
     }
 
     /// Shell marker 只有 ASCII 边界；先按字节过滤，避免损坏 UTF-8 分片和二进制数据。
-    pub(crate) fn consume_output_bytes(
+    pub fn consume_output_bytes(
         &self,
         runtime_session_id: &str,
         data: &[u8],
@@ -358,13 +351,21 @@ fn persist_completed_command(
     let Some(scope_id) = command.scope_id.take() else {
         return Ok(());
     };
+    let redacted = redact_sensitive(&command.command);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty()
+        || trimmed == "<redacted-secret>"
+        || trimmed.chars().count() > MAX_COMMAND_LENGTH
+    {
+        return Ok(());
+    }
     insert_command_history(
         store,
         CommandHistoryDraft {
             scope_kind: Some(scope_kind),
             scope_id: Some(scope_id),
             runtime_session_id: runtime_session_id.to_string(),
-            command: command.command,
+            command: trimmed.to_string(),
             cwd: None,
             exit_code: None,
             started_at_ms: now_ms()?,

@@ -61,7 +61,7 @@ pub(crate) fn digest_hex(context: Context) -> String {
         .collect()
 }
 
-pub(crate) fn binding(parts: &[&str]) -> String {
+pub fn binding(parts: &[&str]) -> String {
     let mut hash = Context::new(&SHA256);
     for part in parts {
         hash.update(&(part.len() as u64).to_be_bytes());
@@ -106,7 +106,7 @@ pub(crate) async fn hash_prefix<R: AsyncRead + AsyncSeek + Unpin>(
     Ok(hash)
 }
 
-pub(crate) fn valid_manifest(
+pub fn valid_manifest(
     manifest: &TransferResumeManifest,
     expected_binding: &str,
     source_size: u64,

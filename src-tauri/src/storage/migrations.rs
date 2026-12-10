@@ -4,8 +4,15 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::AppResult;
 
 const SSH_CONTAINER_DEFAULT_MIGRATION_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 pub fn run_migrations(connection: &mut Connection) -> AppResult<()> {
+    connection.execute_batch("pragma foreign_keys = on; pragma secure_delete = on;")?;
+    let user_version: i64 =
+        connection.query_row("pragma user_version", [], |row| row.get(0))?;
+    if user_version >= CURRENT_SCHEMA_VERSION {
+        return Ok(());
+    }
     upgrade_saved_sessions_schema(connection)?;
     connection.execute_batch("pragma foreign_keys = on; pragma secure_delete = on;")?;
 
@@ -215,6 +222,7 @@ pub fn run_migrations(connection: &mut Connection) -> AppResult<()> {
     remove_workspace_data(&transaction)?;
     drop_legacy_agent_runs(&transaction)?;
     drop_source_reuse_records(&transaction)?;
+    transaction.execute_batch(&format!("pragma user_version = {CURRENT_SCHEMA_VERSION};"))?;
     transaction.commit()?;
     Ok(())
 }

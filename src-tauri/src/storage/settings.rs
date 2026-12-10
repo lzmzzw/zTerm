@@ -1,60 +1,29 @@
 // Author: Liz
-use rusqlite::{params, OptionalExtension};
-
 use crate::{
     error::{AppError, AppResult},
     models::settings::{AppSettings, SettingsSection},
-    storage::sqlite::SqliteStore,
-    time::now_ms,
+    storage::{kv::JsonKvRepo, sqlite::SqliteStore},
 };
 
 pub const APP_SETTINGS_TABLE: &str = "app_settings";
 
+const SETTINGS_REPO: JsonKvRepo = JsonKvRepo {
+    table: APP_SETTINGS_TABLE,
+    json_column: "settings_json",
+    has_created_at: true,
+};
+
 pub fn get_app_settings(store: &SqliteStore) -> AppResult<AppSettings> {
-    store.with_connection(|connection| {
-        let settings_json = connection
-            .query_row(
-                "select settings_json from app_settings where id = 1",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        match settings_json {
-            Some(value) => serde_json::from_str::<AppSettings>(&value)
-                .map(|settings| settings.merged_with_registry())
-                .map_err(|error| AppError::storage(error.to_string())),
-            None => Ok(AppSettings::default()),
-        }
-    })
+    Ok(SETTINGS_REPO
+        .load_singleton::<AppSettings>(store)?
+        .map(|settings| settings.merged_with_registry())
+        .unwrap_or_default())
 }
 
 pub fn save_app_settings(store: &SqliteStore, settings: AppSettings) -> AppResult<AppSettings> {
     validate_settings(&settings)?;
-    let now = now_ms();
-    let settings_json =
-        serde_json::to_string(&settings).map_err(|error| AppError::storage(error.to_string()))?;
-
-    store.write_transaction(|transaction| {
-        let created_at_ms = transaction
-            .query_row(
-                "select created_at_ms from app_settings where id = 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(now);
-        transaction.execute(
-            "
-            insert into app_settings (id, settings_json, created_at_ms, updated_at_ms)
-            values (1, ?1, ?2, ?3)
-            on conflict(id) do update set
-              settings_json = excluded.settings_json,
-              updated_at_ms = excluded.updated_at_ms
-            ",
-            params![settings_json, created_at_ms, now],
-        )?;
-        Ok(settings)
-    })
+    SETTINGS_REPO.save_singleton(store, &settings)?;
+    Ok(settings)
 }
 
 pub fn reset_app_settings_section(

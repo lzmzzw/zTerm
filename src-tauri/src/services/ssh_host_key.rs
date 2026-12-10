@@ -3,15 +3,23 @@
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
+    time::SystemTime,
 };
 
 use base64::Engine;
 use ring::hmac;
 use russh::keys::{self, ssh_key::known_hosts::HostPatterns, PublicKey};
 
+struct CachedKnownHosts {
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+    entries: Vec<(usize, HostPatterns, PublicKey)>,
+}
+
 // Checking and learning are one operation within this process, including when
 // several terminal, exec and SFTP connections encounter a new host together.
-static KNOWN_HOSTS_LOCK: Mutex<()> = Mutex::new(());
+static KNOWN_HOSTS_LOCK: Mutex<Option<CachedKnownHosts>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct VerifiedHostKey {
@@ -74,16 +82,65 @@ fn verify_server_key_at_path(
     path: &Path,
     allow_new: bool,
 ) -> Result<(), keys::Error> {
-    let _guard = KNOWN_HOSTS_LOCK
+    let mut cache = KNOWN_HOSTS_LOCK
         .lock()
         .map_err(|_| std::io::Error::other("SSH 主机密钥校验锁不可用"))?;
-    let before = read_known_hosts(path)?;
-    // Match the parsed snapshot itself. russh's legacy file reader skips some
-    // valid whitespace and host patterns, which could otherwise become TOFU.
-    let recorded = recorded_host_keys(&before, host, port)?;
-    if read_known_hosts(path)? != before {
-        return Err(std::io::Error::other("known_hosts 在校验期间发生变化，请重试").into());
-    }
+    let host_port = if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let recorded = match std::fs::metadata(path) {
+        Ok(meta) => {
+            if !meta.is_file() {
+                if cache.as_ref().is_some_and(|entry| entry.path == path) {
+                    *cache = None;
+                }
+                return Err(std::io::Error::other("known_hosts 不是普通文件").into());
+            }
+            let stamp = meta.modified().ok().map(|mtime| (mtime, meta.len()));
+            let cache_hit = stamp.is_some_and(|(mtime, len)| {
+                cache.as_ref().is_some_and(|cached| {
+                    cached.path == path && cached.mtime == mtime && cached.len == len
+                })
+            });
+            if cache_hit {
+                matching_host_keys(&cache.as_ref().expect("checked cache hit").entries, &host_port)
+            } else {
+                let before = read_known_hosts(path)?;
+                // Match the parsed snapshot itself. russh's legacy file reader skips some
+                // valid whitespace and host patterns, which could otherwise become TOFU.
+                let parsed = parse_known_hosts(&before)?;
+                if read_known_hosts(path)? != before {
+                    return Err(
+                        std::io::Error::other("known_hosts 在校验期间发生变化，请重试").into(),
+                    );
+                }
+                let matched = matching_host_keys(&parsed, &host_port);
+                if let Some((mtime, len)) = stamp {
+                    *cache = Some(CachedKnownHosts {
+                        path: path.to_path_buf(),
+                        mtime,
+                        len,
+                        entries: parsed,
+                    });
+                }
+                matched
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if cache.as_ref().is_some_and(|entry| entry.path == path) {
+                *cache = None;
+            }
+            Vec::new()
+        }
+        Err(error) => {
+            if cache.as_ref().is_some_and(|entry| entry.path == path) {
+                *cache = None;
+            }
+            return Err(error.into());
+        }
+    };
     if recorded.is_empty() {
         if !allow_new {
             return Err(
@@ -92,6 +149,9 @@ fn verify_server_key_at_path(
         }
         // Preserve zTerm's existing accept-new / TOFU product behavior.
         keys::known_hosts::learn_known_hosts_path(host, port, key, path)?;
+        if cache.as_ref().is_some_and(|entry| entry.path == path) {
+            *cache = None;
+        }
     } else if !recorded
         .iter()
         .any(|(_, known)| known.key_data() == key.key_data())
@@ -112,17 +172,8 @@ fn read_known_hosts(path: &Path) -> Result<String, keys::Error> {
     }
 }
 
-fn recorded_host_keys(
-    content: &str,
-    host: &str,
-    port: u16,
-) -> Result<Vec<(usize, PublicKey)>, keys::Error> {
-    let host_port = if port == 22 {
-        host.to_owned()
-    } else {
-        format!("[{host}]:{port}")
-    };
-    let mut recorded = Vec::new();
+fn parse_known_hosts(content: &str) -> Result<Vec<(usize, HostPatterns, PublicKey)>, keys::Error> {
+    let mut entries = Vec::new();
     for (line_index, source_line) in content.lines().enumerate() {
         let line = source_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -147,14 +198,41 @@ fn recorded_host_keys(
             .next()
             .ok_or_else(|| std::io::Error::other("known_hosts 条目无效"))?
             .map_err(|error| std::io::Error::other(format!("known_hosts 条目无效: {error}")))?;
-        if host_matches(entry.host_patterns(), &host_port) {
-            recorded.push((line_index + 1, entry.public_key().clone()));
-        }
+        entries.push((
+            line_index + 1,
+            entry.host_patterns().clone(),
+            entry.public_key().clone(),
+        ));
     }
-    Ok(recorded)
+    Ok(entries)
 }
 
-fn validate_host_patterns(patterns: &str) -> Result<(), keys::Error> {
+fn matching_host_keys(
+    entries: &[(usize, HostPatterns, PublicKey)],
+    host_port: &str,
+) -> Vec<(usize, PublicKey)> {
+    entries
+        .iter()
+        .filter(|(_, patterns, _)| host_matches(patterns, host_port))
+        .map(|(line, _, key)| (*line, key.clone()))
+        .collect()
+}
+
+pub fn recorded_host_keys(
+    content: &str,
+    host: &str,
+    port: u16,
+) -> Result<Vec<(usize, PublicKey)>, keys::Error> {
+    let host_port = if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let entries = parse_known_hosts(content)?;
+    Ok(matching_host_keys(&entries, &host_port))
+}
+
+pub fn validate_host_patterns(patterns: &str) -> Result<(), keys::Error> {
     let invalid = || std::io::Error::other("known_hosts 包含无效或不支持的主机匹配规则");
     if patterns.starts_with('|') {
         let fields: Vec<_> = patterns.split('|').collect();
