@@ -605,10 +605,9 @@ impl AiToolService {
         let requires_secret_input = requires_session_password(&tool.id, &arguments)?;
         let reuses_saved_auth =
             tool.id == "sessions.save" && arguments.get(AUTH_REUSE_MARKER_KEY).is_some();
-        let requires_confirmation =
-            requires_confirmation(&tool.id, approval_mode, risk.level)
-                || requires_secret_input
-                || reuses_saved_auth;
+        let requires_confirmation = requires_confirmation(approval_mode, risk.level)
+            || requires_secret_input
+            || reuses_saved_auth;
         let mut pending = AiToolPendingInvocation {
             id: Uuid::new_v4().to_string(),
             tool_id: tool.id,
@@ -1561,37 +1560,18 @@ fn assess_risk(tool: &AiToolDefinition, arguments: &Value) -> AssessedRisk {
     }
 }
 
-fn requires_confirmation(
-    tool_id: &str,
-    approval_mode: AiApprovalMode,
-    risk_level: RiskLevel,
-) -> bool {
+fn requires_confirmation(approval_mode: AiApprovalMode, risk_level: RiskLevel) -> bool {
     match approval_mode {
         AiApprovalMode::RequestApproval => true,
-        AiApprovalMode::Safe => {
-            force_confirmation_tool(tool_id)
-                || matches!(risk_level, RiskLevel::High | RiskLevel::Critical)
-        }
+        AiApprovalMode::Safe => matches!(risk_level, RiskLevel::High | RiskLevel::Critical),
         AiApprovalMode::FullAccess => false,
     }
-}
-
-fn force_confirmation_tool(tool_id: &str) -> bool {
-    tool_id.ends_with(".delete")
 }
 
 fn target_summary(arguments: &Value) -> Option<String> {
     let object = arguments.as_object()?;
     let mut parts = Vec::new();
-    for key in [
-        "target_title",
-        "pane_id",
-        "runtime_session_id",
-        "saved_session_id",
-        "scope_kind",
-        "scope_id",
-        "cwd",
-    ] {
+    for key in ["pane_id", "runtime_session_id", "saved_session_id"] {
         if let Some(value) = object
             .get(key)
             .and_then(Value::as_str)
@@ -1971,9 +1951,10 @@ fn object_arg<T: DeserializeOwned>(arguments: &Value, key: &str) -> AppResult<T>
         .map_err(|error| AppError::validation(format!("工具参数 {key} 无效: {error}")))
 }
 
-fn execution_result(
+fn structured_execution_result(
     summary: impl Into<String>,
     affected_domains: impl IntoIterator<Item = impl AsRef<str>>,
+    structured_content: Value,
 ) -> AiToolExecutionResult {
     AiToolExecutionResult {
         summary: summary.into(),
@@ -1981,18 +1962,8 @@ fn execution_result(
             .into_iter()
             .map(|value| value.as_ref().to_string())
             .collect(),
-        structured_content: None,
+        structured_content: Some(structured_content),
     }
-}
-
-fn structured_execution_result(
-    summary: impl Into<String>,
-    affected_domains: impl IntoIterator<Item = impl AsRef<str>>,
-    structured_content: Value,
-) -> AiToolExecutionResult {
-    let mut result = execution_result(summary, affected_domains);
-    result.structured_content = Some(structured_content);
-    result
 }
 
 fn affected_domains_for_tool(tool_id: &str) -> Vec<String> {
@@ -2000,8 +1971,8 @@ fn affected_domains_for_tool(tool_id: &str) -> Vec<String> {
         "terminal.list" | "terminal.read" | "terminal.write" | "terminal.open"
         | "terminal.close" | "ssh.execute" => &["terminal"],
         "sessions.list" | "sessions.save" => &["sessions"],
-        tool if tool.starts_with("ssh.") && tool != "ssh.execute" => &["files", "transfer"],
-        tool if tool.starts_with("sftp.") || tool.starts_with("ftp.") => &["files", "transfer"],
+        "ssh.upload" | "ssh.download" | "sftp.upload" | "sftp.download" | "ftp.upload"
+        | "ftp.download" => &["files", "transfer"],
         "transfer.list" => &["transfer"],
         _ => &[],
     };
@@ -2436,16 +2407,11 @@ mod approval_regression_tests {
         for tool in ["sftp.upload", "sftp.download"] {
             let definition = tool_definition(tool).unwrap();
             assert!(!requires_confirmation(
-                tool,
                 AiApprovalMode::Safe,
                 definition.risk_level
             ));
         }
-        assert!(requires_confirmation(
-            "ssh.execute",
-            AiApprovalMode::Safe,
-            RiskLevel::High
-        ));
+        assert!(requires_confirmation(AiApprovalMode::Safe, RiskLevel::High));
         let (secret, _) = service.build_pending(&store, AiToolPrepareRequest {
             tool_id: "sessions.save".into(),
             arguments: json!({"draft": {"name":"Local auth", "type":"ssh", "host":"example.test", "username":"ops", "auth_mode":"password"}}),

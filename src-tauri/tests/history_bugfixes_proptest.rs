@@ -177,7 +177,10 @@ proptest! {
         let target = format!("{user}@{host}:{port}");
         let args = config_arguments(&target).expect("valid target should parse");
         prop_assert_eq!(args[0].as_str(), "-G");
-        let dash_dash_idx = args.iter().position(|arg| arg == "--").expect("must include --");
+        let dash_dash_idx = args
+            .iter()
+            .rposition(|arg| arg == "--")
+            .expect("must include --");
         prop_assert_eq!(dash_dash_idx + 2, args.len());
         prop_assert_eq!(args[dash_dash_idx + 1].as_str(), host.as_str());
         prop_assert!(!args[dash_dash_idx + 1].starts_with('-'));

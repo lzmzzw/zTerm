@@ -110,7 +110,18 @@ pub async fn sftp_upload(
         group_id.as_deref(),
         group_name.as_deref(),
     )?;
-    spawn_transfer(app, ctx, queue, task.clone());
+    spawn_file_transfer(
+        app,
+        ctx.service,
+        queue,
+        None,
+        Some(ctx.session),
+        ctx.all_sessions,
+        ctx.secrets,
+        None,
+        state.credential_service(),
+        task.clone(),
+    );
     Ok(task)
 }
 
@@ -141,7 +152,18 @@ pub async fn sftp_download(
         group_id.as_deref(),
         group_name.as_deref(),
     )?;
-    spawn_transfer(app, ctx, queue, task.clone());
+    spawn_file_transfer(
+        app,
+        ctx.service,
+        queue,
+        Some(ctx.session),
+        None,
+        ctx.all_sessions,
+        ctx.secrets,
+        None,
+        state.credential_service(),
+        task.clone(),
+    );
     Ok(task)
 }
 
@@ -197,9 +219,7 @@ pub async fn file_transfer_list_endpoint(
         TransferEndpointKind::SavedSession => {
             let ctx = sftp_command_context_for_endpoint(&state, &endpoint)?;
             if ctx.session.session_type == SessionType::Ftp {
-                let secret = state
-                    .external_launch_service()
-                    .secret_for_external_session(&ctx.session.id)?;
+                let secret = external_ftp_secret(&state, &ctx.session.id)?;
                 return ftp_service::list(
                     &ctx.session,
                     &state.credential_service(),
@@ -226,9 +246,7 @@ pub async fn file_transfer_rename_endpoint(
         TransferEndpointKind::SavedSession => {
             let ctx = sftp_command_context_for_endpoint(&state, &endpoint)?;
             if ctx.session.session_type == SessionType::Ftp {
-                let secret = state
-                    .external_launch_service()
-                    .secret_for_external_session(&ctx.session.id)?;
+                let secret = external_ftp_secret(&state, &ctx.session.id)?;
                 ftp_service::rename(
                     &ctx.session,
                     &state.credential_service(),
@@ -237,11 +255,11 @@ pub async fn file_transfer_rename_endpoint(
                     &to,
                 )
                 .await?;
-                return Ok(SftpRenameResult { renamed: true });
+            } else {
+                ctx.service
+                    .rename(&ctx.session, &ctx.all_sessions, &ctx.secrets, &endpoint.path, &to)
+                    .await?;
             }
-            ctx.service
-                .rename(&ctx.session, &ctx.all_sessions, &ctx.secrets, &endpoint.path, &to)
-                .await?;
         }
     }
     Ok(SftpRenameResult { renamed: true })
@@ -258,9 +276,7 @@ pub async fn file_transfer_delete_endpoint(
         TransferEndpointKind::SavedSession => {
             let ctx = sftp_command_context_for_endpoint(&state, &endpoint)?;
             if ctx.session.session_type == SessionType::Ftp {
-                let secret = state
-                    .external_launch_service()
-                    .secret_for_external_session(&ctx.session.id)?;
+                let secret = external_ftp_secret(&state, &ctx.session.id)?;
                 ftp_service::delete(
                     &ctx.session,
                     &state.credential_service(),
@@ -269,17 +285,17 @@ pub async fn file_transfer_delete_endpoint(
                     recursive,
                 )
                 .await?;
-                return Ok(SftpDeleteResult { deleted: true });
+            } else {
+                ctx.service
+                    .delete(
+                        &ctx.session,
+                        &ctx.all_sessions,
+                        &ctx.secrets,
+                        &endpoint.path,
+                        recursive,
+                    )
+                    .await?;
             }
-            ctx.service
-                .delete(
-                    &ctx.session,
-                    &ctx.all_sessions,
-                    &ctx.secrets,
-                    &endpoint.path,
-                    recursive,
-                )
-                .await?;
         }
     }
     Ok(SftpDeleteResult { deleted: true })
@@ -340,9 +356,7 @@ pub async fn file_transfer_check_conflicts(
                     loaded
                 };
                 if session.session_type == SessionType::Ftp {
-                    let secret = state
-                        .external_launch_service()
-                        .secret_for_external_session(&session.id)?;
+                    let secret = external_ftp_secret(&state, &session.id)?;
                     exists_flags[index] = ftp_service::exists(
                         &session,
                         &state.credential_service(),
@@ -422,11 +436,6 @@ pub async fn file_transfer_enqueue(
             "FTP 远程端点之间暂不支持直接中转",
         ));
     }
-    let storage = state.storage();
-    let all_sessions = list_sessions(storage.as_ref())?.sessions;
-    let secrets = state
-        .external_launch_service()
-        .composite_secret_resolver(state.credential_service());
     let saved_session_id = source
         .saved_session_id
         .as_deref()
@@ -470,23 +479,14 @@ pub async fn file_transfer_enqueue(
         group_id.as_deref(),
         group_name.as_deref(),
     )?;
-    let ftp_secret = transient_ftp_secret(
-        &state,
-        source_session.as_ref(),
-        destination_session.as_ref(),
-    )?;
-    spawn_file_transfer(
+    spawn_transfer_with_sessions(
         app,
-        state.sftp_service(),
+        &state,
         queue,
         source_session,
         destination_session,
-        all_sessions,
-        secrets,
-        ftp_secret,
-        state.credential_service(),
         task.clone(),
-    );
+    )?;
     Ok(task)
 }
 
@@ -517,36 +517,16 @@ pub fn transfer_retry(
 ) -> AppResult<TransferTask> {
     let queue = state.transfer_queue();
     let task = queue.retry_failed(&task_id)?;
-    if task.task_origin == TransferTaskOrigin::FileTransfer {
-        let source_session = optional_session_for_endpoint(&state, &task.source_endpoint)?;
-        let destination_session =
-            optional_session_for_endpoint(&state, &task.destination_endpoint)?;
-        let storage = state.storage();
-        let all_sessions = list_sessions(storage.as_ref())?.sessions;
-        let secrets = state
-            .external_launch_service()
-            .composite_secret_resolver(state.credential_service());
-        let ftp_secret = transient_ftp_secret(
-            &state,
-            source_session.as_ref(),
-            destination_session.as_ref(),
-        )?;
-        spawn_file_transfer(
-            app,
-            state.sftp_service(),
-            queue,
-            source_session,
-            destination_session,
-            all_sessions,
-            secrets,
-            ftp_secret,
-            state.credential_service(),
-            task.clone(),
-        );
-    } else {
-        let ctx = sftp_command_context(&state, &task.saved_session_id)?;
-        spawn_transfer(app, ctx, queue, task.clone());
-    }
+    let source_session = optional_session_for_endpoint(&state, &task.source_endpoint)?;
+    let destination_session = optional_session_for_endpoint(&state, &task.destination_endpoint)?;
+    spawn_transfer_with_sessions(
+        app,
+        &state,
+        queue,
+        source_session,
+        destination_session,
+        task.clone(),
+    )?;
     Ok(task)
 }
 
@@ -576,54 +556,36 @@ pub fn transfer_clear_all(state: State<'_, AppState>) -> AppResult<usize> {
     state.transfer_queue().clear_all()
 }
 
-fn spawn_transfer(
+fn spawn_transfer_with_sessions(
     app: AppHandle,
-    ctx: SftpCommandContext,
+    state: &State<'_, AppState>,
     queue: TransferQueue,
+    source_session: Option<crate::models::session::SavedSession>,
+    destination_session: Option<crate::models::session::SavedSession>,
     task: TransferTask,
-) {
-    let task_for_run = task.clone();
-    let session_for_run = ctx.session.clone();
-    let _ = spawn_managed_transfer(
-        Some(app),
+) -> AppResult<()> {
+    let all_sessions = list_sessions(state.storage().as_ref())?.sessions;
+    let secrets = state
+        .external_launch_service()
+        .composite_secret_resolver(state.credential_service());
+    let ftp_secret = transient_ftp_secret(
+        state,
+        source_session.as_ref(),
+        destination_session.as_ref(),
+    )?;
+    spawn_file_transfer(
+        app,
+        state.sftp_service(),
         queue,
+        source_session,
+        destination_session,
+        all_sessions,
+        secrets,
+        ftp_secret,
+        state.credential_service(),
         task,
-        vec![ctx.session],
-        move |control, mut progress| async move {
-            match task_for_run.direction {
-                TransferDirection::Upload => {
-                    ctx.service
-                        .upload_path(
-                            &session_for_run,
-                            &ctx.all_sessions,
-                            &ctx.secrets,
-                            &task_for_run.local_path,
-                            &task_for_run.remote_path,
-                            task_for_run.kind,
-                            task_for_run.conflict_policy,
-                            Some(control),
-                            &mut progress,
-                        )
-                        .await
-                }
-                TransferDirection::Download => {
-                    ctx.service
-                        .download_path(
-                            &session_for_run,
-                            &ctx.all_sessions,
-                            &ctx.secrets,
-                            &task_for_run.remote_path,
-                            &task_for_run.local_path,
-                            task_for_run.kind,
-                            task_for_run.conflict_policy,
-                            Some(control),
-                            &mut progress,
-                        )
-                        .await
-                }
-            }
-        },
     );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -760,6 +722,12 @@ fn spawn_file_transfer(
     );
 }
 
+fn external_ftp_secret(state: &State<'_, AppState>, session_id: &str) -> AppResult<Option<String>> {
+    state
+        .external_launch_service()
+        .secret_for_external_session(session_id)
+}
+
 fn transient_ftp_secret(
     state: &State<'_, AppState>,
     source: Option<&crate::models::session::SavedSession>,
@@ -772,9 +740,7 @@ fn transient_ftp_secret(
     else {
         return Ok(None);
     };
-    state
-        .external_launch_service()
-        .secret_for_external_session(&session.id)
+    external_ftp_secret(state, &session.id)
 }
 
 fn session_for_endpoint(

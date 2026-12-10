@@ -91,6 +91,61 @@ impl AuthPromptSecret {
     }
 }
 
+fn attach_opened_terminal(
+    app: AppHandle,
+    state: &State<'_, AppState>,
+    manager: Arc<TerminalManager>,
+    opened: crate::services::terminal_manager::OpenedPtySession,
+    prompt_target: Option<String>,
+) -> RuntimeSessionInfo {
+    let mut auth_secrets = Vec::new();
+    if let (Some(target), Some(secret)) = (prompt_target, opened.auth_secret) {
+        auth_secrets.push(AuthPromptSecret::new(target, secret));
+    }
+    let history = state.command_history_service();
+    history.register_runtime(
+        &opened.info.runtime_session_id,
+        opened.info.saved_session_id.clone(),
+        opened.info.history_scope_kind,
+        opened.info.history_scope_id.clone(),
+    );
+    if opened.shell_history_integration {
+        history.enable_shell_integration(&opened.info.runtime_session_id);
+    }
+    let completion = state.command_completion_service();
+    completion.register_runtime(
+        &opened.info.runtime_session_id,
+        opened.info.kind,
+        opened.info.saved_session_id.clone(),
+        opened.info.history_scope_kind,
+        opened.info.history_scope_id.clone(),
+    );
+    if opened.info.kind == crate::models::terminal::RuntimeSessionKind::Ssh {
+        if let Some(saved_session_id) = opened.info.saved_session_id.clone() {
+            completion.refresh_remote_commands_with_external(
+                state.storage(),
+                state.ssh_command_service(),
+                state.credential_service(),
+                Some(state.external_launch_service()),
+                Some(app.clone()),
+                saved_session_id,
+            );
+        }
+    }
+    spawn_terminal_reader(
+        app,
+        manager,
+        state.terminal_output_dispatcher(),
+        history,
+        completion,
+        opened.info.runtime_session_id.clone(),
+        opened.reader,
+        auth_secrets,
+        None,
+    );
+    opened.info
+}
+
 #[tauri::command]
 pub fn terminal_open(
     app: AppHandle,
@@ -120,48 +175,7 @@ pub fn terminal_open(
                 120,
                 32,
             )?;
-            let history = state.command_history_service();
-            history.register_runtime(
-                &opened.info.runtime_session_id,
-                opened.info.saved_session_id.clone(),
-                opened.info.history_scope_kind,
-                opened.info.history_scope_id.clone(),
-            );
-            if opened.shell_history_integration {
-                history.enable_shell_integration(&opened.info.runtime_session_id);
-            }
-            let completion = state.command_completion_service();
-            completion.register_runtime(
-                &opened.info.runtime_session_id,
-                opened.info.kind,
-                opened.info.saved_session_id.clone(),
-                opened.info.history_scope_kind,
-                opened.info.history_scope_id.clone(),
-            );
-            if opened.info.kind == crate::models::terminal::RuntimeSessionKind::Ssh {
-                if let Some(saved_session_id) = opened.info.saved_session_id.clone() {
-                    completion.refresh_remote_commands_with_external(
-                        state.storage(),
-                        state.ssh_command_service(),
-                        state.credential_service(),
-                        Some(state.external_launch_service()),
-                        Some(app.clone()),
-                        saved_session_id,
-                    );
-                }
-            }
-            spawn_terminal_reader(
-                app,
-                manager,
-                state.terminal_output_dispatcher(),
-                history,
-                completion,
-                opened.info.runtime_session_id.clone(),
-                opened.reader,
-                Vec::new(),
-                None,
-            );
-            Ok(opened.info)
+            Ok(attach_opened_terminal(app, &state, manager, opened, None))
         }
         SessionType::Rdp => {
             let process = crate::services::rdp_service::launch_mstsc(&session)?;
@@ -194,49 +208,13 @@ pub fn terminal_open(
                 &secrets,
                 !is_external,
             )?;
-            let mut auth_secrets = Vec::new();
-            if let Some(secret) = opened.auth_secret {
-                auth_secrets.push(AuthPromptSecret::new(ssh_prompt_target(&session), secret));
-            }
-            let history = state.command_history_service();
-            history.register_runtime(
-                &opened.info.runtime_session_id,
-                opened.info.saved_session_id.clone(),
-                opened.info.history_scope_kind,
-                opened.info.history_scope_id.clone(),
-            );
-            let completion = state.command_completion_service();
-            completion.register_runtime(
-                &opened.info.runtime_session_id,
-                opened.info.kind,
-                opened.info.saved_session_id.clone(),
-                opened.info.history_scope_kind,
-                opened.info.history_scope_id.clone(),
-            );
-            if opened.info.kind == crate::models::terminal::RuntimeSessionKind::Ssh {
-                if let Some(saved_session_id) = opened.info.saved_session_id.clone() {
-                    completion.refresh_remote_commands_with_external(
-                        state.storage(),
-                        state.ssh_command_service(),
-                        state.credential_service(),
-                        Some(state.external_launch_service()),
-                        Some(app.clone()),
-                        saved_session_id,
-                    );
-                }
-            }
-            spawn_terminal_reader(
+            Ok(attach_opened_terminal(
                 app,
+                &state,
                 manager,
-                state.terminal_output_dispatcher(),
-                history,
-                completion,
-                opened.info.runtime_session_id.clone(),
-                opened.reader,
-                auth_secrets,
-                None,
-            );
-            Ok(opened.info)
+                opened,
+                Some(ssh_prompt_target(&session)),
+            ))
         }
         SessionType::Ftp | SessionType::Sftp => {
             Err(AppError::unsupported("FTP/SFTP 会话请通过文件传输窗口打开"))
@@ -288,40 +266,13 @@ pub fn terminal_open_ssh_container(
         &secrets,
         !is_external,
     )?;
-    let mut auth_secrets = Vec::new();
-    if let Some(secret) = opened.auth_secret {
-        auth_secrets.push(AuthPromptSecret::new(ssh_prompt_target(&session), secret));
-    }
-    let history = state.command_history_service();
-    history.register_runtime(
-        &opened.info.runtime_session_id,
-        opened.info.saved_session_id.clone(),
-        opened.info.history_scope_kind,
-        opened.info.history_scope_id.clone(),
-    );
-    if opened.shell_history_integration {
-        history.enable_shell_integration(&opened.info.runtime_session_id);
-    }
-    let completion = state.command_completion_service();
-    completion.register_runtime(
-        &opened.info.runtime_session_id,
-        opened.info.kind,
-        opened.info.saved_session_id.clone(),
-        opened.info.history_scope_kind,
-        opened.info.history_scope_id.clone(),
-    );
-    spawn_terminal_reader(
+    Ok(attach_opened_terminal(
         app,
+        &state,
         manager,
-        state.terminal_output_dispatcher(),
-        history,
-        completion,
-        opened.info.runtime_session_id.clone(),
-        opened.reader,
-        auth_secrets,
-        None,
-    );
-    Ok(opened.info)
+        opened,
+        Some(ssh_prompt_target(&session)),
+    ))
 }
 
 #[tauri::command]
@@ -353,36 +304,7 @@ pub fn terminal_open_default_local(
         120,
         32,
     )?;
-    let history = state.command_history_service();
-    history.register_runtime(
-        &opened.info.runtime_session_id,
-        None,
-        opened.info.history_scope_kind,
-        opened.info.history_scope_id.clone(),
-    );
-    if opened.shell_history_integration {
-        history.enable_shell_integration(&opened.info.runtime_session_id);
-    }
-    let completion = state.command_completion_service();
-    completion.register_runtime(
-        &opened.info.runtime_session_id,
-        opened.info.kind,
-        opened.info.saved_session_id.clone(),
-        opened.info.history_scope_kind,
-        opened.info.history_scope_id.clone(),
-    );
-    spawn_terminal_reader(
-        app,
-        manager,
-        state.terminal_output_dispatcher(),
-        history,
-        completion,
-        opened.info.runtime_session_id.clone(),
-        opened.reader,
-        Vec::new(),
-        None,
-    );
-    Ok(opened.info)
+    Ok(attach_opened_terminal(app, &state, manager, opened, None))
 }
 
 fn local_options_with_working_directory(

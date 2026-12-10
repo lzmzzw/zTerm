@@ -1869,4 +1869,87 @@ mod tests {
         );
         drop(guard_b);
     }
+
+    mod pbt_scheduler {
+        use std::{sync::Arc, time::Duration};
+
+        use super::super::{
+            TransferExecutionScheduler, TransferHostKey, TransferRunControl,
+            MAX_CONCURRENT_HOST_TRANSFERS, MAX_CONCURRENT_TRANSFER_EXECUTIONS,
+        };
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            // PBT-4.3: TransferExecutionScheduler concurrency conservation (active <= 4,
+            // hosts[h] <= 2), deadlock-free dual-host leases, and full cleanup to 0.
+            #[test]
+            fn pbt_4_3_transfer_execution_scheduler_conservation_and_deadlock_freedom(
+                jobs in prop::collection::vec((0u8..4u8, prop::option::of(0u8..4u8)), 1..20),
+            ) {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .expect("tokio test runtime");
+                let result: Result<(), TestCaseError> = runtime.block_on(async {
+                    let scheduler = Arc::new(TransferExecutionScheduler::default());
+                    let control = TransferRunControl::new();
+                    let mut handles = Vec::with_capacity(jobs.len());
+
+                    for (host_a, host_b) in jobs {
+                        let sched = Arc::clone(&scheduler);
+                        let ctrl = control.clone();
+                        let mut hosts = vec![TransferHostKey {
+                            host: format!("host-{host_a}.example.test"),
+                            port: 22,
+                        }];
+                        if let Some(b) = host_b {
+                            hosts.push(TransferHostKey {
+                                host: format!("host-{b}.example.test"),
+                                port: 22,
+                            });
+                        }
+                        handles.push(tokio::spawn(async move {
+                            let lease = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                sched.acquire(&ctrl, hosts),
+                            )
+                            .await
+                            .map_err(|_| "scheduler deadlocked on dual-host acquire")?
+                            .map_err(|_| "scheduler acquire returned error")?;
+
+                            {
+                                let state = sched.state.lock().unwrap();
+                                if state.active > MAX_CONCURRENT_TRANSFER_EXECUTIONS {
+                                    return Err("global active count exceeded MAX_CONCURRENT_TRANSFER_EXECUTIONS");
+                                }
+                                if state.hosts.values().any(|&c| c > MAX_CONCURRENT_HOST_TRANSFERS) {
+                                    return Err("per-host count exceeded MAX_CONCURRENT_HOST_TRANSFERS");
+                                }
+                            }
+                            tokio::task::yield_now().await;
+                            drop(lease);
+                            Ok::<(), &'static str>(())
+                        }));
+                    }
+
+                    for handle in handles {
+                        let outcome = handle.await.expect("worker task must not panic");
+                        prop_assert!(outcome.is_ok(), "worker invariant violated: {:?}", outcome);
+                    }
+
+                    let final_state = scheduler.state.lock().unwrap();
+                    prop_assert_eq!(final_state.active, 0);
+                    prop_assert!(final_state.hosts.is_empty());
+                    Ok(())
+                });
+                result?;
+            }
+        }
+    }
 }
