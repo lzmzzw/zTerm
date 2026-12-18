@@ -2082,6 +2082,10 @@ async fn underscore_agent_binding_exposes_and_dispatches_antigravity_safe_tool_n
         terminals["result"]["structuredContent"]["result"]["active_runtime_session_id"],
         "runtime-1"
     );
+    let terminals_text = terminals["result"]["content"][0]["text"]
+        .as_str()
+        .expect("terminal_list text content");
+    assert!(terminals_text.contains("\"active_runtime_session_id\":\"runtime-1\""));
 
     let read = call_sidebar_tool(
         &client,
@@ -2096,6 +2100,11 @@ async fn underscore_agent_binding_exposes_and_dispatches_antigravity_safe_tool_n
         read["result"]["structuredContent"]["result"]["output"],
         "recent terminal output"
     );
+    let read_text = read["result"]["content"][0]["text"]
+        .as_str()
+        .expect("terminal_read text content");
+    assert!(read_text.contains("\"runtime_session_id\":\"runtime-1\""));
+    assert!(read_text.contains("\"output\":\"recent terminal output\""));
 
     let blocked = call_sidebar_tool(
         &client,
@@ -2109,6 +2118,66 @@ async fn underscore_agent_binding_exposes_and_dispatches_antigravity_safe_tool_n
     assert_eq!(blocked["error"]["code"], -32601);
 
     mcp.stop_and_wait().await.expect("mcp service should stop");
+}
+
+#[tokio::test]
+async fn headless_mcp_includes_sanitized_json_in_text_content_and_accepts_underscore_aliases() {
+    let store = common::open_memory_store();
+    let saved = save_session(
+        store.as_ref(),
+        common::ssh_session_draft(
+            Some("session-agy-45"),
+            "172.16.41.45-dev",
+            "172.16.41.45",
+            "dev",
+            AuthMode::Password,
+            Some("cred:secret-ref".to_string()),
+        ),
+    )
+    .expect("session should save");
+    let tools = AiToolService::with_writer(Arc::new(FakeToolWriter));
+
+    for (req_id, tool_name) in [(31, "sessions.list"), (32, "sessions_list")] {
+        let (_, body) = call_http_tool(
+            &store,
+            &tools,
+            req_id,
+            tool_name,
+            json!({ "query": "41.45" }),
+        )
+        .await;
+        assert_eq!(
+            body["result"]["structuredContent"]["result"]["sessions"][0]["id"],
+            saved.id
+        );
+        let text = body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        assert!(text.contains("会话树已读取"));
+        assert!(text.contains("\"id\":\"session-agy-45\""));
+        assert!(text.contains("\"host\":\"172.16.41.45\""));
+        assert!(text.contains("\"has_saved_auth\":true"));
+        assert!(!text.contains("credential_ref"));
+        assert!(!text.contains("cred:secret-ref"));
+    }
+
+    let (_, pending_body) = call_http_tool_async_raw(
+        &store,
+        &tools,
+        33,
+        "ssh_execute",
+        json!({
+            "saved_session_id": saved.id,
+            "script": "rm -rf /tmp/zterm-agy-pending"
+        }),
+    )
+    .await;
+    let pending_text = pending_body["result"]["content"][0]["text"]
+        .as_str()
+        .expect("pending text");
+    assert!(pending_text.contains("approval.wait"));
+    assert!(pending_text.contains("\"status\":\"pending\""));
+    assert!(pending_text.contains("\"tool_id\":\"ssh.execute\""));
 }
 
 #[tokio::test]

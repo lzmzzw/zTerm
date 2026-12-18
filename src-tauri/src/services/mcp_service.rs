@@ -693,15 +693,15 @@ async fn handle_json_rpc(
         "tools/list" => cached_mcp_tools_list_result().clone(),
         "tools/call" => {
             let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
-            let name = non_empty_str_field(&params, "name")
+            let requested_name = non_empty_str_field(&params, "name")
                 .ok_or_else(|| AppError::validation("MCP tools/call 缺少 name"))?;
-            if !cached_mcp_tool_catalog().iter().any(|tool| tool.id == name) {
+            let Some(name) = canonical_headless_tool_name(requested_name) else {
                 return Ok(mcp_json_rpc_error(
                     id,
                     -32601,
-                    format!("tool not exposed by zTerm MCP: {name}"),
+                    format!("tool not exposed by zTerm MCP: {requested_name}"),
                 ));
-            }
+            };
             let arguments = parse_tool_call_arguments(&params);
             if let Some(error) = check_plaintext_secret_in_args(&id, &arguments) {
                 return Ok(error);
@@ -1042,13 +1042,40 @@ fn mcp_completed_outcome(
     Ok(mcp_audit_result(audit, outcome.structured_content))
 }
 
+fn canonical_headless_tool_name(name: &str) -> Option<&'static str> {
+    match name {
+        "approval.wait" | "approval_wait" => Some("approval.wait"),
+        "sessions.list" | "sessions_list" => Some("sessions.list"),
+        "sessions.save" | "sessions_save" => Some("sessions.save"),
+        "ssh.execute" | "ssh_execute" => Some("ssh.execute"),
+        "ssh.upload" | "ssh_upload" => Some("ssh.upload"),
+        "ssh.download" | "ssh_download" => Some("ssh.download"),
+        "sftp.upload" | "sftp_upload" => Some("sftp.upload"),
+        "sftp.download" | "sftp_download" => Some("sftp.download"),
+        "ftp.upload" | "ftp_upload" => Some("ftp.upload"),
+        "ftp.download" | "ftp_download" => Some("ftp.download"),
+        "transfer.list" | "transfer_list" => Some("transfer.list"),
+        _ => None,
+    }
+}
+
+fn format_mcp_text_content(summary: String, payload: Option<&Value>) -> String {
+    match payload {
+        Some(value) => match serde_json::to_string(value) {
+            Ok(serialized) => format!("{summary}\n\n{serialized}"),
+            Err(_) => summary,
+        },
+        None => summary,
+    }
+}
+
 fn mcp_pending_result(
     invocation_id: &str,
     tool_id: &str,
     risk_level: Option<RiskLevel>,
     wait_timed_out: bool,
 ) -> Value {
-    let text = if wait_timed_out {
+    let summary = if wait_timed_out {
         format!(
             "工具 {tool_id} 仍在等待 zTerm 内确认。不要重新提交原操作；请使用 approval.wait 并传入 invocation_id={invocation_id} 继续等待。"
         )
@@ -1066,6 +1093,7 @@ fn mcp_pending_result(
     if let Some(risk_level) = risk_level {
         structured_content["risk_level"] = Value::String(risk_level.as_str().to_string());
     }
+    let text = format_mcp_text_content(summary, Some(&structured_content));
     json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": structured_content,
@@ -1124,11 +1152,12 @@ pub(crate) fn mcp_tool_approval_mode(
 
 fn mcp_audit_result(audit: AiToolAuditRecord, structured_content: Option<Value>) -> Value {
     let is_error = audit.status.as_str() == "failed";
-    let text = audit
+    let summary = audit
         .result_summary
         .clone()
         .or_else(|| audit.error.clone())
         .unwrap_or_else(|| "工具调用已完成。".to_string());
+    let text = format_mcp_text_content(summary, structured_content.as_ref());
     let mut result = json!({
         "content": [
             { "type": "text", "text": text }
