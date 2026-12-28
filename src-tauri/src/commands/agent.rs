@@ -1,4 +1,13 @@
 // Author: Liz
+#[cfg(not(windows))]
+use std::{
+    ffi::{OsStr, OsString},
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    process::Stdio,
+    sync::OnceLock,
+    time::Instant,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -30,6 +39,12 @@ const AGENT_TERM: &str = "xterm-256color";
 const AGENT_COLORTERM: &str = "truecolor";
 const AGENT_TERM_PROGRAM: &str = "zTerm";
 const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(not(windows))]
+const UNIX_SHELL_PATH_START: &str = "__ZTERM_PATH_START__";
+#[cfg(not(windows))]
+const UNIX_SHELL_PATH_END: &str = "__ZTERM_PATH_END__";
+#[cfg(not(windows))]
+const UNIX_SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(2);
 const ANTIGRAVITY_SIDEBAR_MCP_SERVER: &str = "zterm_sidebar";
 const ANTIGRAVITY_SIDEBAR_TOOLS: [&str; 6] = [
     "sessions_list",
@@ -126,14 +141,23 @@ pub async fn agent_codex_open(
     // Cleanup must always target private artifacts, never the user's home directory.
     let session_root = agent_session_root(&agent_session_id)?;
     let resolved_program = match cli {
-        AgentCli::Codex => None,
+        AgentCli::Codex => {
+            #[cfg(windows)]
+            {
+                None
+            }
+            #[cfg(not(windows))]
+            {
+                Some(codex_program()?)
+            }
+        }
         AgentCli::Claude => Some(claude_program()?),
         AgentCli::Antigravity => Some(antigravity_program()?),
     };
     let (command, args, cwd, mcp_token) = if target_runtime.kind == RuntimeSessionKind::Local {
         let cwd = dirs::home_dir().ok_or_else(|| AppError::ai("无法确定用户主目录"))?;
         let (command, args) = match cli {
-            AgentCli::Codex => local_codex_launch_command(),
+            AgentCli::Codex => local_codex_launch_command_for_program(resolved_program.as_deref()),
             AgentCli::Claude => (
                 resolved_program.expect("claude program resolved"),
                 Vec::new(),
@@ -214,10 +238,16 @@ pub async fn agent_codex_open(
                             approval_mode,
                         ),
                     )?;
-                    let inherited_mcp_servers =
-                        list_inherited_codex_mcp_servers(&session_root).await?;
-                    let (command, args) =
-                        codex_launch_command(&access.endpoint, &inherited_mcp_servers);
+                    let inherited_mcp_servers = list_inherited_codex_mcp_servers(
+                        &session_root,
+                        resolved_program.as_deref(),
+                    )
+                    .await?;
+                    let (command, args) = codex_launch_command_for_program(
+                        resolved_program.as_deref(),
+                        &access.endpoint,
+                        &inherited_mcp_servers,
+                    );
                     Ok((
                         command,
                         args,
@@ -314,6 +344,10 @@ fn agent_environment(cli: AgentCli, mcp_token: Option<String>) -> Vec<(String, S
         // and the parent process environment unchanged.
         environment.push(("WT_SESSION".to_string(), "zterm-agent-conpty".to_string()));
     }
+    #[cfg(not(windows))]
+    if let Some(path) = unix_agent_path_env() {
+        environment.push(("PATH".to_string(), path));
+    }
     environment
 }
 
@@ -393,15 +427,186 @@ fn sidebar_instructions() -> String {
 }
 
 // Local sessions retain the user's normal Codex configuration and approval policy.
+#[cfg(test)]
 fn local_codex_launch_command() -> (String, Vec<String>) {
+    local_codex_launch_command_for_program(None)
+}
+
+fn local_codex_launch_command_for_program(program: Option<&str>) -> (String, Vec<String>) {
     if cfg!(windows) {
         (
             "cmd.exe".to_string(),
             ["/D", "/S", "/C", "codex"].map(String::from).to_vec(),
         )
     } else {
-        ("codex".to_string(), Vec::new())
+        (program.unwrap_or("codex").to_string(), Vec::new())
     }
+}
+
+#[cfg(not(windows))]
+fn unix_login_shell_path() -> Option<&'static OsString> {
+    static LOGIN_PATH: OnceLock<Option<OsString>> = OnceLock::new();
+    LOGIN_PATH
+        .get_or_init(|| {
+            let shell = unix_login_shell()?;
+            let script =
+                format!("printf '{UNIX_SHELL_PATH_START}%s{UNIX_SHELL_PATH_END}' \"$PATH\"");
+            let mut child = std::process::Command::new(shell)
+                .args(["-lc", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let deadline = Instant::now() + UNIX_SHELL_PATH_TIMEOUT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            return None;
+                        }
+                        let mut output = String::new();
+                        if let Some(mut stdout) = child.stdout.take() {
+                            let _ = stdout.read_to_string(&mut output);
+                        }
+                        return extract_marked_shell_path(&output);
+                    }
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                }
+            }
+        })
+        .as_ref()
+}
+
+#[cfg(not(windows))]
+fn unix_login_shell() -> Option<PathBuf> {
+    let env_shell = std::env::var_os("SHELL")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && is_executable_file(path));
+    if env_shell.is_some() {
+        return env_shell;
+    }
+    ["/bin/zsh", "/bin/bash", "/bin/sh"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| is_executable_file(path))
+}
+
+#[cfg(not(windows))]
+fn extract_marked_shell_path(output: &str) -> Option<OsString> {
+    let start = output.find(UNIX_SHELL_PATH_START)? + UNIX_SHELL_PATH_START.len();
+    let rest = &output[start..];
+    let end = rest.find(UNIX_SHELL_PATH_END)?;
+    let path = rest[..end].trim();
+    (!path.is_empty()).then(|| OsString::from(path))
+}
+
+#[cfg(not(windows))]
+fn merge_unix_search_dirs(
+    current_path: Option<&OsStr>,
+    login_path: Option<&OsStr>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_dir = |candidate: PathBuf| {
+        if candidate.is_absolute() && !dirs.iter().any(|existing| existing == &candidate) {
+            dirs.push(candidate);
+        }
+    };
+    if let Some(path) = current_path {
+        for directory in std::env::split_paths(path) {
+            push_dir(directory);
+        }
+    }
+    if let Some(path) = login_path {
+        for directory in std::env::split_paths(path) {
+            push_dir(directory);
+        }
+    }
+    if let Some(home) = home_dir {
+        for relative in [
+            ".local/bin",
+            ".gemini/antigravity-cli/bin",
+            ".cargo/bin",
+            ".npm-global/bin",
+            ".volta/bin",
+            ".asdf/shims",
+            ".mise/shims",
+        ] {
+            push_dir(home.join(relative));
+        }
+    }
+    for system_dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        push_dir(PathBuf::from(system_dir));
+    }
+    dirs
+}
+
+#[cfg(not(windows))]
+fn unix_agent_search_dirs() -> Vec<PathBuf> {
+    merge_unix_search_dirs(
+        std::env::var_os("PATH").as_deref(),
+        unix_login_shell_path().map(OsString::as_os_str),
+        dirs::home_dir().as_deref(),
+    )
+}
+
+#[cfg(not(windows))]
+fn unix_agent_path_env() -> Option<String> {
+    std::env::join_paths(unix_agent_search_dirs())
+        .ok()
+        .and_then(|value| value.into_string().ok())
+}
+
+#[cfg(not(windows))]
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn resolve_unix_executable_in_dirs(dirs: &[PathBuf], executable: &str) -> Option<String> {
+    dirs.iter()
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(executable))
+        .find(|program| is_executable_file(program))
+        .and_then(|program| program.into_os_string().into_string().ok())
+}
+
+#[cfg(not(windows))]
+fn resolve_unix_program(executable: &str, not_found_message: &str) -> AppResult<String> {
+    resolve_unix_executable_in_dirs(&unix_agent_search_dirs(), executable)
+        .ok_or_else(|| AppError::ai(not_found_message))
+}
+
+#[cfg(not(windows))]
+fn codex_program() -> AppResult<String> {
+    resolve_unix_program(
+        "codex",
+        "未找到 Codex CLI，请安装 Codex CLI 并将其加入 PATH",
+    )
 }
 
 fn claude_program() -> AppResult<String> {
@@ -427,7 +632,10 @@ fn claude_program() -> AppResult<String> {
             })
     }
     #[cfg(not(windows))]
-    Ok("claude".to_string())
+    resolve_unix_program(
+        "claude",
+        "未找到 Claude Code CLI，请安装 Claude Code 并将其加入 PATH",
+    )
 }
 
 fn antigravity_program() -> AppResult<String> {
@@ -450,7 +658,10 @@ fn antigravity_program() -> AppResult<String> {
             })
     }
     #[cfg(not(windows))]
-    Ok("agy".to_string())
+    resolve_unix_program(
+        "agy",
+        "未找到 Antigravity CLI，请安装 Antigravity CLI (agy) 并将其加入 PATH",
+    )
 }
 
 fn load_user_antigravity_trusted_workspaces() -> Vec<String> {
@@ -734,7 +945,16 @@ fn claude_sidebar_args(endpoint: &str) -> Vec<String> {
     ]
 }
 
+#[cfg(test)]
 fn codex_launch_command(endpoint: &str, inherited_mcp_servers: &[String]) -> (String, Vec<String>) {
+    codex_launch_command_for_program(None, endpoint, inherited_mcp_servers)
+}
+
+fn codex_launch_command_for_program(
+    program: Option<&str>,
+    endpoint: &str,
+    inherited_mcp_servers: &[String],
+) -> (String, Vec<String>) {
     let mut codex_args = vec![
         "--disable".to_string(),
         "apps".to_string(),
@@ -790,16 +1010,20 @@ fn codex_launch_command(endpoint: &str, inherited_mcp_servers: &[String]) -> (St
         args.extend(codex_args);
         ("cmd.exe".to_string(), args)
     } else {
-        ("codex".to_string(), codex_args)
+        (program.unwrap_or("codex").to_string(), codex_args)
     }
 }
 
-async fn list_inherited_codex_mcp_servers(session_root: &Path) -> AppResult<Vec<String>> {
+async fn list_inherited_codex_mcp_servers(
+    session_root: &Path,
+    program: Option<&str>,
+) -> AppResult<Vec<String>> {
     // Discover from the same feature-isolated config used by the sidebar launch. Plugin-provided
     // servers such as cua_repl disappear when plugins are disabled; overriding a now-absent server
     // with only `enabled=false` would create an incomplete MCP table and fail transport parsing.
     let output = run_codex_probe(
         session_root,
+        program,
         &["--disable", "apps", "--disable", "plugins", "mcp", "list"],
         "读取本机 Codex MCP 配置",
     )
@@ -844,13 +1068,23 @@ fn parse_codex_mcp_list(output: &str) -> AppResult<Vec<String>> {
     Ok(servers)
 }
 
+#[cfg(test)]
 fn background_codex_command(arguments: &[&str]) -> Command {
+    background_codex_command_for_program(None, arguments)
+}
+
+fn background_codex_command_for_program(program: Option<&str>, arguments: &[&str]) -> Command {
     let mut command = if cfg!(windows) {
         let mut command = Command::new("cmd.exe");
         command.args(["/D", "/S", "/C", "codex"]);
         command
     } else {
-        Command::new("codex")
+        let mut command = Command::new(program.unwrap_or("codex"));
+        #[cfg(not(windows))]
+        if let Some(path) = unix_agent_path_env() {
+            command.env("PATH", path);
+        }
+        command
     };
     for &argument in arguments {
         command.arg(argument);
@@ -867,10 +1101,11 @@ fn background_codex_command(arguments: &[&str]) -> Command {
 
 async fn run_codex_probe(
     session_root: &Path,
+    program: Option<&str>,
     arguments: &[&str],
     action: &str,
 ) -> AppResult<std::process::Output> {
-    let mut command = background_codex_command(arguments);
+    let mut command = background_codex_command_for_program(program, arguments);
     command.current_dir(session_root);
     timeout(CODEX_PROBE_TIMEOUT, command.output())
         .await
@@ -1582,5 +1817,93 @@ stitch https://example.test/mcp enabled Unknown\n";
         assert_eq!(servers, vec!["dbx_dbx", "global_tool", "zterm_headless"]);
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_search_dirs_merges_minimal_gui_path_login_path_and_common_bins() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        let home = PathBuf::from("/Users/demo");
+        let dirs = super::merge_unix_search_dirs(
+            Some(OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(OsStr::new(
+                "/opt/homebrew/bin:/usr/bin:/Users/demo/custom/bin",
+            )),
+            Some(&home),
+        );
+        assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
+        assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(dirs.contains(&PathBuf::from("/Users/demo/custom/bin")));
+        assert!(dirs.contains(&PathBuf::from("/Users/demo/.local/bin")));
+        assert!(dirs.contains(&PathBuf::from("/usr/local/bin")));
+        let usr_bin_count = dirs
+            .iter()
+            .filter(|dir| *dir == &PathBuf::from("/usr/bin"))
+            .count();
+        assert_eq!(usr_bin_count, 1);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_executable_resolution_finds_agy_in_local_bin_and_skips_non_executable() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("zterm-unix-bin-{}", uuid::Uuid::new_v4()));
+        let first_dir = root.join("first");
+        let local_bin = root.join(".local").join("bin");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let non_exec = first_dir.join("agy");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let real_agy = local_bin.join("agy");
+        std::fs::write(&real_agy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&real_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dirs = super::merge_unix_search_dirs(
+            Some(OsStr::new(&format!(
+                "{}:/usr/bin:/bin",
+                first_dir.to_string_lossy()
+            ))),
+            None,
+            Some(&root),
+        );
+        let resolved = super::resolve_unix_executable_in_dirs(&dirs, "agy");
+        assert_eq!(resolved, Some(real_agy.to_string_lossy().into_owned()));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn marked_shell_path_extraction_ignores_shell_profile_noise() {
+        let noisy = "welcome banner\n__ZTERM_PATH_START__/Users/demo/.local/bin:/opt/homebrew/bin__ZTERM_PATH_END__\ntrailing\n";
+        assert_eq!(
+            super::extract_marked_shell_path(noisy),
+            Some(std::ffi::OsString::from(
+                "/Users/demo/.local/bin:/opt/homebrew/bin"
+            ))
+        );
+        assert_eq!(super::extract_marked_shell_path("no markers"), None);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn agent_environment_enriches_unix_path_for_gui_launches() {
+        let env = agent_environment(AgentCli::Antigravity, None);
+        let path = env
+            .iter()
+            .find_map(|(key, value)| (key == "PATH").then_some(value.as_str()))
+            .expect("PATH should be populated on unix");
+        assert!(path.contains("/opt/homebrew/bin"));
+        if let Some(home) = dirs::home_dir() {
+            let local_bin = home.join(".local").join("bin");
+            assert!(path.contains(local_bin.to_string_lossy().as_ref()));
+        }
     }
 }
